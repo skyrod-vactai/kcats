@@ -331,6 +331,10 @@ lazy_static! {
             Box::leak(Box::new(f_stack1(|i: crate::types::Item| Environment::try_derive(i)))),
         ),
         ("environment?", Box::leak(Box::new(f_stack1(ok1(is_environment))))),
+        (
+            "error",
+            Box::leak(Box::new(f_stack1(|i: crate::types::Item| Error::try_derive(i)))),
+        ),
         ("error?", Box::leak(Box::new(f_stack1(ok1(is_error))))),
         ("eval-step", Box::leak(Box::new(eval_step_outer))),
         ("evaluate", Box::leak(Box::new(evaluate))),

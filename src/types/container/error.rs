@@ -118,15 +118,34 @@ impl Error {
         Error::create(list!("read"), reason, Option::<Item>::None)
     }
 
+    pub fn test_assertion_with_reason(
+        program: coll::List,
+        expected_prog: coll::List,
+        actual_stack: coll::List,
+        reason: &str,
+    ) -> Error {
+        let mut e = Error::create(program, reason, Some(actual_stack));
+        let d = e.data.mutate();
+        d.insert(fit!("expected-program"), expected_prog.fit());
+        e
+    }
+
     pub fn test_assertion(
         program: coll::List,
         expected_prog: coll::List,
         actual_stack: coll::List,
     ) -> Error {
-        let mut e = Error::create(program, "assertion failed", Some(actual_stack));
-        let d = e.data.mutate();
-        d.insert(fit!("expected-program"), expected_prog.fit());
-        e
+        Self::test_assertion_with_reason(program, expected_prog, actual_stack, "assertion failed")
+    }
+
+    pub fn reason(&self) -> Option<&Item> {
+        self.data
+            .get(&(assoc::KeyItem::Word(Word::try_derive("reason").unwrap())))
+    }
+
+    pub fn asked(&self) -> Option<&Item> {
+        self.data
+            .get(&(assoc::KeyItem::Word(Word::try_derive("asked").unwrap())))
     }
 
     pub fn actual(&self) -> Option<&Item> {
@@ -182,8 +201,24 @@ impl TryDerive<Item> for Error {
     fn try_derive(i: Item) -> Result<Self, Error> {
         match i {
             Item::Error(e) => Ok(e),
+            Item::String(s) => {
+                let mut e = Error::create(coll::List::default(), &s, Option::<Item>::None);
+                e.is_handled = true;
+                Ok(e)
+            }
+            Item::Bytes(b) => {
+                let s = std::str::from_utf8(&b)
+                    .map_err(|_| Error::create(list!("error"), "invalid utf8", Some(Item::Bytes(b.clone()))))?;
+                let mut e = Error::create(coll::List::default(), s, Option::<Item>::None);
+                e.is_handled = true;
+                Ok(e)
+            }
+            Item::Word(w) => {
+                let mut e = Error::create(coll::List::default(), &w.to_string(), Option::<Item>::None);
+                e.is_handled = true;
+                Ok(e)
+            }
             i => Error::try_derive(assoc::Associative::try_derive(i)?),
-            //i => Err(Error::expected(fit!("error"), i)),
         }
     }
 }

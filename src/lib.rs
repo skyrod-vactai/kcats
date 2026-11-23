@@ -290,33 +290,139 @@ mod tests {
         let prog_env = prog_env.unwrap();
         let exp_env = exp_env.unwrap();
 
-        if prog_env.stack == exp_env.stack {
-            if let Some(description) = description {
-                println!("PASSED: '{}'", description);
-            } else {
-                println!(
-                    "PASSED: expected {} got {}",
-                    (exp_env.stack.to_list().iter().emit()),
-                    (prog_env.stack.to_list().iter().emit())
-                );
+        fn get_unhandled_error(env: &Environment) -> Option<Error> {
+            env.tos().and_then(|i| match i {
+                Item::Error(e) if !e.is_handled => Some(e.clone()),
+                _ => None,
+            })
+        }
+
+        let p_err = get_unhandled_error(&prog_env);
+        let exp_err = get_unhandled_error(&exp_env);
+
+        match (p_err, exp_err) {
+            (None, None) => {
+                if prog_env.stack == exp_env.stack {
+                    if let Some(ref desc) = description {
+                        println!("PASSED: '{}'", desc);
+                    } else {
+                        println!(
+                            "PASSED: expected {} got {}",
+                            exp_env.stack.to_list().iter().emit(),
+                            prog_env.stack.to_list().iter().emit()
+                        );
+                    }
+                    None
+                } else {
+                    println!(
+                        "\nFAILED: '{}' (Value Mismatch)\nEXPECTED: {}\nACTUAL:   {}\n",
+                        description.as_deref().unwrap_or_default(),
+                        exp_env.stack.to_list().iter().emit(),
+                        prog_env.stack.to_list().iter().emit()
+                    );
+                    Some(Error::test_assertion_with_reason(
+                        program,
+                        expected_prog,
+                        prog_env.stack.to_list(),
+                        "Value Mismatch",
+                    ))
+                }
             }
-            None
-        } else {
-            println!(
-                "\nFAILED: '{}'\nEXPECTED: {}\nACTUAL:   {}\n",
-                description.unwrap_or_default(),
-                (exp_env.stack.to_list().iter().emit()),
-                (prog_env.stack.to_list().iter().emit())
-            );
-            // println!(
-            //     "Debug: expected {:?} got {:?}",
-            //     exp_env.stack, prog_env.stack
-            // );
-            Some(Error::test_assertion(
-                program,
-                expected_prog,
-                prog_env.stack.to_list(),
-            ))
+            (Some(pe), None) => {
+                let reason = pe.reason().map(|r| r.emit()).unwrap_or_else(|| "unknown".to_string());
+                let asked = pe.asked().map(|a| a.emit()).unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "\nFAILED: '{}' (Unexpected Runtime Error)\nPROGRAM CRASHED WITH: {} (reason: {}, asked: {})\nCRASH STACK:          {}\nEXPECTED CLEAN STACK: {}\n",
+                    description.as_deref().unwrap_or_default(),
+                    Item::Error(pe.clone()).emit(),
+                    reason,
+                    asked,
+                    prog_env.stack.to_list().iter().emit(),
+                    exp_env.stack.to_list().iter().emit()
+                );
+                Some(Error::test_assertion_with_reason(
+                    program,
+                    expected_prog,
+                    prog_env.stack.to_list(),
+                    "Unexpected Runtime Error",
+                ))
+            }
+            (None, Some(ee)) => {
+                let reason = ee.reason().map(|r| r.emit()).unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "\nFAILED: '{}' (Missing Expected Error)\nEXPECTED ERROR:     {} (reason: {})\nACTUAL CLEAN STACK: {}\n",
+                    description.as_deref().unwrap_or_default(),
+                    Item::Error(ee.clone()).emit(),
+                    reason,
+                    prog_env.stack.to_list().iter().emit()
+                );
+                Some(Error::test_assertion_with_reason(
+                    program,
+                    expected_prog,
+                    prog_env.stack.to_list(),
+                    "Missing Expected Error",
+                ))
+            }
+            (Some(pe), Some(ee)) => {
+                let reasons_match = pe.reason() == ee.reason();
+                let asked_match = match (pe.asked(), ee.asked()) {
+                    (Some(pa), Some(ea)) => {
+                        match coll::List::try_derive(ea.clone()) {
+                            Ok(l) if l.is_empty() => true,
+                            _ => pa == ea,
+                        }
+                    }
+                    (_, None) => true,
+                    _ => true,
+                };
+                let error_matches = reasons_match && asked_match;
+
+                let p_underlying: Vec<_> = prog_env.stack.iter().skip(1).cloned().collect();
+                let exp_underlying: Vec<_> = exp_env.stack.iter().skip(1).cloned().collect();
+                let stack_matches = p_underlying == exp_underlying;
+
+                if error_matches && stack_matches {
+                    let reason = pe.reason().map(|r| r.emit()).unwrap_or_else(|| "unknown".to_string());
+                    if let Some(ref desc) = description {
+                        println!("PASSED: '{}' (Expected error {:?} raised)", desc, reason);
+                    } else {
+                        println!(
+                            "PASSED: Expected error {:?} raised with matching stack",
+                            reason
+                        );
+                    }
+                    None
+                } else if !error_matches {
+                    println!(
+                        "\nFAILED: '{}' (Error Mismatch)\nEXPECTED ERROR: {:?} (asked: {:?})\nACTUAL ERROR:   {:?} (asked: {:?})\n",
+                        description.as_deref().unwrap_or_default(),
+                        ee.reason().map(|r| r.emit()),
+                        ee.asked().map(|a| a.emit()),
+                        pe.reason().map(|r| r.emit()),
+                        pe.asked().map(|a| a.emit())
+                    );
+                    Some(Error::test_assertion_with_reason(
+                        program,
+                        expected_prog,
+                        prog_env.stack.to_list(),
+                        "Error Mismatch",
+                    ))
+                } else {
+                    println!(
+                        "\nFAILED: '{}' (Stack Mismatch on Error)\nBOTH FAILED WITH:     {:?}\nEXPECTED UNDERLYING:  {}\nACTUAL UNDERLYING:    {}\n",
+                        description.as_deref().unwrap_or_default(),
+                        pe.reason().map(|r| r.emit()),
+                        coll::List::from(exp_underlying).iter().emit(),
+                        coll::List::from(p_underlying).iter().emit()
+                    );
+                    Some(Error::test_assertion_with_reason(
+                        program,
+                        expected_prog,
+                        prog_env.stack.to_list(),
+                        "Stack Mismatch on Error",
+                    ))
+                }
+            }
         }
     }
 
@@ -412,6 +518,8 @@ mod tests {
     #[test_case("encodejson")]
     #[test_case("environment")]
     #[test_case("environment?" ; "is_environment")]
+    #[test_case("error")]
+    #[test_case("error?" ; "is_error")]
     #[test_case("eval-step")]
     #[test_case("evaluate")]
     #[test_case("even?" ; "is_even")]
