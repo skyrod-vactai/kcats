@@ -214,7 +214,7 @@ impl TryDerive<Item> for Error {
                 Ok(e)
             }
             Item::Word(w) => {
-                let mut e = Error::create(coll::List::default(), &w.to_string(), Option::<Item>::None);
+                let mut e = Error::create(coll::List::default(), &w.data, Option::<Item>::None);
                 e.is_handled = true;
                 Ok(e)
             }

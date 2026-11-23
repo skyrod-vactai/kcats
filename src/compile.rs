@@ -429,6 +429,14 @@ pub fn compile_recur_with_dict(
 
     let mut ops = Vec::new();
 
+    let mut list = cont::List::new();
+    list.push_back(crate::types::Item::List(Box::new(pred.clone())));
+    list.push_back(crate::types::Item::List(Box::new(true_branch.clone())));
+    list.push_back(crate::types::Item::List(Box::new(false_branch.clone())));
+    list.push_back(crate::types::Item::List(Box::new(combinator.clone())));
+    list.push_back(crate::fit!("🪆"));
+    list.push_back(crate::fit!("▶️"));
+
     // Non-TCO (push program back to stack)
     if !is_execute_first {
         let mut pred_chunk = compile_with_dict(pred, dict);
@@ -442,15 +450,8 @@ pub fn compile_recur_with_dict(
         true_chunk.ops.pop();
         ops.extend(true_chunk.ops);
 
-        let mut list = cont::List::new();
-        list.push_back(crate::types::Item::List(Box::new(pred.clone())));
-        list.push_back(crate::types::Item::List(Box::new(true_branch.clone())));
-        list.push_back(crate::types::Item::List(Box::new(false_branch.clone())));
-        list.push_back(crate::types::Item::List(Box::new(combinator.clone())));
-        list.push_back(crate::fit!("🪆"));
-        list.push_back(crate::fit!("▶️"));
         let mut prog = crate::types::container::program::Program::default();
-        prog.prepend(list);
+        prog.prepend(list.clone());
         ops.push(Op::Push(Item::Program(Box::new(prog))));
 
         let mut comb_chunk = compile_with_dict(combinator, dict);
@@ -468,7 +469,10 @@ pub fn compile_recur_with_dict(
         ops.extend(then_chunk.ops);
         ops.push(Op::Return);
 
-        return Chunk { ops, source: None };
+        return Chunk {
+            ops,
+            source: Some(list),
+        };
     }
 
     // TCO or Flattened Loop
@@ -526,7 +530,10 @@ pub fn compile_recur_with_dict(
         ops.push(Op::PopLoopCounter);
     }
     ops.push(Op::Return);
-    Chunk { ops, source: None }
+    Chunk {
+        ops,
+        source: Some(list),
+    }
 }
 
 #[cfg(test)]

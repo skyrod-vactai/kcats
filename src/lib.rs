@@ -377,8 +377,8 @@ mod tests {
                 };
                 let error_matches = reasons_match && asked_match;
 
-                let p_underlying: Vec<_> = prog_env.stack.iter().skip(1).cloned().collect();
-                let exp_underlying: Vec<_> = exp_env.stack.iter().skip(1).cloned().collect();
+                let p_underlying: Vec<_> = prog_env.stack.to_list().iter().skip(1).cloned().collect();
+                let exp_underlying: Vec<_> = exp_env.stack.to_list().iter().skip(1).cloned().collect();
                 let stack_matches = p_underlying == exp_underlying;
 
                 if error_matches && stack_matches {
