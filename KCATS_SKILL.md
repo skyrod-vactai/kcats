@@ -191,7 +191,7 @@ In `kcats`, any list of `[key value]` pairs like `[[name "Laptop"] [price 1000]]
 | `update` | update-in | `( assoc [key_path] [prog] -- new_assoc )` | `[[a 1] [b 2]] [b] [10 +] update` $\rightarrow$ `[[a 1] [b 12]] association` |
 | `unassign` | dissoc-in | `( assoc [key_path] -- new_assoc )` | `[[a 1] [b 2]] [a] unassign` $\rightarrow$ `[[b 2]] association` |
 | `label` | stack to assoc | `( valN ... val1 [key1 ... keyN] -- assoc )` | Pairs `key1` with **ToS (`val1`)**, `key2` with 2nd (`val2`), etc.: `"Alice" 30 [age name] label` $\rightarrow$ `[[age 30] [name "Alice"]] association` |
-| `🤹` | juggle | `( assoc [k1 k2 ...] [prog] -- assoc result )` | **Immediate!** Extracts keys `k1 k2...` onto stack (in order: `k1` deepest, last key on ToS), runs `[prog]` shielded so `assoc` is preserved beneath the result! `[[x 3] [y 4]] [x y] [👥 * [👥 *] 🪄 + sqrt] 🤹` $\rightarrow$ `[[x 3] [y 4]] association 5`. |
+| `🤹` | juggle | `( assoc [k1 k2 ...] [prog] -- assoc result )` | **Immediate!** Extracts keys onto stack with **`k1` on ToS**, `k2` 2nd, etc., runs `[prog]` shielded (`••🛡️`) so `assoc` is preserved beneath the result! `[[x 3] [y 4]] [x y] [[👥 *] both + sqrt] 🤹` $\rightarrow$ `[[x 3] [y 4]] association 5`. |
 
 ### Generators (Lazy Infinite / Streaming Sequences)
 Generators live on the stack (usually wrapped inside a list context and run with `reap` or `assemble`):
