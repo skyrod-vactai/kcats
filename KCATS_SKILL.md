@@ -15,6 +15,25 @@ Whenever you write `kcats` code:
 
 ---
 
+## 1A. Idioms vs. Anti-Patterns (Writing *Good* `kcats`)
+
+1. **Compose Combinator Outputs as Data (`🔗`), Don't Re-Wrap with `▶️`**:
+   * Combinators like `🛡️` return a **program list**. To append more steps, join (`🔗`) onto that program directly instead of wrapping the whole expression in `[... ▶️ ...]`:
+   * **Anti-pattern**: `["racecar" "hello"] [[reverse] 🛡️ ▶️ =] 🚜 ▶️`
+   * **Idiom**: `["racecar" "hello"] [reverse] 🛡️ [=] 🔗 🚜 ▶️`
+2. **Don't Drop Scratch Items at the End of Shielded Contexts (`🛡️`, `•🛡️`, `🚜`, `🧲`, `🤹`)**:
+   * `🛡️`, `•🛡️` (which powers `🚜`!), `🧲`, and `🤹` **only inspect ToS** when the quotation finishes and automatically discard the entire scratch stack beneath ToS before restoring the outer stack! Never waste `🗑️` dropping leftover items beneath your final ToS value inside `🚜` or `🛡️`:
+   * **Anti-pattern**: `1 16 1 range [[[[15 mod zero?] [🗑️ 🗑️ "FizzBuzz"]] [[3 mod zero?] [🗑️ 🗑️ "Fizz"]] [[5 mod zero?] [🗑️ 🗑️ "Buzz"]]] decide] 🚜 ▶️`
+   * **Idiom**: `1 16 1 range [[[[15 mod zero?] ["FizzBuzz"]] [[3 mod zero?] ["Fizz"]] [[5 mod zero?] ["Buzz"]]] decide] 🚜 ▶️`
+   * *(Contrast: if `decide` runs directly on the live outer stack—NOT inside `🚜`/`🛡️`—then items left beneath ToS remain on the live stack, so `🗑️` IS needed there.)*
+3. **Use `set` Directly Without Converting Back to `list`**:
+   * `set` is a first-class `sized` container: `sort` (`[1 3 3 2] set 🔳 sort` $\rightarrow$ `[1 2 3]`), `🚜`, `🧲`, `🪜`, `📏`, `📤`, and `contains?` all work natively on sets.
+4. **Factor Repeated Pipelines with `both`, `🚜 ▶️`, `🛡️`, and `times`**:
+   * **Anti-pattern**: `"a" encode key p2pk "a" encode key msg sign ... "c" encode key p2pk "c" encode key msg sign ...`
+   * **Idiom**: Derive each key once (`[p2pk] 🛡️ ▶️`), apply identical transformations to 2 stack items with `both`, or map over $N$ items with `🚜 ▶️`.
+
+---
+
 ## 1. Core Mental Model & Critical Rules
 
 ### Stack Orientation & Printing Order
