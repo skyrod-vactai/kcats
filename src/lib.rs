@@ -512,6 +512,7 @@ mod tests {
     #[test_case("dec")]
     #[test_case("decodejson")]
     #[test_case("difference")]
+    #[test_case("disassemble")]
     #[test_case("emit")]
     #[test_case("empty")]
     #[test_case("empty?" ; "is_empty")]

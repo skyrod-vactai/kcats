@@ -312,7 +312,7 @@ lazy_static! {
         ("trace", Box::leak(Box::new(f_stack1(get_trace)))),
         ("dec", Box::leak(Box::new(f_stack1(ok1(dec))))),
         ("decache", Box::leak(Box::new(f_result(read_blob)))),
-        ("disassemble", Box::leak(Box::new(disassemble))),
+        ("disassemble", Box::leak(Box::new(f_result(disassemble)))),
        // ("decide", Box::leak(Box::new(decide))),
         ("decodejson", Box::leak(Box::new(f_stack1(decode_json)))),
         ("dictmerge", Box::leak(Box::new(f_result(dictmerge)))),
@@ -1648,28 +1648,73 @@ pub fn read_blob(env: &mut Environment) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn disassemble(env: &mut Environment) -> StepResult {
-    let item = env.pop();
-    let string_repr = match item {
-        Item::List(l) => {
-            let chunk = crate::compile::compile_with_dict(&l, &env.dictionary);
-            format!("{:?}", chunk.ops)
-        }
-        Item::Word(w) => {
-            let dfn = env.dictionary.get_entry(&w);
-            if let Some(entry) = dfn {
-                match entry.definition {
-                    dict::Executable::Axiom(_) => format!("Axiom(<native code>)"),
-                    dict::Executable::Derived(chunk) => format!("{:?}", chunk.ops),
-                }
-            } else {
-                format!("Undefined word")
+pub fn disassemble(env: &mut Environment) -> Result<(), Error> {
+    use crate::types::container::program::{Chunk, Op};
+
+    fn op_to_item(op: &Op) -> Item {
+        match op {
+            Op::Push(item) => list!(item.clone(), "push").fit(),
+            Op::Call(w) => list!(Item::Word(*w), "call").fit(),
+            Op::Execute(chunk) => list!(chunk_to_item(chunk), "execute").fit(),
+            Op::Dip(chunk) => list!(chunk_to_item(chunk), "dip").fit(),
+            Op::Shield(chunk) => list!(chunk_to_item(chunk), "shield").fit(),
+            Op::Jump(offset) => list!(*offset as Int, "jump").fit(),
+            Op::JumpIfTrue(offset) => list!(*offset as Int, "jump-if-true").fit(),
+            Op::JumpIfFalse(offset) => list!(*offset as Int, "jump-if-false").fit(),
+            Op::JumpIfFalseKeepIfTrue(offset) => {
+                list!(*offset as Int, "jump-if-false-keep-if-true").fit()
+            }
+            Op::IncLoopCounter(idx) => list!(*idx as Int, "inc-loop-counter").fit(),
+            Op::DecLoopCounter(idx) => list!(*idx as Int, "dec-loop-counter").fit(),
+            Op::PushLoopCounter => list!("push-loop-counter").fit(),
+            Op::PopLoopCounter => list!("pop-loop-counter").fit(),
+            Op::JumpIfLoopCounterZero(idx, offset) => {
+                list!(*idx as Int, *offset as Int, "jump-if-loop-counter-zero").fit()
+            }
+            Op::Return => list!("return").fit(),
+            Op::Shuffle { pops, pushes } => {
+                let pushes_list: coll::List = pushes.iter().map(|&idx| (idx as Int).fit()).collect();
+                let meta: assoc::AssociationContent = vec![
+                    (fit!("pops"), (*pops as Int).fit()),
+                    (fit!("pushes"), Item::derive(pushes_list)),
+                ]
+                .into_iter()
+                .collect();
+                list!(Item::derive(meta), "shuffle").fit()
             }
         }
-        _ => format!("Cannot disassemble {:?}", item),
+    }
+
+    fn chunk_to_item(chunk: &Chunk) -> Item {
+        let ops: coll::List = chunk.ops.iter().map(op_to_item).collect();
+        Item::derive(ops)
+    }
+
+    let item = env.pop();
+    let result = match item {
+        Item::List(l) => {
+            let chunk = crate::compile::compile_with_dict(&l, &env.dictionary);
+            chunk_to_item(&chunk)
+        }
+        Item::Word(w) => {
+            if let Some(entry) = env.dictionary.get_entry(&w) {
+                match entry.definition {
+                    dict::Executable::Axiom(b) => list!(list!(Item::derive((*b).clone()), "axiom")).fit(),
+                    dict::Executable::Derived(chunk) => chunk_to_item(&chunk),
+                }
+            } else {
+                return Err(Error::undefined(w));
+            }
+        }
+        other => {
+            return Err(Error::expected(
+                fit!("program-or-word"),
+                vec![other],
+            ));
+        }
     };
-    env.push(Item::String(Box::new(string_repr)));
-    StepResult::Done
+    env.push(result);
+    Ok(())
 }
 
 /// Writes a given binary object to the cache. Supports [Bytes], and
