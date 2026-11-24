@@ -10,7 +10,7 @@ description: Comprehensive reference, stack discipline rules, idioms, and verifi
 Whenever you write `kcats` code:
 1. **Track the stack state explicitly** after every step (bottom-to-top: `[bottom ... Next-on-Stack Top-of-Stack]`).
 2. **Use canonical emoji words** (never deprecated English aliases like `swap`, `clone`, `drop`, `shield`, `execute`, `dip`, `filter`, `map`, `lookup`).
-3. **Build compositionally (bottom-up)**: Test small 1–5 line expressions in isolation before composing them into larger programs or wrapping them in `🩹` error handlers (which mask stack/type errors).
+3. **Build compositionally (bottom-up) and stay DRY**: Test small 1–5 line expressions in isolation before composing them into larger programs or wrapping them in `🩹` error handlers. Never copy-paste the same pipeline for two inputs—use `👥` / `🛡️` to reuse computed values (such as derived keys), `both` to run an operation on the top 2 stack items, or `🚜 ▶️` to map over a list of inputs!
 4. **Verify with the oracle (always with a timeout)**: Run `timeout 5s /home/v/workspace/kcats/target/debug/kcats -p '<program>'` to verify output and ensure no leftover items or unhandled error objects remain on the stack.
 
 ---
@@ -215,14 +215,13 @@ Generators live on the stack (usually wrapped inside a list context and run with
     "[[sanitize [[definition [\"[REDACTED]\"]]]] [tag-sender [[definition [[from] 🔀 assign]]]]]" encode
     inscribe 🔀 🎁 [[[text "secret"] [id 1]] "alice" tag-sender [text] [🗑️ sanitize] update] localize
     ```
-  * To **sandbox** an untrusted program by revoking I/O, network, concurrency, or nondeterministic primitives from a dictionary and executing via `confine` (or `environment evaluate`):
-    * **CRITICAL `resolve` RULE**: Entries in `dictionary [words]` are keyed by their **module-namespaced** word (`<module_hash>/file-out`). Always `resolve` each word before `🎁 unassign` so neither bare `file-out` nor explicit `<hash>/file-out` remains in `[words]` or `[lingo]`:
+  * To **sandbox** an untrusted program in a pure-functional dictionary (all 17 I/O, network, filesystem, channel, timer, cache, database, concurrency, and RNG axioms stripped), use the built-in **`functional`** word (`src/kcats/stdlib/dictionary.kcats`) with `confine`:
     ```kcats
-    dictionary [words]
-    [[animate attend cache database decache file-in file-out handoff
-      persist random receiver sender serversocket socket standard timer timestamps]
-     [resolve 🎁 unassign] 🪜 ▶️]
-    update
+    functional [untrusted-program] confine
+    ```
+    * **CRITICAL `resolve` RULE** (when revoking specific subsets of words manually): Entries in `dictionary [words]` are keyed by their **module-namespaced** word (`<module_hash>/file-out`). Always `resolve` each word before `🎁 unassign`:
+    ```kcats
+    dictionary [words] [[file-in file-out socket serversocket] [resolve 🎁 unassign] 🪜 ▶️] update
     [untrusted-program] confine
     ```
 * **Multi-threaded Pipes & Channels (`handoff`, `fork`, `animate`, `attend`, `timer`)**:
@@ -238,8 +237,8 @@ Generators live on the stack (usually wrapped inside a list context and run with
   * `item hash` $\rightarrow$ SHA-256 `bytes` (hashes `bytes` directly, `string` via `encode`, or canonicalizes lists/programs via `🎁 emit encode hashbytes`).
   * **Universal `authenticate` `( script-hash script proof-list -- msg-bytes-or-🔳 )`**:
     1. Verifies `hash(script) == script-hash` **before** parsing or executing `script`.
-    2. Evaluates the parsed lock program inside a pure-functional `environment` (`pure-dictionary` with all 17 impure axioms unassigned via `[resolve 🎁 unassign]`, and `stack` initialized to `proof-list`).
-    3. Built-in composable lock constructors: `keypair p2pk`, `keypair delegated` (direct `[sig msg]` or recursive `[delegation-sig child-script child-proof]`), and `[member-hashes] M threshold` ($M$-of-$N$ multisig & nested MAST policy trees).
+    2. Evaluates the parsed lock program inside a pure-functional `environment` (`functional` dictionary + `proof-list` stack).
+    3. Built-in composable lock constructors: `keypair p2pk`, `keypair delegated` (direct `[sig msg]` or recursive `[delegation-sig child-script child-proof]`), and `[member-hashes] M threshold` ($M$-of-$N$ multisig & nested MAST policy trees; uses `set` directly since `sort`, `🚜`, `📏`, and `📤` all work natively on sets).
 * **String formatting & conversion**:
   * `[val1 val2] "Hello {}, you have {} messages" format` $\rightarrow$ `"Hello Alice, you have 5 messages"`
   * `42 string` $\rightarrow$ `"42"`; `"42" number` $\rightarrow$ `42`
