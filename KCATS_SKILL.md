@@ -230,14 +230,16 @@ Generators live on the stack (usually wrapped inside a list context and run with
   * **CRITICAL `restore` ORDERING RULE**: `[a b] restore` places `a` at the **bottom** of the new stack and `b` on **ToS**! So if the stack is `in_pipe out_pipe`, `pair` makes `[in_pipe out_pipe]`; use `pair reverse restore` if you want `in_pipe` on bottom and `out_pipe` on top.
   * **CRITICAL `🎒` NESTING RULE**: When packing a template with `🎒` inside a quotation that will itself be passed to a combinator (like `🪜`, `🚜`, `⚖️`, `⏳`) which internally uses `🎒`, **do not leave `1️⃣` visible to the outer `🎒`**! Either run `🎒` first before building the outer combinator, or wrap the inner code so `🎒` runs dynamically at execution time (`[[[...] 🎒 fork animate]] 🍫 ▶️`).
   * **Multiplexing with `attend`**: `[pipe1 pipe2] attend` waits for the first ready pipe and returns `[ready_pipe item_or_nothing]`. Combine with `10 timer` for non-blocking timeouts!
-* **Cryptographic Authentication & Composable Locks (`key`, `sign`, `verify`, `authenticate`)**:
-  * `"seed" encode key` $\rightarrow$ Ed25519 keypair association (`[secret]` can be stripped with `[secret] unassign` before embedding a public key in a lock script).
+* **Cryptographic Authentication & Composable Locks (`key`, `sign`, `verify`, `hash`, `authenticate`, `p2pk`, `delegated`, `threshold`)**:
+  * Loaded by default from `crypto-builtins` and `src/kcats/stdlib/crypto.kcats`!
+  * `"seed" encode key` $\rightarrow$ Ed25519 keypair association (`[secret]` can be stripped with `[secret] unassign`, or pass directly to `p2pk` / `delegated`).
   * `keypair "msg" encode [sign] 🛡️ ▶️` $\rightarrow$ `keypair msg_bytes sig_bytes`.
   * `keypair msg_bytes sig_bytes verify` $\rightarrow$ returns `msg_bytes` (truthy) if valid, or `🔳` if invalid!
+  * `item hash` $\rightarrow$ SHA-256 `bytes` (hashes `bytes` directly, `string` via `encode`, or canonicalizes lists/programs via `🎁 emit encode hashbytes`).
   * **Universal `authenticate` `( script-hash script proof-list -- msg-bytes-or-🔳 )`**:
-    1. Verifies `hash(script) == script-hash` **before** parsing or executing `script` (where `hash` hashes `bytes` directly or canonicalizes lists via `🎁 emit encode hashbytes`).
+    1. Verifies `hash(script) == script-hash` **before** parsing or executing `script`.
     2. Evaluates the parsed lock program inside a pure-functional `environment` (`pure-dictionary` with all 17 impure axioms unassigned via `[resolve 🎁 unassign]`, and `stack` initialized to `proof-list`).
-    3. Because `authenticate` remains in the child's pure dictionary, lock scripts can recursively call `authenticate` to compose `p2pk`, multi-hop `delegated` key hierarchies, $M$-of-$N$ `threshold` multisig, and nested MAST-style policy trees (`examples/crypto_authenticate.kcats`).
+    3. Built-in composable lock constructors: `keypair p2pk`, `keypair delegated` (direct `[sig msg]` or recursive `[delegation-sig child-script child-proof]`), and `[member-hashes] M threshold` ($M$-of-$N$ multisig & nested MAST policy trees).
 * **String formatting & conversion**:
   * `[val1 val2] "Hello {}, you have {} messages" format` $\rightarrow$ `"Hello Alice, you have 5 messages"`
   * `42 string` $\rightarrow$ `"42"`; `"42" number` $\rightarrow$ `42`
