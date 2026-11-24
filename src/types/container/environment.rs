@@ -248,6 +248,7 @@ impl Default for Environment {
                 fit!("generators"),
                 fit!("debug"),
                 fit!("crypto-builtins"),
+                fit!("crypto"),
                 //fit!("more-generators"),
                 //fit!("database"),
             ]
