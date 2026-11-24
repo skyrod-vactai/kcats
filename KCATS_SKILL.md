@@ -177,7 +177,7 @@ All of these construct a program — follow with `▶️` to execute!
 | Emoji / Word | Name | Stack Effect | Example |
 | :--- | :--- | :--- | :--- |
 | `🎒` | pack (backpack) | `( itemN ... item1 [template] -- [filled] )` | **Immediate!** `1️⃣` is ToS ( beneath template), `2️⃣` is 2nd item, etc. `✂️1️⃣` splices a list into the template. Consumes $K$ items where $K$ is the highest index placeholder used! E.g. `10 [20 30] [1️⃣ 2️⃣ ✂️1️⃣] 🎒` $\rightarrow$ `[[20 30] 10 20 30]`. |
-| `⛏️` | unpack (pick) | `( data pattern -- [indexed_vals] assoc_named_vals )` | Matches `data` against `pattern` using `1️⃣`, `2️⃣`, `🏷️name`, `_`, `✂️2️⃣`. |
+| `⛏️` | unpack (pick) | `( data pattern -- [indexed_vals] assoc_named_vals )` | Matches `data` against `pattern` using `1️⃣`..`9️⃣`, `🏷️name`, `_`, and up to **one** splice per list at any position (`✂️1️⃣`, `✂️🏷️name`, or `✂️_`). |
 | `#️⃣⛏️` | unpack to stack | `( data pattern -- valN ... val1 )` | Places `1️⃣` on ToS, `2️⃣` second, etc.! `[10 [20 30]] [1️⃣ [2️⃣ 3️⃣]] #️⃣⛏️` $\rightarrow$ `30 20 10`. |
 | `🏷️⛏️` | unpack to assoc | `( data pattern -- assoc )` | `[10 20] [🏷️x 🏷️y] 🏷️⛏️` $\rightarrow$ `[[x 10] [y 20]] association`. |
 | `🧤` | pattern match | `( data [ [pat1 [prog1]] [pat2 [prog2]] ] 🧤 ▶️ -- * )` | Runs first matching pattern's program with `1️⃣, 2️⃣...` unwrapped on stack (`1️⃣` at bottom, highest index on ToS). |
