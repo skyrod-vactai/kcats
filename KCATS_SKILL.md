@@ -204,6 +204,27 @@ Generators live on the stack (usually wrapped inside a list context and run with
   let ▶️
   ;; -> 30
   ```
+* **Modules & Sandboxing (`inscribe`, `localize`, `confine`, `dictionary`)**:
+  * To inscribe a serialized module and run a program using its words:
+    ```kcats
+    dictionary
+    "[[sanitize [[definition [\"[REDACTED]\"]]]] [tag-sender [[definition [[from] 🔀 assign]]]]]" encode
+    inscribe 🔀 🎁 [[[text "secret"] [id 1]] "alice" tag-sender [text] [🗑️ sanitize] update] localize
+    ```
+  * To **sandbox** an untrusted program by revoking I/O or network primitives from a dictionary and executing via `confine`:
+    ```kcats
+    dictionary [words] [[file-out file-in socket serversocket standard persist database] [[🎁 unassign] 🪜 ▶️] 🎒 ▶️] update
+    [untrusted-program] confine
+    ```
+* **Multi-threaded Pipes & Channels (`handoff`, `fork`, `animate`, `attend`, `timer`)**:
+  * **CRITICAL PIPE LIFECYCLE RULE**: A `handoff` channel only signals end-of-stream (`🔳`) when **all** sender copies are closed or dropped! When you `fork` a producer or worker environment, it inherits a copy of the entire outer stack. Always clean the forked worker's stack with `🎁 restore` (or `pair reverse restore` for `[in_pipe out_pipe]`) so it doesn't hold extra unused pipe clones, and drop (`🗑️` / `•🗑️`) the main thread's copy of `in_pipe` before collecting from `out_pipe`!
+  * **CRITICAL `restore` ORDERING RULE**: `[a b] restore` places `a` at the **bottom** of the new stack and `b` on **ToS**! So if the stack is `in_pipe out_pipe`, `pair` makes `[in_pipe out_pipe]`; use `pair reverse restore` if you want `in_pipe` on bottom and `out_pipe` on top.
+  * **CRITICAL `🎒` NESTING RULE**: When packing a template with `🎒` inside a quotation that will itself be passed to a combinator (like `🪜`, `🚜`, `⚖️`, `⏳`) which internally uses `🎒`, **do not leave `1️⃣` visible to the outer `🎒`**! Either run `🎒` first before building the outer combinator, or wrap the inner code so `🎒` runs dynamically at execution time (`[[[...] 🎒 fork animate]] 🍫 ▶️`).
+  * **Multiplexing with `attend`**: `[pipe1 pipe2] attend` waits for the first ready pipe and returns `[ready_pipe item_or_nothing]`. Combine with `10 timer` for non-blocking timeouts!
+* **Cryptographic Authentication (`key`, `sign`, `verify`)**:
+  * `"seed" encode key` $\rightarrow$ Ed25519 keypair association.
+  * `keypair "msg" encode [sign] 🛡️ ▶️` $\rightarrow$ `keypair msg_bytes sig_bytes`.
+  * `keypair msg_bytes sig_bytes verify` $\rightarrow$ returns `msg_bytes` (truthy) if valid, or `🔳` if invalid!
 * **String formatting & conversion**:
   * `[val1 val2] "Hello {}, you have {} messages" format` $\rightarrow$ `"Hello Alice, you have 5 messages"`
   * `42 string` $\rightarrow$ `"42"`; `"42" number` $\rightarrow$ `42`
@@ -213,3 +234,4 @@ Generators live on the stack (usually wrapped inside a list context and run with
 * **Error Recovery (`🩹`)**:
   * `[risky_prog] [handler_prog] 🩹 ▶️`
   * If `[risky_prog]` fails, the stack is restored to its snapshot before `[risky_prog]`, the error object is pushed on ToS, and `[handler_prog]` runs (typically starting with `🗑️` to drop the error object).
+
