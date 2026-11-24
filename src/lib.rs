@@ -244,7 +244,7 @@ mod tests {
     use crate::types::container as coll;
     use crate::types::container::{environment::Environment, error::Error};
     use crate::types::{Item, Word};
-    use crate::{fit, list};
+    use crate::list;
 
     use test_case::test_case;
 
@@ -707,8 +707,15 @@ mod tests {
 
     #[test_case("key")]
     #[test_case("verify")]
+    #[test_case("hash")]
+    #[test_case("unique")]
+    #[test_case("pure-dictionary" ; "pure_dictionary")]
+    #[test_case("parse-script" ; "parse_script")]
+    #[test_case("authenticate")]
+    #[test_case("p2pk")]
+    #[test_case("delegated")]
+    #[test_case("threshold")]
     fn test_crypto(word: &str) {
-        test_lexicon(word, vec![fit!("crypto-builtins")])
-
-}
+        test_lexicon(word, vec![])
+    }
 }
