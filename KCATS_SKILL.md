@@ -10,16 +10,19 @@ description: Comprehensive reference, stack discipline rules, idioms, and verifi
 Whenever you write `kcats` code:
 1. **Track the stack state explicitly** after every step (bottom-to-top: `[bottom ... Next-on-Stack Top-of-Stack]`).
 2. **Use canonical emoji words** (never deprecated English aliases like `swap`, `clone`, `drop`, `shield`, `execute`, `dip`, `filter`, `map`, `lookup`).
-3. **Verify with the oracle**: Run `/home/v/workspace/kcats/target/debug/kcats -p '<program>'` (or `-f <file>`) to verify output and ensure no leftover items or unhandled error objects remain on the stack.
+3. **Build compositionally (bottom-up)**: Test small 1–5 line expressions in isolation before composing them into larger programs or wrapping them in `🩹` error handlers (which mask stack/type errors).
+4. **Verify with the oracle (always with a timeout)**: Run `timeout 5s /home/v/workspace/kcats/target/debug/kcats -p '<program>'` to verify output and ensure no leftover items or unhandled error objects remain on the stack.
 
 ---
 
 ## 1. Core Mental Model & Critical Rules
 
-### Stack Orientation
+### Stack Orientation & Printing Order
 * In source code, items pushed left-to-right pile up on the stack from bottom to top:
   * `1 2 3` $\rightarrow$ stack has `1` at bottom, `2` in middle (NoS), `3` on top (ToS).
-  * Note: When printed by the interpreter at program exit, the final stack is printed bottom-to-top (`1 2 3`), **except** `📸` (snapshot) and `🧦` (evert), which capture the stack as a list ordered `[ToS NoS ... bottom]`.
+  * **CRITICAL CLI PRINTING RULE**: At program exit, the `kcats` CLI prints the final stack **ToS-first** (`3 2 1`), matching `📸` (snapshot), which captures the stack as `[ToS NoS ... bottom]`! (Note: `[examples ...]` specs in stdlib files write expected stacks bottom-to-top, whereas raw CLI stdout prints ToS-first.)
+* **Square brackets `[...]` are UNEVALUATED quotations**:
+  * Writing `[expr1 expr2]` creates a literal list of words/items—it does **not** evaluate `expr1` or `expr2`! To build a list of evaluated results, compute them on the stack and combine with `pair`, `triplet`, `🎁`, `📮`, or `🚜 ▶️`.
 * Binary operators (`-`, `/`, `<`, `>`, `<=`, `>=`, `mod`, `quot`, `exp`, `log`) operate in **natural left-to-right push order** (`[a b] -> a op b`):
   * `10 3 -` $\rightarrow$ `7`
   * `12 3 /` $\rightarrow$ `4`
@@ -91,13 +94,13 @@ Whenever you write `kcats` code:
 | `🛡️` | shield | `( [prog] -- [shielded_prog] )` | **Non-destructive evaluation!** When `▶️`d, runs `[prog]` on a copy of the stack and pushes ONLY its ToS result onto the original stack! E.g. `1 2 [=] 🛡️ ▶️` $\rightarrow$ `1 2 🔳`. |
 | `•🛡️` | shielddown | `( [prog] -- [shielded_prog] )` | Protects all stack items **except ToS** (consumes ToS, pushes result). |
 | `••🛡️` | shielddeep | `( [prog] -- [shielded_prog] )` | Protects all stack items **except top 2 items** (consumes top 2, pushes result). |
-| `💉` | injection | `( [list] [prog] -- [injected_prog] )` | When `▶️`d, runs `[prog]` using `[list]` as its isolated stack! `10 [4 5 6] [* +] 💉 ▶️` $\rightarrow$ `10 [26]`. |
+| `💉` | injection | `( [a b c] [prog] -- [injected_prog] )` | When `▶️`d, runs `[prog]` on an isolated stack with **`a` on ToS**, `b` on 2nd, `c` at bottom, returning `[final_ToS final_NoS ...]`. `10 [4 5 6] [* +] 💉 ▶️` $\rightarrow$ `10 [26]`. |
 
 ### Branching, Conditionals & Loops
 | Emoji / Word | Name | Stack Effect / Signature | Crucial Details |
 | :--- | :--- | :--- | :--- |
-| `↔️` | branch | `( cond [yes] [no] -- * )` | **Consumes `cond`!** If `cond` is truthy, runs `[yes]`, else `[no]`. |
-| `⚖️` | if / scales | `( [cond] [yes] [no] -- [if_prog] )` | Builds an if-program. **Note**: `[cond]` runs directly on the stack, and `↔️` consumes the boolean result of `[cond]`. If `[cond]` is shielded (`[0 >] 🛡️`), the original value is still on the stack! |
+| `↔️` | branch | `( cond [yes] [no] -- * )` | **ASYMMETRIC `cond` RULE**: If `cond` is **truthy**, `↔️` **KEEPS `cond` on ToS** and runs `[yes]` (so start `[yes]` with `🗑️` if `cond` was just a boolean flag, or keep it if `cond` is a useful value like `verify`'s returned `msg_bytes`!). If `cond` is **falsy** (`🔳` / `""`), `↔️` **DROPS `cond`** and runs `[no]`! |
+| `⚖️` | if / scales | `( [cond] [yes] [no] -- [if_prog] )` | Builds an if-program using `↔️`: runs `[cond]`; if truthy, **leaves `[cond]`'s truthy result on ToS** and runs `[yes]` (start `[yes]` with `🗑️` to discard it); if falsy, drops the falsy result and runs `[no]`. |
 | `when` | when | `( [cond] [yes] -- [when_prog] )` | Equivalent to `🔳 ⚖️`. |
 | `decide` | cond | `( [[ [c1] [b1] ] [ [c2] [b2] ] ...] -- * )` | Runs first `[bi]` whose `[ci]` passes. Automatically shields stack during `[ci]` tests, and leaves test result on ToS of `[bi]` (so `[bi]` usually starts with `🗑️` if it wants to discard the test result!). |
 | `⏳` | while | `( [pred] [body] -- [while_prog] )` | **CRITICAL**: `⏳` is `[🔳 [▶️] 🪆]`. When `[pred]` runs, if true, **its truthy result remains on ToS when `[body]` starts**, unless `[pred]` didn't use `🛡️`. If you use `[...] 🛡️` as `[pred]`, **start `[body]` with `🗑️`** to drop the boolean test result! When `[pred]` returns `🔳` (false), `⏳` automatically drops the `🔳` and exits! |
@@ -168,7 +171,7 @@ In `kcats`, any list of `[key value]` pairs like `[[name "Laptop"] [price 1000]]
 | `assign` | assoc-in | `( assoc [key_path] val -- new_assoc )` | `[[a 1]] [b c] 99 assign` $\rightarrow$ `[[a 1] [b [[c 99]] association]] association` |
 | `update` | update-in | `( assoc [key_path] [prog] -- new_assoc )` | `[[a 1] [b 2]] [b] [10 +] update` $\rightarrow$ `[[a 1] [b 12]] association` |
 | `unassign` | dissoc-in | `( assoc [key_path] -- new_assoc )` | `[[a 1] [b 2]] [a] unassign` $\rightarrow$ `[[b 2]] association` |
-| `label` | stack to assoc | `( valN ... val1 [key1 ... keyN] -- assoc )` | `"Alice" 30 [age name] label` $\rightarrow$ `[[age 30] [name "Alice"]] association` |
+| `label` | stack to assoc | `( valN ... val1 [key1 ... keyN] -- assoc )` | Pairs `key1` with **ToS (`val1`)**, `key2` with 2nd (`val2`), etc.: `"Alice" 30 [age name] label` $\rightarrow$ `[[age 30] [name "Alice"]] association` |
 | `🤹` | juggle | `( assoc [k1 k2 ...] [prog] -- assoc result )` | **Immediate!** Extracts keys `k1 k2...` onto stack (in order: `k1` deepest, last key on ToS), runs `[prog]` shielded so `assoc` is preserved beneath the result! `[[x 3] [y 4]] [x y] [👥 * [👥 *] 🪄 + sqrt] 🤹` $\rightarrow$ `[[x 3] [y 4]] association 5`. |
 
 ### Generators (Lazy Infinite / Streaming Sequences)
@@ -205,15 +208,21 @@ Generators live on the stack (usually wrapped inside a list context and run with
   ;; -> 30
   ```
 * **Modules & Sandboxing (`inscribe`, `localize`, `confine`, `dictionary`)**:
+  * **CRITICAL MODULE `[spec]` ORDER**: In module word definitions (`[[word [[spec [[in1 in2 ...] [out1 ...]]] [definition [...]]]]]`), `[spec]` lists stack inputs and outputs **ToS-first** (`in1` is ToS, `in2` is 2nd, etc.), and `kcats` enforces input types at runtime!
   * To inscribe a serialized module and run a program using its words:
     ```kcats
     dictionary
     "[[sanitize [[definition [\"[REDACTED]\"]]]] [tag-sender [[definition [[from] 🔀 assign]]]]]" encode
     inscribe 🔀 🎁 [[[text "secret"] [id 1]] "alice" tag-sender [text] [🗑️ sanitize] update] localize
     ```
-  * To **sandbox** an untrusted program by revoking I/O or network primitives from a dictionary and executing via `confine`:
+  * To **sandbox** an untrusted program by revoking I/O, network, concurrency, or nondeterministic primitives from a dictionary and executing via `confine` (or `environment evaluate`):
+    * **CRITICAL `resolve` RULE**: Entries in `dictionary [words]` are keyed by their **module-namespaced** word (`<module_hash>/file-out`). Always `resolve` each word before `🎁 unassign` so neither bare `file-out` nor explicit `<hash>/file-out` remains in `[words]` or `[lingo]`:
     ```kcats
-    dictionary [words] [[file-out file-in socket serversocket standard persist database] [[🎁 unassign] 🪜 ▶️] 🎒 ▶️] update
+    dictionary [words]
+    [[animate attend cache database decache file-in file-out handoff
+      persist random receiver sender serversocket socket standard timer timestamps]
+     [resolve 🎁 unassign] 🪜 ▶️]
+    update
     [untrusted-program] confine
     ```
 * **Multi-threaded Pipes & Channels (`handoff`, `fork`, `animate`, `attend`, `timer`)**:
@@ -221,10 +230,14 @@ Generators live on the stack (usually wrapped inside a list context and run with
   * **CRITICAL `restore` ORDERING RULE**: `[a b] restore` places `a` at the **bottom** of the new stack and `b` on **ToS**! So if the stack is `in_pipe out_pipe`, `pair` makes `[in_pipe out_pipe]`; use `pair reverse restore` if you want `in_pipe` on bottom and `out_pipe` on top.
   * **CRITICAL `🎒` NESTING RULE**: When packing a template with `🎒` inside a quotation that will itself be passed to a combinator (like `🪜`, `🚜`, `⚖️`, `⏳`) which internally uses `🎒`, **do not leave `1️⃣` visible to the outer `🎒`**! Either run `🎒` first before building the outer combinator, or wrap the inner code so `🎒` runs dynamically at execution time (`[[[...] 🎒 fork animate]] 🍫 ▶️`).
   * **Multiplexing with `attend`**: `[pipe1 pipe2] attend` waits for the first ready pipe and returns `[ready_pipe item_or_nothing]`. Combine with `10 timer` for non-blocking timeouts!
-* **Cryptographic Authentication (`key`, `sign`, `verify`)**:
-  * `"seed" encode key` $\rightarrow$ Ed25519 keypair association.
+* **Cryptographic Authentication & Composable Locks (`key`, `sign`, `verify`, `authenticate`)**:
+  * `"seed" encode key` $\rightarrow$ Ed25519 keypair association (`[secret]` can be stripped with `[secret] unassign` before embedding a public key in a lock script).
   * `keypair "msg" encode [sign] 🛡️ ▶️` $\rightarrow$ `keypair msg_bytes sig_bytes`.
   * `keypair msg_bytes sig_bytes verify` $\rightarrow$ returns `msg_bytes` (truthy) if valid, or `🔳` if invalid!
+  * **Universal `authenticate` `( script-hash script proof-list -- msg-bytes-or-🔳 )`**:
+    1. Verifies `hash(script) == script-hash` **before** parsing or executing `script` (where `hash` hashes `bytes` directly or canonicalizes lists via `🎁 emit encode hashbytes`).
+    2. Evaluates the parsed lock program inside a pure-functional `environment` (`pure-dictionary` with all 17 impure axioms unassigned via `[resolve 🎁 unassign]`, and `stack` initialized to `proof-list`).
+    3. Because `authenticate` remains in the child's pure dictionary, lock scripts can recursively call `authenticate` to compose `p2pk`, multi-hop `delegated` key hierarchies, $M$-of-$N$ `threshold` multisig, and nested MAST-style policy trees (`examples/crypto_authenticate.kcats`).
 * **String formatting & conversion**:
   * `[val1 val2] "Hello {}, you have {} messages" format` $\rightarrow$ `"Hello Alice, you have 5 messages"`
   * `42 string` $\rightarrow$ `"42"`; `"42" number` $\rightarrow$ `42`
