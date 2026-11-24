@@ -1988,7 +1988,6 @@ fn stackpoint(w: &Word) -> Option<(usize, bool)> {
     None
 }
 
-#[allow(dead_code)]
 fn key(w: &Word) -> Option<(Word, bool)> {
     // Check for splice (scissors + tag + word)
     if let Some(rest) = w.strip_prefix("✂️") {
@@ -2150,16 +2149,30 @@ const WILDCARD: &str = "_";
 /// corresponding value will be extracted from the input and placed at
 /// that location on the stack.
 fn unpack(env: &mut Environment) -> Result<(), Error> {
+    enum SpliceTarget {
+        Positional(usize),
+        Named(Word),
+        Wildcard,
+    }
+
+    fn parse_splice(w: &Word) -> Option<SpliceTarget> {
+        if let Some((slot, true)) = stackpoint(w) {
+            Some(SpliceTarget::Positional(slot))
+        } else if let Some((name, true)) = key(w) {
+            Some(SpliceTarget::Named(name))
+        } else if String::derive(*w) == "✂️_" {
+            Some(SpliceTarget::Wildcard)
+        } else {
+            None
+        }
+    }
+
     fn is_map_variable(w: &Word) -> bool {
         String::derive(*w).starts_with(TAG_EMOJI)
     }
 
     fn is_wildcard(w: &Word) -> bool {
         String::derive(*w) == WILDCARD
-    }
-
-    fn is_catch_all(w: &Word) -> bool {
-        stackpoint(w).map(|(_, splice)| splice).unwrap_or(false)
     }
 
     fn strip_variable(w: &Word) -> Word {
@@ -2178,6 +2191,29 @@ fn unpack(env: &mut Environment) -> Result<(), Error> {
         Error::create(list![a, b, "="], "match failed", Option::<Item>::None)
     }
 
+    fn match_elem(
+        v: &Item,
+        p: &Item,
+        mut updates_map: HashMap<Word, Item>,
+        mut updates_list: PositionalParams<Item>,
+    ) -> Result<(HashMap<Word, Item>, PositionalParams<Item>), Error> {
+        match p {
+            Item::Word(w) => {
+                if let Some((slot, false)) = stackpoint(w) {
+                    updates_list.set(slot, v.clone())?;
+                } else if let Some((name, false)) = key(w) {
+                    updates_map.insert(name, v.clone());
+                } else if is_wildcard(w) || Item::Word(*w) == *v {
+                    // match!
+                } else {
+                    return Err(match_err(*w, v.clone()));
+                }
+                Ok((updates_map, updates_list))
+            }
+            p => destructure(v, p, updates_map, updates_list),
+        }
+    }
+
     fn destructure(
         data: &Item,
         pattern: &Item,
@@ -2194,73 +2230,97 @@ fn unpack(env: &mut Environment) -> Result<(), Error> {
             (Ok(data), Ok(pattern)) => {
                 // We got containers
                 match (data, pattern) {
-                    (coll::Sized::List(mut data_list), coll::Sized::List(pattern_list)) => {
+                    (coll::Sized::List(data_list), coll::Sized::List(pattern_list)) => {
                         let plen = pattern_list.len();
                         let dlen = data_list.len();
 
-                        //println!("destructuring list: {:?}", data_list);
-                        if pattern_list.len() != data_list.len() {
-                            let is_catch = pattern_list
-                                .get(plen - 1)
-                                .and_then(|i| Word::try_derive(i).ok())
-                                .map(|w| is_catch_all(&w))
-                                .unwrap_or(false);
-
-                            if !(is_catch && plen <= dlen + 1) {
-                                // short pattern doesn't match without a catch-all
-                                return Err(Error::create(list!("short-pattern"), "Pattern shorter than list can't match without a catch-all like ✂️1️⃣ at the end of the pattern.", Some(*pattern_list)));
+                        let mut splices: Vec<(usize, SpliceTarget)> = Vec::new();
+                        for i in 0..plen {
+                            if let Some(Item::Word(w)) = pattern_list.get(i) {
+                                if let Some(target) = parse_splice(w) {
+                                    splices.push((i, target));
+                                }
                             }
+                        }
+
+                        if splices.len() > 1 {
+                            return Err(Error::create(
+                                list!("multiple-splices"),
+                                "At most one splice (✂️) placeholder is allowed per list pattern.",
+                                Some(*pattern_list),
+                            ));
                         }
 
                         let mut potential_updates_map: HashMap<Word, Item> = Default::default();
                         let mut potential_updates_list: PositionalParams<Item> = Default::default();
-                        for i in 0..(pattern_list.len()) {
-                            let p = pattern_list.get(i);
-                            let v = data_list.get(i).cloned().unwrap_or_default();
-                            match p {
-                                Some(p) => {
-                                    match p {
-                                        Item::Word(w) => {
-                                            if let Some((slot, is_catch)) = stackpoint(w) {
-                                                //if last pattern item is catch_all
-                                                if i == pattern_list.len() - 1 && is_catch {
-                                                    // gather the rest of the data
-                                                    let rest = data_list.slice(i..);
-                                                    potential_updates_list.set(slot, rest.fit())?;
-                                                } else if is_catch {
-                                                    // catchall not allowed except at end.
-                                                    return Err(
-                                                        Error::create(list!("catch-all"), "Catch-all placeholder is only allowed at the end of the pattern.", Some(*pattern_list))
-                                                       );
-                                                } else {
-                                                    potential_updates_list.set(slot, v)?;
-                                                }
-                                            } else if is_map_variable(w) {
-                                                acc_assoc.insert(strip_variable(w), v);
-                                            } else if is_wildcard(w) || Item::Word(*w) == v {
-                                                // match! but not a variable so continue
-                                            } else {
-                                                // pattern does not match. bail out of list processing
-                                                return Err(match_err(*w, v));
-                                            }
-                                        }
-                                        p => {
-                                            (potential_updates_map, potential_updates_list) =
-                                                destructure(
-                                                    &v,
-                                                    p,
-                                                    potential_updates_map,
-                                                    potential_updates_list,
-                                                )?
-                                        }
-                                    }
+
+                        if let Some((s_idx, target)) = splices.into_iter().next() {
+                            let fixed_len = plen - 1;
+                            if dlen < fixed_len {
+                                return Err(Error::create(
+                                    list!("short-pattern"),
+                                    "List is shorter than fixed elements in pattern.",
+                                    Some(*pattern_list),
+                                ));
+                            }
+                            let splice_len = dlen - fixed_len;
+
+                            // Match prefix before splice
+                            for i in 0..s_idx {
+                                let p = pattern_list.get(i).unwrap();
+                                let v = data_list.get(i).unwrap();
+                                (potential_updates_map, potential_updates_list) = match_elem(
+                                    v,
+                                    p,
+                                    potential_updates_map,
+                                    potential_updates_list,
+                                )?;
+                            }
+
+                            // Bind spliced middle/head/tail slice
+                            let sliced = data_list.clone().slice(s_idx..s_idx + splice_len);
+                            match target {
+                                SpliceTarget::Positional(slot) => {
+                                    potential_updates_list.set(slot, sliced.fit())?;
                                 }
-                                // past end of list
-                                None => {
-                                    break;
+                                SpliceTarget::Named(name) => {
+                                    potential_updates_map.insert(name, sliced.fit());
                                 }
+                                SpliceTarget::Wildcard => {}
+                            }
+
+                            // Match suffix after splice
+                            let suffix_len = plen - 1 - s_idx;
+                            for offset in 0..suffix_len {
+                                let p = pattern_list.get(s_idx + 1 + offset).unwrap();
+                                let v = data_list.get(s_idx + splice_len + offset).unwrap();
+                                (potential_updates_map, potential_updates_list) = match_elem(
+                                    v,
+                                    p,
+                                    potential_updates_map,
+                                    potential_updates_list,
+                                )?;
+                            }
+                        } else {
+                            if plen != dlen {
+                                return Err(Error::create(
+                                    list!("short-pattern"),
+                                    "Pattern shorter than list can't match without a catch-all like ✂️1️⃣ in the pattern.",
+                                    Some(*pattern_list),
+                                ));
+                            }
+                            for i in 0..plen {
+                                let p = pattern_list.get(i).unwrap();
+                                let v = data_list.get(i).unwrap();
+                                (potential_updates_map, potential_updates_list) = match_elem(
+                                    v,
+                                    p,
+                                    potential_updates_map,
+                                    potential_updates_list,
+                                )?;
                             }
                         }
+
                         acc_assoc.extend(potential_updates_map);
                         acc_seq.merge(&potential_updates_list)?;
                         Ok((acc_assoc, acc_seq))
