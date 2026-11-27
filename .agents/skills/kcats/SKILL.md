@@ -1,6 +1,6 @@
 ---
-name: kcats-programming
-description: Comprehensive reference, stack discipline rules, idioms, and verified example corpus for writing programs in the kcats emoji concatenative programming language.
+name: kcats
+description: Comprehensive reference, stack discipline rules, idioms, linter workflow, and verified Subverse corpus for writing programs in the kcats emoji concatenative programming language. Activate whenever writing, reading, debugging, or reviewing kcats (.kcats) programs or Subverse scripts.
 ---
 
 # The `kcats` Programming Language — LLM Reference & Skill
@@ -11,7 +11,12 @@ Whenever you write `kcats` code:
 1. **Track the stack state explicitly** after every step (bottom-to-top: `[bottom ... Next-on-Stack Top-of-Stack]`).
 2. **Use canonical emoji words** (never deprecated English aliases like `swap`, `clone`, `drop`, `shield`, `execute`, `dip`, `filter`, `map`, `lookup`).
 3. **Build compositionally (bottom-up) and stay DRY**: Test small 1–5 line expressions in isolation before composing them into larger programs or wrapping them in `🩹` error handlers. Never copy-paste the same pipeline for two inputs—use `👥` / `🛡️` to reuse computed values (such as derived keys), `both` to run an operation on the top 2 stack items, or `🚜 ▶️` to map over a list of inputs!
-4. **Verify with the oracle (always with a timeout)**: Run `timeout 5s /home/v/workspace/kcats/target/debug/kcats -p '<program>'` to verify output and ensure no leftover items or unhandled error objects remain on the stack.
+4. **Verify correctness with the interpreter oracle (always with a timeout)**:
+   `timeout 5s /home/v/workspace/kcats/target/debug/kcats -p '<program>'`
+5. **Verify style with the pure-`kcats` idiom linter** (must output `🔳`):
+   `timeout 5s /home/v/workspace/kcats/target/debug/kcats -p '"<path-to-file.kcats>" file-out slurp read "/home/v/workspace/kcats/corpus/lint.kcats" file-out slurp read ▶️'`
+6. **Check verified Subverse & language examples on demand**:
+   `/home/v/workspace/kcats/corpus/golden_examples.jsonl` contains 32 reviewed, lint-clean examples across `authentication`, `pipes`, `workflows`, `sandboxing`, `code_organization`, `loops`, `destructuring`, and `generators`.
 
 ---
 
