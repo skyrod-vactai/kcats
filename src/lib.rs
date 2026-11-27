@@ -659,6 +659,7 @@ mod tests {
     #[test_case("times")]
     #[test_case("top")]
     #[test_case("tos")]
+    #[test_case("trace")]
     #[test_case("type")]
     #[test_case("unassign")]
     #[test_case("under")]
