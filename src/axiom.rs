@@ -1216,10 +1216,15 @@ pub fn autoformat(i: Item) -> Result<String, Error> {
     Ok(serialize::auto_format(s.as_str(), 20, 80))
 }
 
-/// Inner function of the interpreter, each call to this function
-/// advances the [Environment] one step of execution.
-pub fn eval_step(env: &mut Environment) -> StepResult {
-    while env.program.0.last().map_or(false, |f| f.is_finished()) {
+fn retire_finished_frames(env: &mut Environment, include_return: bool) {
+    while env.program.0.last().map_or(false, |f| {
+        f.is_finished()
+            || (include_return
+                && matches!(
+                    f.chunk.ops.get(f.ip),
+                    Some(crate::types::container::program::Op::Return)
+                ))
+    }) {
         if let Some(frame) = env.program.0.pop() {
             if let Some(stack) = frame.restore_stack {
                 let top = env.stack.pop_front().unwrap_or(crate::types::Item::Nothing);
@@ -1232,8 +1237,14 @@ pub fn eval_step(env: &mut Environment) -> StepResult {
             }
         }
     }
+}
+
+/// Inner function of the interpreter, each call to this function
+/// advances the [Environment] one step of execution.
+pub fn eval_step(env: &mut Environment) -> StepResult {
+    retire_finished_frames(env, get_error(env).is_none());
     let op = env.program.0.last_mut().and_then(|f| f.next_op());
-    if let Some(op) = op {
+    let res = if let Some(op) = op {
         match op {
             crate::types::container::program::Op::Push(item) => {
                 env.push(item);
@@ -1395,7 +1406,11 @@ pub fn eval_step(env: &mut Environment) -> StepResult {
         }
     } else {
         StepResult::Done
+    };
+    if matches!(res, StepResult::Done) && get_error(env).is_none() {
+        retire_finished_frames(env, true);
     }
+    res
 }
 
 fn reverse(s: coll::Sized) -> Result<coll::Sized, Error> {

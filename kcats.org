@@ -2750,10 +2750,17 @@ internally, to keep track of things like the stack, program, lists etc.
       Shuffle { pops: u8, pushes: Vec<u8> },
   }
 
-  #[derive(Clone, Debug, Default, PartialEq)]
+  #[derive(Clone, Debug, Default)]
   pub struct Chunk {
       pub ops: Vec<Op>,
       pub source: Option<cont::List>,
+      pub source_map: Vec<usize>,
+  }
+
+  impl PartialEq for Chunk {
+      fn eq(&self, other: &Self) -> bool {
+          self.ops == other.ops && self.source == other.source
+      }
   }
 
   #[derive(Clone, Debug)]
@@ -2886,7 +2893,7 @@ internally, to keep track of things like the stack, program, lists etc.
                   let end_idx = f.ip - 1;
                   let unwound_ops = f.chunk.ops[start_idx..end_idx].to_vec();
                   let unwound_frame = Frame {
-                      chunk: Arc::new(Chunk { ops: unwound_ops, source: None }),
+                      chunk: Arc::new(Chunk { ops: unwound_ops, source: None, source_map: Vec::new() }),
                       ip: 0,
                       loop_counters: f.loop_counters.clone(),
                       restore_items: vec![],
@@ -2940,7 +2947,7 @@ internally, to keep track of things like the stack, program, lists etc.
       fn derive(mut p: Program) -> cont::List {
           let mut r = cont::List::new();
           for f in p.0.iter_mut().rev() {
-              r.append(crate::compile::decompile(&f.chunk))
+              r.append(crate::compile::decompile_from(&f.chunk, f.ip))
           }
           r
       }
@@ -7011,9 +7018,11 @@ example, in order to read/write to/from disk).
   /// and generating combinator branches (like `evaluate`, `dip`, `↔️`).
   pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
       let mut ops = Vec::new();
+      let mut source_map = Vec::new();
       let mut vs = VirtualStack::new();
+      let mut vs_src_idx: Option<usize> = None;
 
-      for item in list.iter() {
+      for (src_idx, item) in list.iter().enumerate() {
           match item {
               Item::Word(w) => {
                   let w_str = w.data.as_str();
@@ -7095,6 +7104,9 @@ example, in order to read/write to/from disk).
                   }
 
                   if handled_twiddle {
+                      if vs_src_idx.is_none() {
+                          vs_src_idx = Some(src_idx);
+                      }
                       continue;
                   }
 
@@ -7104,19 +7116,29 @@ example, in order to read/write to/from disk).
                       if let Executable::Derived(ref chunk) = entry.definition {
                           if let Some((pops, pushes)) = chunk_to_shuffle(chunk) {
                               vs.apply_shuffle(pops as usize, &pushes);
+                              if vs_src_idx.is_none() {
+                                  vs_src_idx = Some(src_idx);
+                              }
                               continue;
                           }
                       }
                   }
                   vs.flush(&mut ops);
+                  if ops.len() > source_map.len() {
+                      source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(src_idx));
+                  } else {
+                      vs_src_idx = None;
+                  }
 
                   if w_str == "▶️" {
                       if let Some(Op::Push(Item::List(l))) = ops.last() {
                           let l_clone = l.clone();
                           ops.pop();
+                          let start_src = source_map.pop().unwrap_or(src_idx);
                           let mut chunk = compile_with_dict(&l_clone, dict);
                           chunk.ops.pop(); // remove Return
                           ops.extend(chunk.ops);
+                          source_map.resize(ops.len(), start_src);
                           continue;
                       }
                   // `🪄` (dip) combinator: Pops a block, pops the TOS, runs the block, restores the TOS.
@@ -7126,6 +7148,7 @@ example, in order to read/write to/from disk).
                       if let Some(Op::Push(Item::List(l))) = ops.last() {
                           let l_clone = l.clone();
                           ops.pop();
+                          let start_src = source_map.pop().unwrap_or(src_idx);
                           let chunk = compile_with_dict(&l_clone, dict);
                           if let Some((pops, pushes)) = chunk_to_shuffle(&chunk) {
                               let mut new_pushes = vec![0];
@@ -7133,9 +7156,13 @@ example, in order to read/write to/from disk).
                                   new_pushes.push(idx + 1);
                               }
                               vs.apply_shuffle(pops as usize + 1, &new_pushes);
+                              if vs_src_idx.is_none() {
+                                  vs_src_idx = Some(start_src);
+                              }
                               continue;
                           }
                           ops.push(Op::Dip(std::sync::Arc::new(chunk)));
+                          source_map.push(start_src);
                           continue;
                       }
                   // `•🪄` (dipdown) combinator: Pops a block, hides TOS & NOS, runs block, restores them.
@@ -7143,6 +7170,7 @@ example, in order to read/write to/from disk).
                       if let Some(Op::Push(Item::List(l))) = ops.last() {
                           let l_clone = l.clone();
                           ops.pop();
+                          let start_src = source_map.pop().unwrap_or(src_idx);
                           let inner_chunk = compile_with_dict(&l_clone, dict);
                           if let Some((pops, pushes)) = chunk_to_shuffle(&inner_chunk) {
                               let mut new_pushes = vec![0, 1];
@@ -7150,13 +7178,18 @@ example, in order to read/write to/from disk).
                                   new_pushes.push(idx + 2);
                               }
                               vs.apply_shuffle(pops as usize + 2, &new_pushes);
+                              if vs_src_idx.is_none() {
+                                  vs_src_idx = Some(start_src);
+                              }
                               continue;
                           }
                           let dip_chunk = Chunk {
                               ops: vec![Op::Dip(std::sync::Arc::new(inner_chunk)), Op::Return],
                               source: None,
+                              source_map: Vec::new(),
                           };
                           ops.push(Op::Dip(std::sync::Arc::new(dip_chunk)));
+                          source_map.push(start_src);
                           continue;
                       }
                   // `••🪄` (dipdeep) combinator: Hides the top 3 elements before running the block.
@@ -7164,6 +7197,7 @@ example, in order to read/write to/from disk).
                       if let Some(Op::Push(Item::List(l))) = ops.last() {
                           let l_clone = l.clone();
                           ops.pop();
+                          let start_src = source_map.pop().unwrap_or(src_idx);
                           let inner_chunk = compile_with_dict(&l_clone, dict);
                           if let Some((pops, pushes)) = chunk_to_shuffle(&inner_chunk) {
                               let mut new_pushes = vec![0, 1, 2];
@@ -7171,17 +7205,23 @@ example, in order to read/write to/from disk).
                                   new_pushes.push(idx + 3);
                               }
                               vs.apply_shuffle(pops as usize + 3, &new_pushes);
+                              if vs_src_idx.is_none() {
+                                  vs_src_idx = Some(start_src);
+                              }
                               continue;
                           }
                           let dip_chunk1 = Chunk {
                               ops: vec![Op::Dip(std::sync::Arc::new(inner_chunk)), Op::Return],
                               source: None,
+                              source_map: Vec::new(),
                           };
                           let dip_chunk2 = Chunk {
                               ops: vec![Op::Dip(std::sync::Arc::new(dip_chunk1)), Op::Return],
                               source: None,
+                              source_map: Vec::new(),
                           };
                           ops.push(Op::Dip(std::sync::Arc::new(dip_chunk2)));
+                          source_map.push(start_src);
                           continue;
                       }
                   } else if w_str == "▶️" || w_str == "evaluate" {
@@ -7194,15 +7234,19 @@ example, in order to read/write to/from disk).
                               {
                                   let l_clone = l.clone();
                                   ops.pop();
+                                  source_map.pop();
                                   ops.pop();
+                                  let start_src = source_map.pop().unwrap_or(src_idx);
                                   let mut inner_chunk = compile_with_dict(&l_clone, dict);
                                   inner_chunk.ops.pop(); // remove implicit return
                                   ops.push(Op::Shield(std::sync::Arc::new(inner_chunk)));
+                                  source_map.push(start_src);
                                   continue;
                               }
                           }
                       }
                       ops.push(Op::Call(w.clone()));
+                      source_map.push(src_idx);
                       continue;
                   // `↔️` (branch) combinator: Pops a boolean condition and two blocks. Executes one based on the condition.
                   // We compile this to `JumpIfFalseKeepIfTrue` and `Jump` instructions for native performance.
@@ -7215,7 +7259,9 @@ example, in order to read/write to/from disk).
                               let f_clone = f.clone();
                               let t_clone = t.clone();
                               ops.pop();
+                              source_map.pop();
                               ops.pop();
+                              let start_src = source_map.pop().unwrap_or(src_idx);
 
                               let jump_base_idx = ops.len();
                               ops.push(Op::JumpIfFalseKeepIfTrue(0)); // placeholder
@@ -7240,33 +7286,66 @@ example, in order to read/write to/from disk).
                               ops[jump_start_idx] =
                                   Op::Jump((end_idx as isize) - (jump_start_idx as isize) - 1);
 
+                              source_map.resize(ops.len(), start_src);
                               continue;
                           }
                       }
                   }
 
                   ops.push(Op::Call(w.clone()));
+                  source_map.push(src_idx);
               }
               _ => {
                   vs.flush(&mut ops);
+                  if ops.len() > source_map.len() {
+                      source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(src_idx));
+                  } else {
+                      vs_src_idx = None;
+                  }
                   ops.push(Op::Push(item.clone()));
+                  source_map.push(src_idx);
               }
           }
       }
       vs.flush(&mut ops);
+      if ops.len() > source_map.len() {
+          source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(list.len()));
+      }
       ops.push(Op::Return);
+      source_map.push(list.len());
       Chunk {
           ops,
           source: Some(list.clone()),
+          source_map,
       }
   }
 
   pub fn decompile(chunk: &Chunk) -> cont::List {
+      decompile_from(chunk, 0)
+  }
+
+  pub fn decompile_from(chunk: &Chunk, ip: usize) -> cont::List {
+      if ip == 0 {
+          if let Some(ref source) = chunk.source {
+              return source.clone();
+          }
+      }
+      if ip >= chunk.ops.len() || matches!(chunk.ops.get(ip), Some(Op::Return)) {
+          return cont::List::new();
+      }
       if let Some(ref source) = chunk.source {
-          return source.clone();
+          if !chunk.source_map.is_empty() {
+              let start = chunk
+                  .source_map
+                  .get(ip)
+                  .copied()
+                  .unwrap_or(source.len())
+                  .min(source.len());
+              return source.clone().slice(start..);
+          }
       }
       let mut list = cont::List::new();
-      for op in &chunk.ops {
+      for op in &chunk.ops[ip..] {
           match op {
               Op::Push(item) => list.push_back(item.clone()),
               Op::Call(w) => list.push_back(Item::Word(w.clone())),
@@ -7337,6 +7416,7 @@ example, in order to read/write to/from disk).
           return Chunk {
               ops,
               source: Some(list),
+              source_map: Vec::new(),
           };
       }
 
@@ -7398,6 +7478,7 @@ example, in order to read/write to/from disk).
       Chunk {
           ops,
           source: Some(list),
+          source_map: Vec::new(),
       }
   }
 
@@ -8682,10 +8763,15 @@ We'll define some words as axioms (not in terms of other words, only defined in 
       Ok(serialize::auto_format(s.as_str(), 20, 80))
   }
 
-  /// Inner function of the interpreter, each call to this function
-  /// advances the [Environment] one step of execution.
-  pub fn eval_step(env: &mut Environment) -> StepResult {
-      while env.program.0.last().map_or(false, |f| f.is_finished()) {
+  fn retire_finished_frames(env: &mut Environment, include_return: bool) {
+      while env.program.0.last().map_or(false, |f| {
+          f.is_finished()
+              || (include_return
+                  && matches!(
+                      f.chunk.ops.get(f.ip),
+                      Some(crate::types::container::program::Op::Return)
+                  ))
+      }) {
           if let Some(frame) = env.program.0.pop() {
               if let Some(stack) = frame.restore_stack {
                   let top = env.stack.pop_front().unwrap_or(crate::types::Item::Nothing);
@@ -8698,8 +8784,14 @@ We'll define some words as axioms (not in terms of other words, only defined in 
               }
           }
       }
+  }
+
+  /// Inner function of the interpreter, each call to this function
+  /// advances the [Environment] one step of execution.
+  pub fn eval_step(env: &mut Environment) -> StepResult {
+      retire_finished_frames(env, get_error(env).is_none());
       let op = env.program.0.last_mut().and_then(|f| f.next_op());
-      if let Some(op) = op {
+      let res = if let Some(op) = op {
           match op {
               crate::types::container::program::Op::Push(item) => {
                   env.push(item);
@@ -8861,7 +8953,11 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           }
       } else {
           StepResult::Done
+      };
+      if matches!(res, StepResult::Done) && get_error(env).is_none() {
+          retire_finished_frames(env, true);
       }
+      res
   }
 
   fn reverse(s: coll::Sized) -> Result<coll::Sized, Error> {
@@ -10635,6 +10731,7 @@ rust project or some other language through FFI.
       #[test_case("times")]
       #[test_case("top")]
       #[test_case("tos")]
+      #[test_case("trace")]
       #[test_case("type")]
       #[test_case("unassign")]
       #[test_case("under")]

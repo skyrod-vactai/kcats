@@ -29,10 +29,17 @@ pub enum Op {
     Shuffle { pops: u8, pushes: Vec<u8> },
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Chunk {
     pub ops: Vec<Op>,
     pub source: Option<cont::List>,
+    pub source_map: Vec<usize>,
+}
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.ops == other.ops && self.source == other.source
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +172,7 @@ impl Program {
                 let end_idx = f.ip - 1;
                 let unwound_ops = f.chunk.ops[start_idx..end_idx].to_vec();
                 let unwound_frame = Frame {
-                    chunk: Arc::new(Chunk { ops: unwound_ops, source: None }),
+                    chunk: Arc::new(Chunk { ops: unwound_ops, source: None, source_map: Vec::new() }),
                     ip: 0,
                     loop_counters: f.loop_counters.clone(),
                     restore_items: vec![],
@@ -219,7 +226,7 @@ impl Derive<Program> for cont::List {
     fn derive(mut p: Program) -> cont::List {
         let mut r = cont::List::new();
         for f in p.0.iter_mut().rev() {
-            r.append(crate::compile::decompile(&f.chunk))
+            r.append(crate::compile::decompile_from(&f.chunk, f.ip))
         }
         r
     }

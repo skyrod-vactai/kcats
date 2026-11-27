@@ -146,9 +146,11 @@ fn chunk_to_shuffle(chunk: &Chunk) -> Option<(u8, Vec<u8>)> {
 /// and generating combinator branches (like `evaluate`, `dip`, `↔️`).
 pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
     let mut ops = Vec::new();
+    let mut source_map = Vec::new();
     let mut vs = VirtualStack::new();
+    let mut vs_src_idx: Option<usize> = None;
 
-    for item in list.iter() {
+    for (src_idx, item) in list.iter().enumerate() {
         match item {
             Item::Word(w) => {
                 let w_str = w.data.as_str();
@@ -230,6 +232,9 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                 }
 
                 if handled_twiddle {
+                    if vs_src_idx.is_none() {
+                        vs_src_idx = Some(src_idx);
+                    }
                     continue;
                 }
 
@@ -239,19 +244,29 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                     if let Executable::Derived(ref chunk) = entry.definition {
                         if let Some((pops, pushes)) = chunk_to_shuffle(chunk) {
                             vs.apply_shuffle(pops as usize, &pushes);
+                            if vs_src_idx.is_none() {
+                                vs_src_idx = Some(src_idx);
+                            }
                             continue;
                         }
                     }
                 }
                 vs.flush(&mut ops);
+                if ops.len() > source_map.len() {
+                    source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(src_idx));
+                } else {
+                    vs_src_idx = None;
+                }
 
                 if w_str == "▶️" {
                     if let Some(Op::Push(Item::List(l))) = ops.last() {
                         let l_clone = l.clone();
                         ops.pop();
+                        let start_src = source_map.pop().unwrap_or(src_idx);
                         let mut chunk = compile_with_dict(&l_clone, dict);
                         chunk.ops.pop(); // remove Return
                         ops.extend(chunk.ops);
+                        source_map.resize(ops.len(), start_src);
                         continue;
                     }
                 // `🪄` (dip) combinator: Pops a block, pops the TOS, runs the block, restores the TOS.
@@ -261,6 +276,7 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                     if let Some(Op::Push(Item::List(l))) = ops.last() {
                         let l_clone = l.clone();
                         ops.pop();
+                        let start_src = source_map.pop().unwrap_or(src_idx);
                         let chunk = compile_with_dict(&l_clone, dict);
                         if let Some((pops, pushes)) = chunk_to_shuffle(&chunk) {
                             let mut new_pushes = vec![0];
@@ -268,9 +284,13 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                                 new_pushes.push(idx + 1);
                             }
                             vs.apply_shuffle(pops as usize + 1, &new_pushes);
+                            if vs_src_idx.is_none() {
+                                vs_src_idx = Some(start_src);
+                            }
                             continue;
                         }
                         ops.push(Op::Dip(std::sync::Arc::new(chunk)));
+                        source_map.push(start_src);
                         continue;
                     }
                 // `•🪄` (dipdown) combinator: Pops a block, hides TOS & NOS, runs block, restores them.
@@ -278,6 +298,7 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                     if let Some(Op::Push(Item::List(l))) = ops.last() {
                         let l_clone = l.clone();
                         ops.pop();
+                        let start_src = source_map.pop().unwrap_or(src_idx);
                         let inner_chunk = compile_with_dict(&l_clone, dict);
                         if let Some((pops, pushes)) = chunk_to_shuffle(&inner_chunk) {
                             let mut new_pushes = vec![0, 1];
@@ -285,13 +306,18 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                                 new_pushes.push(idx + 2);
                             }
                             vs.apply_shuffle(pops as usize + 2, &new_pushes);
+                            if vs_src_idx.is_none() {
+                                vs_src_idx = Some(start_src);
+                            }
                             continue;
                         }
                         let dip_chunk = Chunk {
                             ops: vec![Op::Dip(std::sync::Arc::new(inner_chunk)), Op::Return],
                             source: None,
+                            source_map: Vec::new(),
                         };
                         ops.push(Op::Dip(std::sync::Arc::new(dip_chunk)));
+                        source_map.push(start_src);
                         continue;
                     }
                 // `••🪄` (dipdeep) combinator: Hides the top 3 elements before running the block.
@@ -299,6 +325,7 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                     if let Some(Op::Push(Item::List(l))) = ops.last() {
                         let l_clone = l.clone();
                         ops.pop();
+                        let start_src = source_map.pop().unwrap_or(src_idx);
                         let inner_chunk = compile_with_dict(&l_clone, dict);
                         if let Some((pops, pushes)) = chunk_to_shuffle(&inner_chunk) {
                             let mut new_pushes = vec![0, 1, 2];
@@ -306,17 +333,23 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                                 new_pushes.push(idx + 3);
                             }
                             vs.apply_shuffle(pops as usize + 3, &new_pushes);
+                            if vs_src_idx.is_none() {
+                                vs_src_idx = Some(start_src);
+                            }
                             continue;
                         }
                         let dip_chunk1 = Chunk {
                             ops: vec![Op::Dip(std::sync::Arc::new(inner_chunk)), Op::Return],
                             source: None,
+                            source_map: Vec::new(),
                         };
                         let dip_chunk2 = Chunk {
                             ops: vec![Op::Dip(std::sync::Arc::new(dip_chunk1)), Op::Return],
                             source: None,
+                            source_map: Vec::new(),
                         };
                         ops.push(Op::Dip(std::sync::Arc::new(dip_chunk2)));
+                        source_map.push(start_src);
                         continue;
                     }
                 } else if w_str == "▶️" || w_str == "evaluate" {
@@ -329,15 +362,19 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                             {
                                 let l_clone = l.clone();
                                 ops.pop();
+                                source_map.pop();
                                 ops.pop();
+                                let start_src = source_map.pop().unwrap_or(src_idx);
                                 let mut inner_chunk = compile_with_dict(&l_clone, dict);
                                 inner_chunk.ops.pop(); // remove implicit return
                                 ops.push(Op::Shield(std::sync::Arc::new(inner_chunk)));
+                                source_map.push(start_src);
                                 continue;
                             }
                         }
                     }
                     ops.push(Op::Call(w.clone()));
+                    source_map.push(src_idx);
                     continue;
                 // `↔️` (branch) combinator: Pops a boolean condition and two blocks. Executes one based on the condition.
                 // We compile this to `JumpIfFalseKeepIfTrue` and `Jump` instructions for native performance.
@@ -350,7 +387,9 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                             let f_clone = f.clone();
                             let t_clone = t.clone();
                             ops.pop();
+                            source_map.pop();
                             ops.pop();
+                            let start_src = source_map.pop().unwrap_or(src_idx);
 
                             let jump_base_idx = ops.len();
                             ops.push(Op::JumpIfFalseKeepIfTrue(0)); // placeholder
@@ -375,33 +414,66 @@ pub fn compile_with_dict(list: &cont::List, dict: &Dictionary) -> Chunk {
                             ops[jump_start_idx] =
                                 Op::Jump((end_idx as isize) - (jump_start_idx as isize) - 1);
 
+                            source_map.resize(ops.len(), start_src);
                             continue;
                         }
                     }
                 }
 
                 ops.push(Op::Call(w.clone()));
+                source_map.push(src_idx);
             }
             _ => {
                 vs.flush(&mut ops);
+                if ops.len() > source_map.len() {
+                    source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(src_idx));
+                } else {
+                    vs_src_idx = None;
+                }
                 ops.push(Op::Push(item.clone()));
+                source_map.push(src_idx);
             }
         }
     }
     vs.flush(&mut ops);
+    if ops.len() > source_map.len() {
+        source_map.resize(ops.len(), vs_src_idx.take().unwrap_or(list.len()));
+    }
     ops.push(Op::Return);
+    source_map.push(list.len());
     Chunk {
         ops,
         source: Some(list.clone()),
+        source_map,
     }
 }
 
 pub fn decompile(chunk: &Chunk) -> cont::List {
+    decompile_from(chunk, 0)
+}
+
+pub fn decompile_from(chunk: &Chunk, ip: usize) -> cont::List {
+    if ip == 0 {
+        if let Some(ref source) = chunk.source {
+            return source.clone();
+        }
+    }
+    if ip >= chunk.ops.len() || matches!(chunk.ops.get(ip), Some(Op::Return)) {
+        return cont::List::new();
+    }
     if let Some(ref source) = chunk.source {
-        return source.clone();
+        if !chunk.source_map.is_empty() {
+            let start = chunk
+                .source_map
+                .get(ip)
+                .copied()
+                .unwrap_or(source.len())
+                .min(source.len());
+            return source.clone().slice(start..);
+        }
     }
     let mut list = cont::List::new();
-    for op in &chunk.ops {
+    for op in &chunk.ops[ip..] {
         match op {
             Op::Push(item) => list.push_back(item.clone()),
             Op::Call(w) => list.push_back(Item::Word(w.clone())),
@@ -472,6 +544,7 @@ pub fn compile_recur_with_dict(
         return Chunk {
             ops,
             source: Some(list),
+            source_map: Vec::new(),
         };
     }
 
@@ -533,6 +606,7 @@ pub fn compile_recur_with_dict(
     Chunk {
         ops,
         source: Some(list),
+        source_map: Vec::new(),
     }
 }
 
