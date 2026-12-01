@@ -63,6 +63,14 @@ pub enum StreamWireRequest {
         head: StreamHead,
         consistency_proof: Option<Vec<Hash>>,
     },
+    GetPeers,
+    PutRecord {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    GetRecord {
+        key: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +86,13 @@ pub enum StreamWireResponse {
         chunks: Vec<VerifiedChunk>,
         historical_heads: Vec<StreamHead>,
     },
+    Peers {
+        peers: Vec<String>,
+    },
+    Record {
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    },
     Ack,
     Error(String),
 }
@@ -85,6 +100,7 @@ pub enum StreamWireResponse {
 #[derive(NetworkBehaviour)]
 struct SubverseBehaviour {
     relay_client: relay::client::Behaviour,
+    relay_server: Toggle<relay::Behaviour>,
     dcutr: dcutr::Behaviour,
     autonat: autonat::Behaviour,
     identify: identify::Behaviour,
@@ -98,9 +114,23 @@ struct SubverseBehaviour {
 
 enum PeerCommand {
     GetStatus(oneshot::Sender<(PeerId, Vec<String>)>),
+    GetPeers(oneshot::Sender<Vec<String>>),
     Connect {
         addr: Multiaddr,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    ListenRelay {
+        addr: Multiaddr,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PutRecord {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        reply: oneshot::Sender<()>,
+    },
+    GetRecord {
+        key: Vec<u8>,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     ShareStream {
         stream_id: String,
@@ -258,6 +288,7 @@ struct PeerStartConfig {
     bootstrap_addrs: Vec<Multiaddr>,
     relay_addrs: Vec<Multiaddr>,
     enable_mdns: bool,
+    enable_relay_server: bool,
     ephemeral: bool,
     db_path: Option<PathBuf>,
     schemas: Vec<PathBuf>,
@@ -269,6 +300,7 @@ fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
         bootstrap_addrs: Vec::new(),
         relay_addrs: Vec::new(),
         enable_mdns: true,
+        enable_relay_server: false,
         ephemeral: false,
         db_path: None,
         schemas: Vec::new(),
@@ -291,6 +323,9 @@ fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
     }
     if let Some(mdns_val) = a.get(&fit!("mdns")) {
         cfg.enable_mdns = axiom::is_truthy(&mdns_val);
+    }
+    if let Some(rs_val) = a.get(&fit!("relay-server")) {
+        cfg.enable_relay_server = axiom::is_truthy(&rs_val);
     }
     if let Some(db_val) = a.get(&fit!("db")) {
         if axiom::is_truthy(&db_val) {
@@ -387,6 +422,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
     let id_keys = identity::Keypair::generate_ed25519();
     let local_peer_id = id_keys.public().to_peer_id();
     let enable_mdns = cfg.enable_mdns;
+    let enable_relay_server = cfg.enable_relay_server;
     let ephemeral = cfg.ephemeral;
 
     let mut swarm: Swarm<SubverseBehaviour> = libp2p::SwarmBuilder::with_existing_identity(id_keys)
@@ -417,6 +453,15 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                 None
             };
 
+            let relay_server_opt = if enable_relay_server {
+                let mut rcfg = relay::Config::default();
+                rcfg.max_circuit_bytes = 64 * 1024 * 1024;
+                rcfg.max_circuit_duration = Duration::from_secs(3600);
+                Some(relay::Behaviour::new(peer_id, rcfg))
+            } else {
+                None
+            };
+
             let stream_rr = request_response::cbor::Behaviour::new(
                 [(
                     StreamProtocol::new("/subverse/stream/1.0.0"),
@@ -428,6 +473,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
             Ok(SubverseBehaviour {
                 relay_client,
+                relay_server: Toggle::from(relay_server_opt),
                 dcutr: dcutr::Behaviour::new(peer_id),
                 autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
                 identify: identify::Behaviour::new(identify::Config::new(
@@ -460,15 +506,21 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         let _ = swarm.dial(boot.clone());
     }
 
+    let mut initial_relay_hubs: HashMap<PeerId, Multiaddr> = HashMap::new();
+    let mut initial_pending_relays: HashSet<Multiaddr> = HashSet::new();
     for relay_ma in &cfg.relay_addrs {
         if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(relay_ma) {
             if !base_addr.is_empty() {
-                swarm.behaviour_mut().kad.add_address(&pid, base_addr);
+                swarm.behaviour_mut().kad.add_address(&pid, base_addr.clone());
+                initial_relay_hubs.insert(pid, base_addr);
             }
+            let _ = swarm.dial(relay_ma.clone());
+            let circuit = relay_ma.clone().with(Protocol::P2pCircuit);
+            let _ = swarm.listen_on(circuit);
+        } else {
+            initial_pending_relays.insert(relay_ma.clone());
+            let _ = swarm.dial(relay_ma.clone());
         }
-        let _ = swarm.dial(relay_ma.clone());
-        let circuit = relay_ma.clone().with(Protocol::P2pCircuit);
-        let _ = swarm.listen_on(circuit);
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCommand>();
@@ -479,6 +531,11 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
     tokio::spawn(async move {
         let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
+        let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
+        let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
+        let mut kv_records: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut pending_get_records: HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>> =
+            HashMap::new();
         let mut known_listen_addrs: Vec<Multiaddr> = Vec::new();
         let mut ready_tx_opt = Some(ready_tx);
         let mut sync_tick = tokio::time::interval(Duration::from_millis(350));
@@ -564,6 +621,15 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         }
                     }
 
+                    for (&hub_pid, _) in &relay_hubs {
+                        if connected.contains(&hub_pid) {
+                            swarm
+                                .behaviour_mut()
+                                .stream_rr
+                                .send_request(&hub_pid, StreamWireRequest::GetPeers);
+                        }
+                    }
+
                     for key_bytes in dht_queries {
                         swarm.behaviour_mut().kad.get_providers(RecordKey::new(&key_bytes));
                     }
@@ -596,6 +662,13 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         PeerCommand::GetStatus(reply) => {
                             let _ = reply.send((local_peer_id, format_addrs(&known_listen_addrs, local_peer_id)));
                         }
+                        PeerCommand::GetPeers(reply) => {
+                            let peers: Vec<String> = swarm
+                                .connected_peers()
+                                .map(|p| p.to_string())
+                                .collect();
+                            let _ = reply.send(peers);
+                        }
                         PeerCommand::Connect { addr, reply } => {
                             if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&addr) {
                                 if !base_addr.is_empty() {
@@ -604,6 +677,56 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                             let res = swarm.dial(addr).map_err(|e| e.to_string());
                             let _ = reply.send(res);
+                        }
+                        PeerCommand::ListenRelay { addr, reply } => {
+                            if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&addr) {
+                                if !base_addr.is_empty() {
+                                    swarm.behaviour_mut().kad.add_address(&pid, base_addr.clone());
+                                    relay_hubs.insert(pid, base_addr);
+                                }
+                                let res = swarm.dial(addr.clone()).map_err(|e| e.to_string());
+                                let circuit = addr.with(Protocol::P2pCircuit);
+                                let _ = swarm.listen_on(circuit);
+                                let _ = reply.send(res);
+                            } else {
+                                pending_relay_addrs.insert(addr.clone());
+                                let res = swarm.dial(addr).map_err(|e| e.to_string());
+                                let _ = reply.send(res);
+                            }
+                        }
+                        PeerCommand::PutRecord { key, value, reply } => {
+                            kv_records.insert(key.clone(), value.clone());
+                            let rec = kad::Record::new(key.clone(), value.clone());
+                            let _ = swarm.behaviour_mut().kad.put_record(rec, kad::Quorum::One);
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            for pid in connected {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &pid,
+                                    StreamWireRequest::PutRecord {
+                                        key: key.clone(),
+                                        value: value.clone(),
+                                    },
+                                );
+                            }
+                            let _ = reply.send(());
+                        }
+                        PeerCommand::GetRecord { key, reply } => {
+                            if let Some(local_val) = kv_records.get(&key) {
+                                let _ = reply.send(Some(local_val.clone()));
+                            } else {
+                                let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                                if connected.is_empty() {
+                                    let _ = reply.send(None);
+                                } else {
+                                    pending_get_records.entry(key.clone()).or_default().push(reply);
+                                    for pid in connected {
+                                        swarm.behaviour_mut().stream_rr.send_request(
+                                            &pid,
+                                            StreamWireRequest::GetRecord { key: key.clone() },
+                                        );
+                                    }
+                                }
+                            }
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
                             let st = tracked.entry(stream_id.clone()).or_default();
@@ -697,6 +820,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                 event = swarm.select_next_some() => {
                     match event {
                         SwarmEvent::NewListenAddr { address, .. } => {
+                            if enable_relay_server {
+                                swarm.add_external_address(address.clone());
+                            }
                             if !known_listen_addrs.contains(&address) {
                                 known_listen_addrs.push(address);
                             }
@@ -707,7 +833,38 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                            swarm.behaviour_mut().kad.add_address(&peer_id, endpoint.get_remote_address().clone());
+                            let remote_addr = endpoint.get_remote_address().clone();
+                            swarm.behaviour_mut().kad.add_address(&peer_id, remote_addr.clone());
+
+                            let mut clean_remote = remote_addr.clone();
+                            if matches!(clean_remote.iter().last(), Some(Protocol::P2p(_))) {
+                                clean_remote.pop();
+                            }
+                            if pending_relay_addrs.remove(&clean_remote) {
+                                relay_hubs.insert(peer_id, clean_remote.clone());
+                                let mut circuit = clean_remote.clone();
+                                circuit.push(Protocol::P2p(peer_id));
+                                circuit.push(Protocol::P2pCircuit);
+                                let _ = swarm.listen_on(circuit);
+                            }
+
+                            // Replicate locally published KV records to newly connected peer so relays/peers stay synced!
+                            for (k, v) in &kv_records {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &peer_id,
+                                    StreamWireRequest::PutRecord {
+                                        key: k.clone(),
+                                        value: v.clone(),
+                                    },
+                                );
+                            }
+                            if relay_hubs.contains_key(&peer_id) {
+                                swarm
+                                    .behaviour_mut()
+                                    .stream_rr
+                                    .send_request(&peer_id, StreamWireRequest::GetPeers);
+                            }
+
                             // Start any deferred Kademlia provider announcements and query active streams on newly connected peer!
                             let mut to_query = Vec::new();
                             let mut to_provide = Vec::new();
@@ -796,6 +953,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &store_actor,
                                         &db_path_actor,
                                         &mut tracked,
+                                        &mut kv_records,
                                         peer,
                                         request,
                                         channel,
@@ -807,6 +965,10 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &store_actor,
                                         &db_path_actor,
                                         &mut tracked,
+                                        local_peer_id,
+                                        &relay_hubs,
+                                        &mut kv_records,
+                                        &mut pending_get_records,
                                         peer,
                                         request_id,
                                         response,
@@ -852,6 +1014,7 @@ fn handle_inbound_request(
     store_actor: &Arc<Mutex<GraphStore>>,
     db_path: &PathBuf,
     tracked: &mut HashMap<String, TrackedStream>,
+    kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
     peer: PeerId,
     request: StreamWireRequest,
     channel: ResponseChannel<StreamWireResponse>,
@@ -973,14 +1136,44 @@ fn handle_inbound_request(
                 },
             );
         }
+        StreamWireRequest::GetPeers => {
+            let peers: Vec<String> = swarm
+                .connected_peers()
+                .filter(|&&p| p != peer)
+                .map(|p| p.to_string())
+                .collect();
+            let _ = swarm
+                .behaviour_mut()
+                .stream_rr
+                .send_response(channel, StreamWireResponse::Peers { peers });
+        }
+        StreamWireRequest::PutRecord { key, value } => {
+            kv_records.insert(key, value);
+            let _ = swarm
+                .behaviour_mut()
+                .stream_rr
+                .send_response(channel, StreamWireResponse::Ack);
+        }
+        StreamWireRequest::GetRecord { key } => {
+            let value = kv_records.get(&key).cloned();
+            let _ = swarm
+                .behaviour_mut()
+                .stream_rr
+                .send_response(channel, StreamWireResponse::Record { key, value });
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_response(
     swarm: &mut Swarm<SubverseBehaviour>,
     store_actor: &Arc<Mutex<GraphStore>>,
     db_path: &PathBuf,
     tracked: &mut HashMap<String, TrackedStream>,
+    local_peer_id: PeerId,
+    relay_hubs: &HashMap<PeerId, Multiaddr>,
+    kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
+    pending_get_records: &mut HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>>,
     peer: PeerId,
     request_id: OutboundRequestId,
     response: StreamWireResponse,
@@ -1099,6 +1292,39 @@ fn handle_inbound_response(
                             },
                         );
                         st.inflight_chunks.insert(req_id, (stream_id, next_batch));
+                    }
+                }
+            }
+        }
+        StreamWireResponse::Peers { peers } => {
+            if let Some(hub_base) = relay_hubs.get(&peer) {
+                for p_str in peers {
+                    let Ok(other_pid) = p_str.parse::<PeerId>() else {
+                        continue;
+                    };
+                    if other_pid == local_peer_id || other_pid == peer {
+                        continue;
+                    }
+                    if !swarm.is_connected(&other_pid) {
+                        let mut circuit = hub_base.clone();
+                        circuit.push(Protocol::P2p(peer));
+                        circuit.push(Protocol::P2pCircuit);
+                        circuit.push(Protocol::P2p(other_pid));
+                        swarm
+                            .behaviour_mut()
+                            .kad
+                            .add_address(&other_pid, circuit.clone());
+                        let _ = swarm.dial(circuit);
+                    }
+                }
+            }
+        }
+        StreamWireResponse::Record { key, value } => {
+            if let Some(val) = value {
+                kv_records.insert(key.clone(), val.clone());
+                if let Some(waiters) = pending_get_records.remove(&key) {
+                    for tx in waiters {
+                        let _ = tx.send(Some(val.clone()));
                     }
                 }
             }
@@ -1632,6 +1858,7 @@ pub fn default_peer() -> types::Sometime<'static, axiom::ItemResult> {
             bootstrap_addrs: Vec::new(),
             relay_addrs: Vec::new(),
             enable_mdns: true,
+            enable_relay_server: false,
             ephemeral: false,
             db_path: Some(db_path),
             schemas: Vec::new(),
@@ -1672,6 +1899,113 @@ pub fn peer_connect(peer_item: Item, addr_item: Item) -> types::Sometime<'static
         // Brief yield so Noise/Identify handshake registers Kademlia address immediately
         tokio::time::sleep(Duration::from_millis(60)).await;
         Ok(fit!("✅"))
+    }))
+}
+
+/// `peer-relay`: `( peer_assoc relay_multiaddr_str -- ✅ )`
+pub fn peer_relay(
+    peer_item: Item,
+    addr_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Multiaddr), Error> {
+        let handle = lookup_peer_handle(&peer_item)?;
+        let addr_str: String = addr_item.try_fit()?;
+        let ma: Multiaddr = addr_str
+            .parse()
+            .map_err(|e| p2p_err(format!("invalid relay multiaddr '{addr_str}': {e}")))?;
+        Ok((handle, ma))
+    })();
+    let (handle, addr) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(PeerCommand::ListenRelay { addr, reply: tx })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        rx.await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?
+            .map_err(p2p_err)?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `peer-peers`: `( peer_assoc -- [peer_id_str ...] )`
+pub fn peer_peers(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let handle = match lookup_peer_handle(&peer_item) {
+        Ok(h) => h,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(PeerCommand::GetPeers(tx))
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        let peers = rx
+            .await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?;
+        let out: coll::List = peers.into_iter().map(Item::derive).collect();
+        Ok(out.fit())
+    }))
+}
+
+/// `dht-put`: `( peer_assoc key_bytes value_bytes -- ✅ )`
+pub fn dht_put(
+    peer_item: Item,
+    key_item: Item,
+    val_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Vec<u8>, Vec<u8>), Error> {
+        let handle = lookup_peer_handle(&peer_item)?;
+        let key: Bytes = key_item.try_fit()?;
+        let val: Bytes = val_item.try_fit()?;
+        Ok((handle, key.into(), val.into()))
+    })();
+    let (handle, key, value) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(PeerCommand::PutRecord {
+                key,
+                value,
+                reply: tx,
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        let _ = rx.await;
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `dht-get`: `( peer_assoc key_bytes -- value_bytes_or_empty )`
+pub fn dht_get(peer_item: Item, key_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Vec<u8>), Error> {
+        let handle = lookup_peer_handle(&peer_item)?;
+        let key: Bytes = key_item.try_fit()?;
+        Ok((handle, key.into()))
+    })();
+    let (handle, key) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(PeerCommand::GetRecord { key, reply: tx })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        match tokio::time::timeout(Duration::from_millis(1200), rx).await {
+            Ok(Ok(Some(bytes))) => Ok(bytes.fit()),
+            _ => Ok(Item::default()),
+        }
     }))
 }
 

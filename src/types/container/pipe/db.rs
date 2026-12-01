@@ -1132,6 +1132,16 @@ pub fn read_local_stream_items(stream_id: &str) -> Result<Vec<Item>, Error> {
     with_store(|store| Ok(read_stream_items_from_store(store, stream_id)))
 }
 
+/// Idempotently loads `graph_node` JSON schema files/directories into the active local `GraphStore`.
+pub fn load_schemas_into_local_store(paths: &[PathBuf]) -> Result<usize, Error> {
+    with_store(|store| {
+        store
+            .load_schemas(paths)
+            .map(|r| r.streams_loaded)
+            .map_err(store_err)
+    })
+}
+
 /// `stream-seal`: `( stream_id signing_key_assoc stream_key_or_empty -- head_json_str_or_empty )`
 pub fn stream_seal(
     stream_item: Item,

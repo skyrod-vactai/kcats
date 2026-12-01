@@ -642,6 +642,10 @@ lazy_static! {
         entries.push(("peer-start", Box::leak(Box::new(f_async1(p2p::peer_start)))));
         entries.push(("default-peer", Box::leak(Box::new(f_async0(p2p::default_peer)))));
         entries.push(("peer-connect", Box::leak(Box::new(f_async2_push(p2p::peer_connect)))));
+        entries.push(("peer-relay", Box::leak(Box::new(f_async2_push(p2p::peer_relay)))));
+        entries.push(("peer-peers", Box::leak(Box::new(f_async1(p2p::peer_peers)))));
+        entries.push(("dht-put", Box::leak(Box::new(f_async3_push(p2p::dht_put)))));
+        entries.push(("dht-get", Box::leak(Box::new(f_async2_push(p2p::dht_get)))));
         entries.push(("peer-stop", Box::leak(Box::new(f_async1(p2p::peer_stop)))));
         entries.push(("stream-create", Box::leak(Box::new(f_async1(p2p::stream_create)))));
         entries.push(("stream-open", Box::leak(Box::new(f_async2_push(p2p::stream_open)))));
