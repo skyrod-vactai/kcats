@@ -1,0 +1,340 @@
+;; Subverse Messenger PoC — Reusable P2P Chat & Stream-Weaving Engine
+;;
+;; Expects a configuration association on ToS:
+;;   [[me-secret    "/tmp/subverse_alice.secret.edn"]
+;;    [peer-id-file "/tmp/subverse_bob.id"]
+;;    [db           "/tmp/subverse_alice.db"]
+;;    [schemas      "/home/jweiss/workspace/graph_node/schemas"]
+;;    [listen       ["/ip4/127.0.0.1/tcp/41901"]]
+;;    [bootstrap    ["/ip4/127.0.0.1/tcp/41902"]]
+;;    [meet-script  "examples/messenger/meet.kcats"]
+;;    [clear?       ✅]]
+;;
+;; Notice: ONLY the peer's raw 32-byte `root_id` is read from `peer-id-file`!
+;; We sync the peer's public root stream (`stream_id = encodeb64string(root_id)`) over P2P to
+;; discover their `Person`, `EmailAddress`, and X25519 `DiffieHellmanKey`, derive
+;; their data-stream lock deterministically (`root_id` top-level lock), and
+;; store canonical `subverse_public.json` + `communication.json` nodes and edges.
+
+[[spaces [0 🔀 1 range [32] 🚜 ▶️ string]]
+ [right-align [over 📏 - [positive?] 🛡️ [🗑️ spaces 🔀 🔗] [🗑️] ⚖️ ▶️]]
+ [pad-box [64 over 📏 - [positive?] 🛡️ [🗑️ spaces 🔗] [🗑️] ⚖️ ▶️ "│" 🔗 print]]
+ [pad2 [[10 <] 🛡️ [🗑️ string "0" 🔀 🔗] [string] ⚖️ ▶️]]
+
+ [days->ymd
+  [719468 + [z] label
+   [[z] [146097 quot] 🤹 [era] 🔀 assign] ▶️
+   [[era z] [146097 * -] 🤹 [doe] 🔀 assign] ▶️
+   [[doe] [[[0 +] [1460 quot -1 *] [36524 quot] [146096 quot -1 *]] [▶️] 🚜 ▶️ •🗑️ [+] 🪗 ▶️ 365 quot] 🤹 [yoe] 🔀 assign] ▶️
+   [[yoe doe] [[[365 *] [4 quot] [100 quot -1 *]] [▶️] 🚜 ▶️ •🗑️ [+] 🪗 ▶️ -] 🤹 [doy] 🔀 assign] ▶️
+   [[doy] [5 * 2 + 153 quot] 🤹 [mp] 🔀 assign] ▶️
+   [[mp doy] [153 * 2 + 5 quot - 1 +] 🤹 [d] 🔀 assign] ▶️
+   [[mp] [[10 <] 🛡️ [🗑️ 3 +] [9 -] ⚖️ ▶️] 🤹 [m] 🔀 assign] ▶️
+   [[era yoe m] [400 * + 🔀 2 <= [🗑️ 1 +] [] ↔️] 🤹 [y] 🔀 assign] ▶️
+   [d m y] [[pad2] •🪄 [pad2] 🪄 string triplet "{}-{}-{}" format] 🤹 •🗑️]]
+
+ [ms->iso
+  [1000 quot
+   [[86400 quot days->ymd]
+    [3600 quot 24 mod pad2]
+    [60 quot 60 mod pad2]
+    [60 mod pad2]]
+   [▶️] 🚜 ▶️ •🗑️ "{}T{}:{}:{}Z" format]]
+
+ [fmt-time
+  [1000 quot
+   [[3600 quot 24 mod pad2]
+    [60 quot 60 mod pad2]
+    [60 mod pad2]]
+   [▶️] 🚜 ▶️ •🗑️ "{}:{}:{}" format]]
+
+ [make-edge [[target relation source] label]]
+
+ [render-msg
+  [[viewer] 🔀 assign
+   [sent_ms] [fmt-time] update
+   [[sender viewer] [=] 🤹] 🛡️
+   [🗑️
+    [sent_ms sender] [pair "[You · {}  {}]" format 62 right-align print] 🤹 🗑️
+    [text] [🎁 "{} ─┘" format 62 right-align print] 🤹 🗑️ 🗑️]
+   [[sent_ms sender] [pair "  [{}  {}]" format print] 🤹 🗑️
+    [text] [🎁 "  └─ {}" format print] 🤹 🗑️ 🗑️]
+   ⚖️ ▶️]]
+
+ [render-screen
+  [[[clear?] 🔍] 🛡️
+   [🗑️ [27] string "[2J" 🔗 [27] string "[H" 🔗 🔗 [standard] 🪄 encode 📮 🗑️]
+   []
+   ⚖️ ▶️
+   "┌──────────────────────────────────────────────────────────────┐" print
+   [their-name my-name]
+   [pair "│ 🔒 Subverse Chat: {} <--> {}" format pad-box] 🤹 🗑️
+   [[chat-ready?] 🔍] 🛡️
+   [🗑️
+    [their-email their-root-short]
+    [pair "│    Peer Root: {}…  <{}>" format pad-box] 🤹 🗑️]
+   [[their-root-short]
+    [🎁 "│ ⏳ Syncing peer public root stream {}… over P2P" format pad-box] 🤹 🗑️]
+   ⚖️ ▶️
+   "├──────────────────────────────────────────────────────────────┤" print
+   [[messages] 🔍 empty?] 🛡️
+   [🗑️ "  (No messages yet — type a message and press Enter!)" print]
+   [[messages my-name]
+    [[over render-msg "" print] 🪜 ▶️ 🗑️] 🤹 🗑️]
+   ⚖️ ▶️
+   "└──────────────────────────────────────────────────────────────┘" print
+   "Commands: type message + Enter | /history | /info | /quit" print]]
+
+ [spawn-stdin-reader
+  [handoff
+   [🎁 restore
+    #b64 ""
+    [standard 📤 •🗑️]
+    [[[["\n" encode =]
+       [🗑️ 🗑️ string
+        [📏 positive?] 🛡️
+        [🗑️ "input" [kind text] label 📮]
+        [🗑️] ⚖️ ▶️
+        #b64 ""]]
+      [["\r" encode =] [🗑️ 🗑️]]
+      [[✅] [🗑️ 🔗]]]
+     decide]
+    ⏳ ▶️
+    🗑️ [[kind "eof"]] association 📮 🗑️] fork animate]]
+
+ [publish-my-root
+  [[me peer] [[root-key] 🔍 root-create] 🤹 [cold-pipe] 🔀 assign
+   [[cold-pipe] [stream-info [tree-size] 🔍 zero?] 🤹] 🛡️
+   [🗑️
+    ;; Step A (once at identity setup): cold vault key delegates to hot laptop key
+    [me cold-pipe] [[auth] 🔍 root-assign 🗑️ ✅] 🤹 🗑️
+    ;; Step B (day-to-day updates): hot laptop key updates public profile without cold root key!
+    [[me peer] [[auth] 🔍 root-create] 🤹 [hot-pipe] 🔀 assign] ▶️
+    [me hot-pipe] [[dh-key] 🔍 root-assign 🗑️ ✅] 🤹 🗑️
+    [me my-person-id hot-pipe]
+    [[[[name] 🔍] [[first-name] 🔍] [[last-name] 🔍]] [▶️] 🚜 ▶️ •🗑️ 🍫
+     "Person" [type last_name first_name name id] label 📮 🗑️ ✅] 🤹 🗑️
+    [me my-email-id hot-pipe]
+    [[[[email] 🔍] [[email] 🔍] [[name] 🔍]] [▶️] 🚜 ▶️ •🗑️ 🍫
+     "EmailAddress" [type display_name address name id] label 📮 🗑️ ✅] 🤹 🗑️
+    [my-subverse-id my-person-id hot-pipe]
+    ["reachable_by" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+    [my-email-id my-person-id hot-pipe]
+    ["reachable_by" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+    [hot-pipe] unassign]
+   []
+   ⚖️ ▶️
+   [cold-pipe] unassign]]
+
+ [seed-chat-session
+  [[[out-pipe] [stream-info [tree-size] 🔍 zero?] 🤹] 🛡️
+   [🗑️
+    [[their-root-b64 my-root-b64] [<] 🤹] 🛡️
+    [🗑️
+     [out-pipe]
+     [[[id "service_subverse"] [type "Service"] [name "Subverse"]] 📮 🗑️ ✅] 🤹 🗑️
+     [chat-title chat-id out-pipe]
+     [👥 "direct" "subverse" "ChatSession"
+      [type channel chat_type title name id] label 📮 🗑️ ✅] 🤹 🗑️
+     [chat-id out-pipe]
+     ["service_subverse" "hosted_by" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️]
+    []
+    ⚖️ ▶️
+    [chat-id my-subverse-id out-pipe]
+    ["part_of" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️]
+   []
+   ⚖️ ▶️]]
+
+ [emit-chat-msg
+  [[pending-line] 🔀 assign
+   timestamps 📤 •🗑️ [now-ms] 🔀 assign
+   [[my-slug now-ms] [🔀 string pair "msg-{}-{}" format] 🤹 [msg-id] 🔀 assign] ▶️
+   [now-ms pending-line my-name msg-id msg-id out-pipe]
+   [ms->iso] 🛡️
+   ["text" "Message" [type message_type timestamp sent_ms text sender name id] label 📮 🗑️ ✅] 🔗 🤹 🗑️
+   [msg-id my-subverse-id out-pipe]
+   ["sent" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+   [msg-id their-subverse-id out-pipe]
+   ["received" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+   [chat-id msg-id out-pipe]
+   ["part_of" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+   [msg-id my-person-id out-pipe]
+   ["sent" 🔀 make-edge 📮 🗑️ ✅] 🤹 🗑️
+   [pending-line] unassign]]
+
+ [send-chat-line
+  [[pending-str] 🔀 assign
+   [[chat-ready?] 🔍] 🛡️
+   [🗑️
+    [[pending-str] 🔍] 🛡️ [emit-chat-msg] 🔗 ▶️
+    [pending-str] unassign]
+   [[pending-str queued-lines] [📮] 🤹 [queued-lines] 🔀 assign
+    [pending-str] unassign
+    render-screen]
+   ⚖️ ▶️]]
+
+ [activate-chat-pipes
+  [[[chat-ready?] 🔍 ☯️] 🛡️
+   [🗑️
+    [[their-dh-pub me] [[[dh-key] 🔍] 🪄 dh-shared] 🤹 [shared] 🔀 assign] ▶️
+    [[their-root-id my-root-id shared]
+     [🔀 🔗 "subverse-chat-v1" hkdf] 🤹 [out-secret] 🔀 assign] ▶️
+    [[my-root-id their-root-id shared]
+     [🔀 🔗 "subverse-chat-v1" hkdf] 🤹 [in-secret] 🔀 assign] ▶️
+
+    [[out-secret me peer]
+     [[[auth] 🔍] 🪄 [secret] 🔀 assign [encrypted] ✅ assign stream-open] 🤹
+     [out-pipe] 🔀 assign] ▶️
+    seed-chat-session
+
+    [[out-pipe peer]
+     [stream-info [id] 🔍 [id] label [from-seq] 0 assign stream-watch] 🤹
+     [my-watch] 🔀 assign] ▶️
+
+    [[their-root-id their-root-id in-secret peer]
+     [[script-hash root-id secret] label [encrypted] ✅ assign [from-seq] 0 assign stream-watch] 🤹
+     [their-watch] 🔀 assign] ▶️
+
+    [chat-ready?] ✅ assign
+    [[queued-lines] 🔍] 🛡️ [[emit-chat-msg] 🪜 ▶️ [queued-lines] 🔳 assign] 🔗 ▶️]
+   []
+   ⚖️ ▶️]]
+
+ [ingest-root-event
+  [[root-ev] 🔀 assign
+   [[[[root-ev type] 🔍 "Person" =]
+     [🗑️
+      [[root-ev name] 🔍] 🛡️ [[their-name] 🔀 assign] 🔗 ▶️
+      [[root-ev id] 🔍] 🛡️ [[their-person-id] 🔀 assign] 🔗 ▶️
+      [root-ev] unassign
+      render-screen]]
+    [[[root-ev type] 🔍 "EmailAddress" =]
+     [🗑️
+      [[root-ev address] 🔍] 🛡️ [[their-email] 🔀 assign] 🔗 ▶️
+      [root-ev] unassign
+      render-screen]]
+    [[[root-ev type] 🔍 "DiffieHellmanKey" =]
+     [🗑️
+      [[root-ev pubkey] 🔍 decodeb64string] 🛡️ [[their-dh-pub] 🔀 assign] 🔗 ▶️
+      [root-ev] unassign
+      activate-chat-pipes
+      render-screen]]
+    [[✅]
+     [🗑️ [root-ev] unassign]]]
+   decide]]
+
+ [ingest-chat-msg
+  [[incoming] 🔀 assign
+   [incoming seen] [[id] 🔍 contains?] 🤹
+   [🗑️ [incoming] unassign]
+   [[incoming seen] [[id] 🔍 📮] 🤹 [seen] 🔀 assign
+    [incoming messages] [📮 [[sent_ms] 🔍] sort] 🤹 [messages] 🔀 assign
+    [incoming] unassign
+    render-screen]
+   ↔️]]
+
+ [show-info
+  ["── Stream & Identity Status ──────────────────────────────────" print
+   [peer] [[peer-id] 🔍 🎁 "  PeerId:     {}" format print] 🤹 🗑️
+   [my-root-b64] [🎁 "  My Root ID: {}" format print] 🤹 🗑️
+   [their-root-b64] [🎁 "  Peer Root:  {}" format print] 🤹 🗑️
+   [[chat-ready?] 🔍] 🛡️
+   [🗑️
+    [out-pipe] [stream-info [tree-size id] [pair "  My Chat:    {} (chunks: {})" format print] 🤹 🗑️] 🤹 🗑️
+    [their-watch] [stream-info [tree-size id] [pair "  Peer Chat:  {} (chunks: {})" format print] 🤹 🗑️] 🤹 🗑️]
+   ["  (Chat streams awaiting peer DiffieHellmanKey from root stream)" print]
+   ⚖️ ▶️]]
+
+ [handle-input
+  [[[[[text] 🔍 "/quit" =]
+     [🗑️ 🗑️ [running] 🔳 assign]]
+    [[[text] 🔍 "/history" =]
+     [🗑️ 🗑️ render-screen]]
+    [[[text] 🔍 "/info" =]
+     [🗑️ 🗑️ show-info]]
+    [[✅]
+     [🗑️ [text] 🔍 send-chat-line]]]
+   decide]]
+
+ [next-event
+  [[[chat-ready?] 🔍] 🛡️
+   [🗑️
+    [their-watch my-watch their-root-watch stdin-pipe]
+    [[pair] •🪄 pair 🔗 attend second] 🤹]
+   [[their-root-watch stdin-pipe]
+    [pair attend second] 🤹]
+   ⚖️ ▶️]]]
+[
+ ;; 1. Auto-generate 32-byte `.id` files if `meet.kcats` hasn't been run yet
+ [[[me-secret] 🔍 file-out slurp 🗑️ ✅] 🛡️ ▶️]
+ [🗑️ [[meet-script] 🔍 file-out slurp read ▶️ ✅] 🛡️ ▶️]
+ 🩹 ▶️ 🗑️
+
+ ;; 2. Load our secret profile + ONLY the peer's raw 32-byte `root_id` digest!
+ [[me-secret] [file-out slurp read first] 🤹 [me] 🔀 assign] ▶️
+ [[peer-id-file] [file-out 📤] 🤹 [their-root-id] 🔀 assign] ▶️
+
+ [[me] [[name] 🔍] 🤹 [my-name] 🔀 assign] ▶️
+ [[me] [[slug] 🔍] 🤹 [my-slug] 🔀 assign] ▶️
+ [[my-slug] ["person_" 🔀 🔗] 🤹 [my-person-id] 🔀 assign] ▶️
+ [[my-slug] ["email_" 🔀 🔗] 🤹 [my-email-id] 🔀 assign] ▶️
+ [[me] [[auth root-id] 🔍] 🤹 [my-root-id] 🔀 assign] ▶️
+ [[my-root-id] [encodeb64string] 🤹 [my-root-b64] 🔀 assign] ▶️
+ [[their-root-id] [encodeb64string] 🤹 [their-root-b64] 🔀 assign] ▶️
+ [[their-root-b64] [0 12 slice] 🤹 [their-root-short] 🔀 assign] ▶️
+ [[their-root-short] ["subverse:" 🔀 🔗] 🤹 [their-name] 🔀 assign] ▶️
+ [their-email] "discovering…" assign
+ [[my-root-b64] ["subverse_" 🔀 🔗] 🤹 [my-subverse-id] 🔀 assign] ▶️
+ [[their-root-b64] ["subverse_" 🔀 🔗] 🤹 [their-subverse-id] 🔀 assign] ▶️
+ [[their-root-b64 my-root-b64]
+  [pair 🔳 sort [0 12 slice] 🚜 ▶️ "chat_session_{}_{}" format] 🤹
+  [chat-id] 🔀 assign] ▶️
+ [[their-root-short my-name]
+  [pair "Subverse: {} & {}…" format] 🤹
+  [chat-title] 🔀 assign] ▶️
+
+ ;; 3. Start `libp2p` peer + periodic reconnect helper so either terminal can start first
+ [[schemas bootstrap listen db]
+  [[schemas bootstrap listen db] label [mdns] ✅ assign peer-start] 🤹
+  [peer] 🔀 assign] ▶️
+
+ [bootstrap peer]
+ [[pair restore
+   [700 sleep [over over first peer-connect 🗑️] [🗑️] 🩹 ▶️] 8 times ▶️
+   🗑️ 🗑️] fork animate 🗑️ ✅] 🤹 🗑️
+
+ ;; 4. Publish our public root stream & watch the peer's public root stream (`encodeb64string(their-root-id)`)
+ publish-my-root
+
+ [[their-root-id their-root-b64 peer]
+  [[script-hash id] label [kind] "root" assign [share] ✅ assign [from-seq] 0 assign stream-watch] 🤹
+  [their-root-watch] 🔀 assign] ▶️
+
+ ;; 5. Initialize UI state, spawn non-blocking stdin reader, and render!
+ [chat-ready?] 🔳 assign
+ [queued-lines] 🔳 assign
+ [messages] 🔳 assign
+ [seen] 🔳 set assign
+ [running] ✅ assign
+ spawn-stdin-reader [stdin-pipe] 🔀 assign
+ render-screen
+
+ ;; 6. Reactive `attend` loop multiplexing stdin + peer root discovery + both E2EE chat streams
+ [[running] 🔍] 🛡️
+ [🗑️
+  next-event
+  [[[☯️] [🗑️ 🗑️ [running] 🔳 assign]]
+   [[[kind] 🔍 "eof" =] [🗑️ 🗑️ [running] 🔳 assign]]
+   [[[kind] 🔍 "input" =] [🗑️ handle-input]]
+   [[[type] 🔍 "Message" =] [🗑️ ingest-chat-msg]]
+   [[[type] 🔍 ["Person" "EmailAddress" "DiffieHellmanKey"] 🔀 contains?] [🗑️ ingest-root-event]]
+   [[✅] [🗑️ 🗑️]]]
+  decide]
+ ⏳ ▶️
+
+ ;; 7. Clean shutdown
+ [peer] [peer-stop 🗑️] 🤹 🗑️
+ "👋 Disconnected cleanly." print
+ 🗑️
+]
+let ▶️

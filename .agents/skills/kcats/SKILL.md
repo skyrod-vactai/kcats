@@ -253,15 +253,18 @@ Generators live on the stack (usually wrapped inside a list context and run with
   * **CRITICAL `restore` ORDERING RULE**: `[a b] restore` places `a` at the **bottom** of the new stack and `b` on **ToS**! So if the stack is `in_pipe out_pipe`, `pair` makes `[in_pipe out_pipe]`; use `pair reverse restore` if you want `in_pipe` on bottom and `out_pipe` on top.
   * **CRITICAL `🎒` NESTING RULE**: When packing a template with `🎒` inside a quotation that will itself be passed to a combinator (like `🪜`, `🚜`, `⚖️`, `⏳`) which internally uses `🎒`, **do not leave `1️⃣` visible to the outer `🎒`**! Either run `🎒` first before building the outer combinator, or wrap the inner code so `🎒` runs dynamically at execution time (`[[[...] 🎒 fork animate]] 🍫 ▶️`).
   * **Multiplexing with `attend`**: `[pipe1 pipe2] attend` waits for the first ready pipe and returns `[ready_pipe item_or_nothing]`. Combine with `10 timer` for non-blocking timeouts!
-* **Cryptographic Authentication & Composable Locks (`key`, `sign`, `verify`, `hash`, `authenticate`, `p2pk`, `delegated`, `threshold`)**:
+* **Cryptographic Authentication, Key Agreement & Composable Locks (`key`, `sign`, `verify`, `dh-key`, `dh-shared`, `hkdf`, `aead-seal`, `aead-open`, `hash`, `authenticate`, `p2pk`, `delegated`, `threshold`)**:
   * Loaded by default from `crypto-builtins` and `src/kcats/stdlib/crypto.kcats`!
   * `"seed" encode key` $\rightarrow$ Ed25519 keypair association (`[secret]` can be stripped with `[secret] unassign`, or pass directly to `p2pk` / `delegated`).
   * `keypair "msg" encode [sign] 🛡️ ▶️` $\rightarrow$ `keypair msg_bytes sig_bytes`.
   * `keypair msg_bytes sig_bytes verify` $\rightarrow$ returns `msg_bytes` (truthy) if valid, or `🔳` if invalid!
+  * `"dh-seed" encode dh-key` $\rightarrow$ X25519 Diffie-Hellman keypair association (`32 random dh-key` for random); `my_dh their_dh dh-shared` $\rightarrow$ 32-byte shared secret `bytes`.
+  * `secret_bytes salt_or_🔳 info_or_🔳 hkdf` $\rightarrow$ 32-byte HKDF-SHA256 derived `bytes`.
+  * `key_bytes context_or_🔳 aad_or_🔳 plaintext aead-seal` / `aead-open` $\rightarrow$ ChaCha20-Poly1305 AEAD (`context` = `🔳` uses a random 12-byte nonce prefix; non-empty `context` derives a deterministic HKDF subkey+nonce; `aead-open` returns `🔳` on auth failure).
   * `item hash` $\rightarrow$ SHA-256 `bytes` (hashes `bytes` directly, `string` via `encode`, or canonicalizes lists/programs via `🎁 emit encode hashbytes`).
   * **Universal `authenticate` `( script-hash script proof-list -- msg-bytes-or-🔳 )`**:
     1. Verifies `hash(script) == script-hash` **before** parsing or executing `script`.
-    2. Evaluates the parsed lock program inside a pure-functional `environment` (`functional` dictionary + `proof-list` stack).
+    2. Evaluates the parsed lock program inside a pure-functional `environment` (`functional` dictionary + `proof-list` stack) with a 100,000-step budget (`evaluate-bounded`).
     3. Built-in composable lock constructors: `keypair p2pk`, `keypair delegated` (direct `[sig msg]` or recursive `[delegation-sig child-script child-proof]`), and `[member-hashes] M threshold` ($M$-of-$N$ multisig & nested MAST policy trees; uses `set` directly since `sort`, `🚜`, `📏`, and `📤` all work natively on sets).
 * **String formatting & conversion**:
   * `[val1 val2] "Hello {}, you have {} messages" format` $\rightarrow$ `"Hello Alice, you have 5 messages"`
@@ -272,4 +275,65 @@ Generators live on the stack (usually wrapped inside a list context and run with
 * **Error Recovery (`🩹`)**:
   * `[risky_prog] [handler_prog] 🩹 ▶️`
   * If `[risky_prog]` fails, the stack is restored to its snapshot before `[risky_prog]`, the error object is pushed on ToS, and `[handler_prog]` runs (typically starting with `🗑️` to drop the error object).
+* **Property Graph & Verifiable Stream Axioms (`--features database`, `KCATS_DB=<path>`)**:
+  * **Structural Graph Queries (`graph-query` & pure `graph-cypher`)**:
+    * `constraints returns graph-query` `( [list constraints] [sized returns] -- [list rows] )`
+    * `constraints returns graph-cypher` `( [list constraints] [sized returns] -- [string cypher] )` *(pure—available inside `functional` sandboxes)*
+    * Variables end with `?` (`s?`, `p?`, `e?`); properties use `s?.name` or `[s? name]`.
+    * **Node clauses** (up to 3-arity; default 3rd-slot atomic value matches `name`):
+      * `[p? Person]` — label only
+      * `[s? Person "Serena Weiss"]` (or `[topic? Topic 1️⃣]`) — label + default `name` equality
+      * `[s? Person [[gender "female"] [birth_year [1980 >=]]]]` — label + property constraints
+      * `[s? [[id "person_serena"]]]` — property constraints without label
+    * **Property Matching (`[prop val_or_pred]` on nodes or edges)**:
+      * Atomic 2nd item (`"Alice"`, `1903`, `✅`) $\rightarrow$ equality (`["Alice" =]`).
+      * Square-bracketed 2nd item `[...]` $\rightarrow$ **unary postfix `kcats` predicate** run with the property on ToS:
+        * `[]` $\rightarrow$ truthiness (`IS NOT NULL AND <> ''`)
+        * `[☯️]` $\rightarrow$ falsy / null / empty (`IS NULL OR = ''`)
+        * `[20 >]`, `[5 >=]`, `["Alice" = ☯️]` (`<>`), `[1800 1900 between?]`
+        * `["Weiss" contains?]`, `["A" starts?]`, `["Z" ends?]`, `[["Boulder" "Denver"] 🔀 contains?]` (`IN`)
+        * `[zero?]`, `[positive?]`, `[negative?]`, `[even?]`, `[odd?]`
+        * `[[[6 >] [10 <] [odd?]] [▶️] 💯]` (`AND`) and `[[[6 <] [10 >]] [▶️] 📣]` (`OR`)
+    * **Edge clauses**:
+      * Directed (`->`): bare word `[s? child_of p?]`, `[a? rel? knows [[trust [5 >=]]] b?]`
+      * Undirected (`-`): bracketed list `[a? [spouse_of] b?]`, `[me? [child_of spouse_of] kin?]`
+      * Variable-length (`*min..max`): `[f? part_of [1 4] anc?]`, `[me? e? [child_of spouse_of] [1 3] kin?]` (`e?.depth` accesses hop count)
+    * **Optional, Postfix `where` & Modifiers** (all composable in `constraints` via `🔗` and `🎒`):
+      * `[optional [s? child_of p?] [p? Person]]`
+      * `[where [rec?.id seed?.id = ☯️]]`, `[where [p?.price p?.qty * 100 >]]`
+      * `[distinct]`, `[order-by [p?.birth_date asc]]`, `[limit 10]`, `[skip 5]`
+    * **Example**:
+      ```kcats
+      [[s? Person "Serena Weiss"]
+       [optional [s? child_of p?]]
+       [optional [s? [sibling_of] sib?]]
+       [p? Person] [sib? Person]]
+      [[person s?.name]
+       [parents [collect distinct p?.name]]
+       [siblings [collect distinct sib?.name]]]
+      graph-query
+      ```
+  * **String Cypher, FTS5 & Spreading Activation**:
+    * `"MATCH (n:Person) WHERE n.name = $name RETURN n.id" [[name "Alice"]] cypher`
+    * `"my_stream" "CREATE (n:Note {name: $title})" [[title "Hi"]] cypher-write`
+    * `"Serena" 5 graph-fts` $\rightarrow$ list of matching node IDs
+    * `["person_serena"] 2 graph-activate` $\rightarrow$ degree-normalized spreading activation results
+  * **Append-Only Streams & Merkle Verification**:
+    * `"my_stream" pubkey_bytes 🔳 graph-stream` $\rightarrow$ registers stream (`✅` instead of `🔳` for AEAD-encrypted chunks)
+    * `"my_stream" [[type "Note"] [name "Hello"] [tag "demo"]] graph-node` $\rightarrow$ appends node with top-level attributes, returns derived `node_id` (`"note_hello"`)
+    * `"my_stream" [[source "n1"] [relation "references"] [target "n2"] [weight 5]] graph-edge` $\rightarrow$ appends edge with top-level attributes
+    * `"my_stream" "n1" graph-tombstone` $\rightarrow$ appends tombstone
+    * `"my_stream" keypair 🔳 stream-seal` $\rightarrow$ seals unsealed events into a Merkle chunk & returns signed `StreamHead` JSON
+    * `"my_stream" 0 🔳 stream-chunk` $\rightarrow$ reconstructs `VerifiedChunk` JSON (with RFC 6962 inclusion proof) directly from SQLite
+    * `head_json chunk_json 🔳 stream-ingest` $\rightarrow$ verifies signature + Merkle proof and ingests into SQLite
+    * `"my_stream" key_or_secret stream-unlock` $\rightarrow$ registers key in keyring and promotes buffered `opaque_chunks` into live `nodes`/`edges`
+    * `"my_stream" tree_size root_hash stream-freeze` $\rightarrow$ freezes a revoked stream at `(tree_size, root_hash)` so pre-compromise chunks verify while newer heads are rejected
+  * **P2P Networking (`libp2p` Swarm, DHT & Native Stream Pipes)**:
+    * `default-peer` (or `[[db "..."] [bootstrap [...]] [ephemeral 🔳]] peer-start`) $\rightarrow$ starts/returns a `libp2p` swarm peer handle (QUIC, TCP/Noise/Yamux, Relay v2, DCUtR, AutoNAT, mDNS, Kademlia DHT); `peer multiaddr peer-connect` dials a peer; `peer peer-stop` shuts down.
+    * `default-peer stream-create` $\rightarrow$ creates a new encrypted, signed, DHT-shared stream and returns a writable `StreamIn` pipe (`📮` appends & seals any `kcats` value; `stream-info` inspects `[id pubkey key secret ...]`; `peer existing_id stream-open` resumes across restarts).
+    * `peer [[id "..."] [pubkey ...] [key ...]] stream-sync` $\rightarrow$ discovers providers via DHT/peers, verifies proofs, and syncs missing chunks into SQLite (omit `key` to replicate blind `opaque_chunks` for durability!).
+    * `peer [[id "..."] [pubkey ...] [key ...] [consumer "bot1"]] stream-watch` $\rightarrow$ returns a readable `StreamOut` pipe (`📤`, `attend`, `liberator`) feeding verified `kcats` objects from local SQLite first and streaming live P2P chunks in strict `seq` order.
+  * **Script-Authenticated Streams (`authenticate` Locks) & Root Identity Lifecycle**:
+    * `p2pk-auth`, `root child delegate-auth` (works with both Ed25519 root keys and `threshold-auth` via `delegated-by`), and `member_locks M signer_keys threshold-auth` build `[[lock ...] [script-hash ...] [signer ...] [root-id ...]]` bundles passable directly to `stream-open` (including in-place signer rotation on an existing `[id "..."]`!).
+    * `peer root_key_or_auth root-create` creates/opens a cold `kind="root"` stream (only permits `RootOp` `assign`, `revoke`, `revoke-self`, never child delegations); `root-assign` delegates, `root-revoke` revokes a child (with optional pre-compromise checkpoints), `root-revoke-self` permanently kills the root identity (sticky; root forks also kill the identity), and `root_id identity-status` queries the local lifecycle cache.
 

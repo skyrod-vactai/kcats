@@ -57,8 +57,7 @@ impl TryDerive<edn_format::Value> for Item {
                 if tag == edn_format::Symbol::from_name(BYTE_TAG) {
                     if let edn_format::Value::String(s) = *e {
                         Ok(BASE64_URL_SAFE_NO_PAD
-                            .decode(s.clone().into_bytes())
-                            .unwrap()
+                            .decode(s.clone().into_bytes())?
                             .fit())
                     } else {
                         Err(Error::parse("Invalid tag datatype for byte literal"))
@@ -124,6 +123,10 @@ impl From<&Item> for edn_format::Value {
             Item::Handoff(t) => (&t.representation()).into(),
             Item::Timer(t) => edn_format::Value::from(&t.representation()),
             Item::Time => edn_format::Value::from(&time::representation()),
+            #[cfg(feature = "database")]
+            Item::StreamIn(s) => (&s.representation()).into(),
+            #[cfg(feature = "database")]
+            Item::StreamOut(s) => (&s.representation()).into(),
             Item::Words(e) => edn_format::Value::Symbol(edn_format::Symbol::from_name(
                 format!("{}_entries", e.len()).as_str(),
             )),
@@ -184,7 +187,10 @@ pub fn parse(s: String) -> Result<coll::List, Error> {
     let parser = edn_format::Parser::from_iter(s.chars(), edn_format::ParserOptions::default());
     parser
         .into_iter()
-        .map(|x| x.unwrap().try_fit())
+        .map(|x| {
+            let val = x.map_err(|e| Error::parse(&format!("{e:?}")))?;
+            val.try_fit()
+        })
         .collect::<Result<crate::types::container::List, _>>()
 }
 

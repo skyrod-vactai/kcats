@@ -1,0 +1,515 @@
+use kcats::axiom;
+use kcats::config::configure_platform;
+use kcats::derivation::Derive;
+use kcats::serialize::{self, Emit};
+use kcats::types::container::environment::Environment;
+use kcats::types::container::List;
+use std::path::PathBuf;
+use std::sync::Once;
+use tokio::sync::Mutex as AsyncMutex;
+
+static INIT: Once = Once::new();
+static ENV_DB_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+fn init_kcats() {
+    INIT.call_once(|| {
+        configure_platform();
+    });
+}
+
+async fn eval_kcats(program: &str) -> String {
+    init_kcats();
+    let mut env = Environment::default();
+    serialize::parse_input(&mut env, program.to_string()).expect("valid kcats syntax");
+    let done = axiom::eval(env).await;
+    done.stack.to_list().iter().emit()
+}
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "kcats_p2p_test_{}_{}",
+        prefix,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crypto_dh_hkdf_aead_and_bounded_authenticate() {
+    let out = eval_kcats(
+        r#"
+        ;; 1. Bounded authenticate succeeds on valid P2PK and rejects infinite loops cleanly
+        "alice" encode key [p2pk] 🛡️ ▶️ 🔀
+        "signed-payload" encode [sign] 🛡️ ▶️ ••🗑️ 🔀 pair
+        [hash] 🛡️ [🔀] 🔗 🪄 authenticate string
+
+        [✅ [🗑️ ✅] 🌀 ▶️] [hash] 🛡️ ▶️ 🔀 [] authenticate
+
+        ;; 2. X25519 DH + HKDF + ChaCha20-Poly1305 AEAD
+        "alice-dh" encode dh-key
+        "bob-dh" encode dh-key
+        [dh-shared] 🛡️ ▶️ [🔀 dh-shared] 🪄
+        [=] 🛡️ ▶️ [•🗑️] 🪄 🔀
+        "salt-v1" "enc-key" hkdf
+        [🔳 "aad-1" "top secret" aead-seal] 🛡️ ▶️
+        [[🔳 "aad-1"] 🪄 aead-open string] 🛡️ ▶️
+        [[🔳 "bad-aad"] 🪄 aead-open] 🪄
+        ••🗑️
+        "#,
+    )
+    .await;
+
+    assert_eq!(out, r#""top secret" 🔳 🔳 "signed-payload""#);
+
+    // 3. Functional sandbox strips impure P2P and RNG words
+    let sandbox_out = eval_kcats(
+        r#"
+        functional [[default-peer] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[peer-start] [[reason] 🔍] 🩹 ▶️] confine
+        "#,
+    )
+    .await;
+    assert_eq!(sandbox_out, r#""word is not defined" "word is not defined""#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_peer_blind_durability_relay_offline_author_and_attend() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("three_peers");
+    let alice_db = dir.join("alice.db");
+    let dave_db = dir.join("dave.db");
+    let bob_db = dir.join("bob.db");
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
+
+    // Step 1: Alice creates an encrypted stream and appends two items (a graph node + a raw list)
+    let alice_prog = format!(
+        r#"
+        [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start
+        [stream-create
+         [[type "Message"] [name "Plan"] [body "we launch at noon"]] 📮
+         [10 20 30] 📮
+         stream-info] 🛡️ ▶️
+        [[addrs 0] 🔍] 🛡️ 🪄
+        "#,
+        alice_db.display()
+    );
+    let mut env = Environment::default();
+    serialize::parse_input(&mut env, alice_prog).unwrap();
+    env = axiom::eval(env).await;
+
+    // Step 2: Dave (blind durability relay — has ONLY `id` + `pubkey`, NO `key` or `secret`)
+    // bootstraps to Alice, syncs opaque_chunks, and advertises in Kademlia (`[share ✅]`).
+    // Then Alice goes completely offline (`peer-stop`)!
+    // Step 3: Bob connects ONLY to blind relay Dave, multiplexes `stream-watch` via `attend`,
+    // and queries his materialized SQLite property graph!
+    let dave_and_bob_prog = format!(
+        r#"
+        ;; stack entering: [peer_a alice_addr info]
+        [[[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]] [bootstrap [1️⃣]]] 🎒 peer-start] •🛡️ 🪄
+        ;; [peer_a peer_d info]
+        •👥
+        [id pubkey] [[id pubkey] label [share] ✅ assign] 🤹
+        •🔀 stream-sync
+        [tree-size readable-seq] [pair] 🤹 •🗑️
+        ;; [peer_a peer_d info [dave_readable_seq dave_tree_size]]
+
+        ;; Shut Alice offline before Bob even starts!
+        [peer-stop 🗑️] ••🪄
+        ;; [peer_d info dave_stats]
+
+        ;; Start Bob connected ONLY to blind relay Dave!
+        [[addrs 0] 🔍 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]] [bootstrap [1️⃣]]] 🎒 peer-start] 🛡️ •🪄
+        ;; [peer_d peer_b info dave_stats]
+        [👥] •🪄
+        ;; [peer_d peer_b peer_b info dave_stats]
+        [[secret pubkey] [[secret pubkey] label] 🤹 •🔀 stream-watch] 🪄
+        ;; [peer_d peer_b info watch_pipe dave_stats]
+        [5000 timer pair attend second] 🛡️ 🪄
+        ;; [peer_d peer_b info watch_pipe item1 dave_stats]
+        [📤 •🗑️] •🪄
+        ;; [peer_d peer_b info item2 item1 dave_stats]
+
+        ;; Query Bob's local SQLite property graph!
+        [[m? Message "Plan"]] [[body m?.body]] graph-query first [body] 🔍
+        [1️⃣ 2️⃣ 3️⃣ 4️⃣] 🎒
+        [🗑️ [peer-stop] both 🗑️ 🗑️] 🪄
+        "#,
+        dave_db.display(),
+        bob_db.display()
+    );
+    serialize::parse_input(&mut env, dave_and_bob_prog).unwrap();
+    env = axiom::eval(env).await;
+    let out = List::derive(env.stack.to_list()).iter().emit();
+
+    assert!(
+        out.contains(r#""we launch at noon""#),
+        "unexpected output: {out}"
+    );
+    assert!(
+        out.contains("[0 2]"),
+        "Dave should hold 2 opaque chunks with 0 readable_seq: {out}"
+    );
+    assert!(
+        out.contains("[10 20 30]"),
+        "Bob should receive exact kcats list [10 20 30]: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_resume_and_persistent_consumer_cursors() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("resume");
+    let db_file = dir.join("node.db");
+    std::env::set_var("KCATS_DB", db_file.to_string_lossy().to_string());
+
+    // 1. Create stream, put `[foo bar]`, record ID, and stop peer
+    let create_out = eval_kcats(
+        r#"
+        default-peer
+        [stream-create [foo bar] 📮 stream-info [id] 🔍] 🛡️ ▶️
+        [peer-stop 🗑️] 🪄
+        "#,
+    )
+    .await;
+    let stream_id = create_out.trim().trim_matches('"').to_string();
+    assert_eq!(stream_id.len(), 43);
+
+    // 2. Reopen existing stream by ID, append `[second val]`, consume ONLY 1 item under consumer `"weaver-1"`
+    let first_consume = eval_kcats(&format!(
+        r#"
+        default-peer
+        ["{stream_id}" stream-open [second val] 📮] 🛡️ ▶️ 🗑️
+        [[[id "{stream_id}"] [consumer "weaver-1"]] stream-watch 📤 •🗑️] 🛡️ ▶️
+        [peer-stop 🗑️] 🪄
+        "#
+    ))
+    .await;
+    assert_eq!(first_consume, "[foo bar]");
+
+    // 3. Restart consumer `"weaver-1"` — must resume directly at `[second val]` (seq 1)!
+    let second_consume = eval_kcats(&format!(
+        r#"
+        default-peer
+        [[[id "{stream_id}"] [consumer "weaver-1"]] stream-watch 📤 •🗑️] 🛡️ ▶️
+        [peer-stop 🗑️] 🪄
+        "#
+    ))
+    .await;
+    assert_eq!(second_consume, "[second val]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_unlock_and_stream_freeze() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("unlock_freeze");
+    let author_db = dir.join("author.db");
+    let replica_db = dir.join("replica.db");
+
+    // 1. Author creates stream, appends 1 item, freezes at tree_size=1, and verifies further writes fail!
+    std::env::set_var("KCATS_DB", author_db.to_string_lossy().to_string());
+    let freeze_out = eval_kcats(
+        r#"
+        default-peer
+        [stream-create [[type "Note"] [name "Safe"] [body "pre-compromise"]] 📮] 🛡️ ▶️
+        [stream-info [root-hash tree-size id] [stream-freeze] 🤹 •🗑️] 🛡️ ▶️ 🗑️
+        [[[[type "Note"] [name "Forged"] [body "post-compromise"]] 📮] [[reason] 🔍] 🩹 ▶️] 🛡️ ▶️
+        •🗑️
+        [peer-stop 🗑️] 🪄
+        "#,
+    )
+    .await;
+    assert!(
+        freeze_out.contains("frozen"),
+        "expected frozen stream error after stream-freeze, got: {freeze_out}"
+    );
+
+    // 2. Blind sync on replica, followed by `stream-unlock` promoting opaque_chunks into live graph nodes!
+    let author_db2 = dir.join("author2.db");
+    std::env::set_var("KCATS_DB", replica_db.to_string_lossy().to_string());
+    let unlock_out = eval_kcats(&format!(
+        r#"
+        [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start
+        [stream-create [[type "Note"] [name "Hidden"] [body "unlocked later"]] 📮 stream-info] 🛡️ ▶️
+        ;; [peer_a info]
+        [[addrs 0] 🔍 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]] [bootstrap [1️⃣]]] 🎒 peer-start] 🛡️ 🪄
+        ;; [peer_a peer_r info]
+        •👥
+        [id pubkey] [[id pubkey] label] 🤹
+        •🔀 stream-sync 🗑️
+        ;; Blind replica has 0 nodes before unlock, then `stream-unlock` promotes 1 chunk!
+        [secret id] [stream-unlock] 🤹 •🗑️
+        [[n? Note "Hidden"]] [[body n?.body]] graph-query first [body] 🔍
+        pair
+        [[peer-stop] both 🗑️ 🗑️] 🪄
+        "#,
+        author_db2.display(),
+        replica_db.display()
+    ))
+    .await;
+    assert_eq!(unlock_out, r#"[1 "unlocked later"]"#);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn script_authenticated_delegated_revocation_in_place_continuation_and_root_self_revoke() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("delegated_root_lifecycle");
+    let alice_db = dir.join("alice.db");
+    let carol_db = dir.join("carol.db");
+
+    // Step-by-step clean state-assoc version:
+    let prog = format!(
+        r#"
+        [[root-key ["alice-root" encode key]]
+         [l1-key ["laptop-1" encode key]]
+         [l2-key ["laptop-2" encode key]]]
+        [
+         ;; 1. Start Alice (`peer_a`)
+         [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start
+         ;; 2. Create cold root stream & assign laptop-1
+         [root-key root-create
+          root-key l1-key delegate-auth root-assign
+          stream-info] 🛡️ ▶️
+         ;; 3. Create public delegated feed with laptop-1 and post chunk 0
+         [[root-key l1-key delegate-auth [encrypted] 🔳 assign stream-open
+           [post 1 from laptop1] 📮
+           stream-info] 🛡️ ▶️] 🪄
+         ;; Stack: [peer_a feed_info root_info] -> pack into state assoc!
+         [root-info feed-info peer-a] label
+
+         ;; 4. Revoke laptop-1 on root stream (in-place continuation, no freeze checkpoint)
+         [peer-a] [root-key root-create root-key l1-key delegate-auth 🔳 root-revoke 🗑️ ✅] 🤹 🗑️
+
+         ;; 5. Attempting to write to `feed` with revoked laptop-1 MUST fail!
+         [feed-info peer-a]
+         [[[id] 🔍 root-key l1-key delegate-auth 🔀 [id] 🔀 assign stream-open [forged] 📮]
+          [[reason] 🔍] 🩹 ▶️] 🤹
+         [revoked-err] 🔀 assign
+
+         ;; 6. Rotate signer on `feed` to laptop-2 and post chunk 1!
+         [feed-info peer-a]
+         [[id] 🔍 root-key l2-key delegate-auth 🔀 [id] 🔀 assign stream-open
+          [post 2 from laptop2] 📮 🗑️ ✅] 🤹 🗑️
+
+         ;; 7. Start late-joining Carol (`peer_c`) connected to Alice
+         [peer-a] [[addrs 0] 🔍 🎁 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] 🔀 [bootstrap] 🔀 assign peer-start] 🤹
+         [peer-c] 🔀 assign
+
+         ;; 8. Carol syncs Alice's root stream (`tree-size >= 2`)
+         [root-info peer-c]
+         [[id script-hash] [[id script-hash] label [kind] "root" assign [min-tree-size] 2 assign] 🤹 •🗑️
+          stream-sync [tree-size] 🔍] 🤹
+         [carol-root-ts] 🔀 assign
+
+         ;; 9. Carol watches `feed` and receives BOTH `[post 1 from laptop1]` AND `[post 2 from laptop2]`!
+         [feed-info peer-c]
+         [[id script-hash root-id] [[id script-hash root-id] label [encrypted] 🔳 assign] 🤹 •🗑️
+          stream-watch
+          [5000 timer pair attend second] 🛡️ ▶️
+          [📤 •🗑️] 🪄
+          🔀 pair] 🤹
+         [carol-items] 🔀 assign
+
+         ;; 10. Alice calls `root-revoke-self` and Carol syncs root stream (`tree-size >= 3`) -> identity is permanently dead!
+         [peer-a] [root-key root-create "root compromised" root-revoke-self] 🤹 🗑️
+         [root-info peer-c]
+         [[id script-hash] [[id script-hash] label [kind] "root" assign [min-tree-size] 3 assign] 🤹 •🗑️
+          stream-sync [tree-size] 🔍] 🤹
+         [carol-dead-ts] 🔀 assign
+
+         ;; 11. Stop peers and return summary
+         [peer-a peer-c] [[peer-stop] both 🗑️ 🗑️ ✅] 🤹 🗑️
+         [revoked-err carol-items carol-root-ts carol-dead-ts root-info]
+         [[revoked-err carol-items carol-root-ts carol-dead-ts root-info] label] 🤹 •🗑️
+        ]
+        let ▶️
+        "#,
+        alice_db.display(),
+        carol_db.display()
+    );
+
+    let out = eval_kcats(&prog).await;
+    assert!(
+        out.contains("revoked"),
+        "revoked laptop1 write must fail with revoked error: {out}"
+    );
+    assert!(
+        out.contains("[post 1 from laptop1]") && out.contains("[post 2 from laptop2]"),
+        "late-joining Carol must verify and receive both pre- and post-rotation posts: {out}"
+    );
+    assert!(
+        out.contains("[carol-dead-ts 3]"),
+        "Carol must sync terminal revoke-self root head: {out}"
+    );
+
+    // Verify Carol's local SQLite `identity-status` permanently reports `[dead? ✅]`!
+    std::env::set_var("KCATS_DB", carol_db.to_string_lossy().to_string());
+    let status_out = eval_kcats(
+        r#"
+        "alice-root" encode key identity-status
+        [dead? dead-reason] [pair] 🤹 •🗑️
+        "#,
+    )
+    .await;
+    assert_eq!(status_out, r#"["root compromised" ✅]"#);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn threshold_2_of_3_multisig_stream_over_p2p() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("threshold_p2p");
+    let alice_db = dir.join("alice.db");
+    let bob_db = dir.join("bob.db");
+
+    let prog = format!(
+        r#"
+        [[members [["m1" "m2" "m3"] [encode key p2pk] 🚜 ▶️]]
+         [signers [["m1" "m3"] [encode key] 🚜 ▶️]]]
+        [
+         [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start
+         [members 2 signers threshold-auth [encrypted] 🔳 assign stream-open
+          [quorum two-of-three approved] 📮
+          stream-info] 🛡️ ▶️
+         [info peer-a] label
+
+         [peer-a] [[addrs 0] 🔍 🎁 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] 🔀 [bootstrap] 🔀 assign peer-start] 🤹
+         [peer-b] 🔀 assign
+
+         [info peer-b]
+         [[id script-hash] [[id script-hash] label [encrypted] 🔳 assign] 🤹 •🗑️
+          stream-watch
+          5000 timer pair attend second] 🤹
+         [received] 🔀 assign
+
+         [peer-a peer-b] [[peer-stop] both 🗑️ 🗑️ ✅] 🤹 🗑️
+         [received] 🔍
+        ]
+        let ▶️
+        "#,
+        alice_db.display(),
+        bob_db.display()
+    );
+
+    let out = eval_kcats(&prog).await;
+    assert_eq!(out, "[quorum two-of-three approved]");
+
+    // Also verify new impure root/identity words are stripped from `functional` sandbox!
+    let sandbox_out = eval_kcats(
+        r#"
+        functional [[root-create] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[identity-status] [[reason] 🔍] 🩹 ▶️] confine
+        "#,
+    )
+    .await;
+    assert_eq!(sandbox_out, r#""word is not defined" "word is not defined""#);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_public_stream_updates_lock_scripts_and_revocation_hierarchy() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("delegated_public_hierarchy");
+    let alice_db = dir.join("alice.db");
+    let bob_db = dir.join("bob.db");
+
+    let prog = format!(
+        r#"
+        [[root-key   ["alice-vault-root" encode key]]
+         [laptop-key ["alice-hot-laptop" encode key]]
+         [phone-key  ["alice-hot-phone"  encode key]]]
+        [
+         root-key laptop-key delegate-auth [laptop-auth] label
+         root-key phone-key  delegate-auth [phone-auth] 🔀 assign
+
+         ;; 1. Verify top-level identity hash unifies `root-id` == `script-hash`!
+         [laptop-auth] [[root-id script-hash] [=] 🤹 •🗑️] 🤹 [same-hash?] 🔀 assign
+
+         ;; 2. Cold root initializes public stream and assigns `laptop` + `phone` (publishing LockScript preimages)
+         [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-a] 🔀 assign
+         [phone-auth laptop-auth peer-a]
+         [[root-key root-create] •🪄 [root-assign] 🪄 root-assign 🗑️ ✅] 🤹 🗑️
+
+         ;; 3. Cold root goes back into the vault! Hot `laptop-auth` opens Alice's SAME public stream
+         ;;    and updates Alice's PhoneNumber without touching `root-key`!
+         [laptop-auth peer-a]
+         [root-create
+          [[id "phone_alice"] [type "PhoneNumber"] [name "+1-303-555-0142"] [number "+1-303-555-0142"]] 📮] 🤹
+         [hot-root-pipe] 🔀 assign
+
+         ;; 4. Verify `laptop-auth` CANNOT revoke root (`root-revoke-self`) and CANNOT revoke sibling `phone-auth`!
+         [[[hot-root-pipe] ["try-kill-root" root-revoke-self] 🤹] [[reason] 🔍] 🩹 ▶️ [err-kill-root] 🔀 assign] ▶️
+         [[[phone-auth hot-root-pipe] [🔳 root-revoke] 🤹] [[reason] 🔍] 🩹 ▶️ [err-kill-sib] 🔀 assign] ▶️
+
+         ;; 5. Hot `laptop-auth` CAN revoke ITSELF!
+         [laptop-auth peer-a] [root-create laptop-key 🔳 root-revoke stream-info] 🤹 [root-info] 🔀 assign
+
+         ;; 6. Bob syncs Alice's public stream using ONLY the 32-byte top-level `root-id` (`script-hash = root-id`)!
+         [peer-a] [[addrs 0] 🔍 🎁 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] 🔀 [bootstrap] 🔀 assign peer-start] 🤹
+         [peer-b] 🔀 assign
+         [root-info peer-b]
+         [[id script-hash] [[id script-hash] label [kind] "root" assign [min-tree-size] 4 assign] 🤹 •🗑️
+          stream-sync [tree-size] 🔍] 🤹
+         [bob-synced-ts] 🔀 assign
+
+         [peer-a peer-b] [[peer-stop] both 🗑️ 🗑️ ✅] 🤹 🗑️
+         [same-hash? err-kill-root err-kill-sib bob-synced-ts]
+         [[same-hash? err-kill-root err-kill-sib bob-synced-ts] label] 🤹 •🗑️
+        ]
+        let ▶️
+        "#,
+        alice_db.display(),
+        bob_db.display()
+    );
+
+    let out = eval_kcats(&prog).await;
+    assert!(
+        out.contains("[same-hash? ✅]"),
+        "root-id and script-hash must be unified top-level hash(T): {out}"
+    );
+    assert!(
+        out.contains("unauthorized self-revocation") && out.contains("unauthorized revocation"),
+        "delegated key must be blocked from revoking root or sibling: {out}"
+    );
+    assert!(
+        out.contains("[bob-synced-ts 4]"),
+        "Bob must verify all 4 public stream chunks (including laptop's PhoneNumber + self-revocation): {out}"
+    );
+
+    // Verify Bob's synced SQLite DB has:
+    // - Alice's PhoneNumber (written by hot laptop!)
+    // - LockScript preimages (top, root, and both delegates!)
+    // - `laptop` marked revoked while `phone` remains active and root is NOT dead!
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
+    let bob_check = eval_kcats(
+        r#"
+        "alice-vault-root" encode key identity-status [dead? revoked] [[📏 positive?] 🪄 pair] 🤹 •🗑️
+        "MATCH (p:PhoneNumber) RETURN p.number AS num" 🔳 cypher first [num] 🔍
+        "MATCH (s:LockScript) RETURN s.role AS role" 🔳 cypher 📏
+        "#,
+    )
+    .await;
+    assert_eq!(bob_check, r#"4 "+1-303-555-0142" [✅ 🔳]"#);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

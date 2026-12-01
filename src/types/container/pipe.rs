@@ -12,6 +12,10 @@ pub mod channel;
 
 #[cfg(feature = "database")]
 pub mod db;
+#[cfg(feature = "database")]
+pub mod p2p;
+
+pub mod structural_query;
 
 pub mod fs;
 pub mod net;
@@ -35,6 +39,9 @@ pub enum In {
     Handoff(Box<channel::Handoff<Item>>),
     /// A pipe that takes bytes to write to standard out
     Standard,
+    /// An append-only cryptographic P2P stream sink
+    #[cfg(feature = "database")]
+    Stream(Arc<p2p::StreamIn>),
 }
 
 impl PartialEq for In {
@@ -43,6 +50,8 @@ impl PartialEq for In {
             (In::StaticFile(s1), In::StaticFile(s2)) => Arc::ptr_eq(s1, s2),
             (In::Socket(s1), In::Socket(s2)) => Arc::ptr_eq(s1, s2),
             (In::Handoff(h1), In::Handoff(h2)) => h1 == h2,
+            #[cfg(feature = "database")]
+            (In::Stream(s1), In::Stream(s2)) => Arc::ptr_eq(s1, s2),
             _ => false,
         }
     }
@@ -67,6 +76,9 @@ pub enum Out {
     Time,
     /// A pipe that produces bytes from standard in.
     Standard,
+    /// An append-only cryptographic P2P stream source
+    #[cfg(feature = "database")]
+    Stream(Arc<p2p::StreamOut>),
 }
 
 impl PartialEq for Out {
@@ -78,6 +90,8 @@ impl PartialEq for Out {
             (Out::Handoff(h1), Out::Handoff(h2)) => h1 == h2,
             (Out::Time, Out::Time) => true,
             (Out::Standard, Out::Standard) => true,
+            #[cfg(feature = "database")]
+            (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
             _ => false,
         }
     }
@@ -150,6 +164,11 @@ impl In {
                 h.put(i).await.map(|_| In::Handoff(h.clone()))
             })), //_ => Err(Error::expected("foo")),
             In::Standard => standard::put(i).map(|r| r.map(|_| In::Standard)),
+            #[cfg(feature = "database")]
+            In::Stream(s) => {
+                let s_clone = s.clone();
+                s.put(i).map(move |r| r.map(|_| In::Stream(s_clone)))
+            }
         }
     }
 }
@@ -239,6 +258,11 @@ impl FutureTake for Out {
                 .take_simple()
                 .map(Item::derive)))),
             Out::Standard => Box::pin(standard::take_future()),
+            #[cfg(feature = "database")]
+            Out::Stream(s) => {
+                let rx = s.receiver.clone();
+                Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+            }
         }
     }
 }
@@ -250,6 +274,8 @@ impl crate::serialize::Display for In {
             In::Socket(f) => executor::block_on(async move { f.read().await.representation() }),
             In::Handoff(h) => h.representation(),
             In::Standard => standard::representation(),
+            #[cfg(feature = "database")]
+            In::Stream(s) => s.representation(),
         }
     }
 }
@@ -268,6 +294,8 @@ impl crate::serialize::Display for Out {
             Out::Timer(t) => t.representation(),
             Out::Time => time::representation(),
             Out::Standard => standard::representation(),
+            #[cfg(feature = "database")]
+            Out::Stream(s) => s.representation(),
         }
     }
 }
@@ -320,7 +348,7 @@ impl crate::serialize::Display for Tunnel {
  *
 */
 
-fn closed_error(on_take: bool) -> Error {
+pub(crate) fn closed_error(on_take: bool) -> Error {
     let take_or_put: Item = if on_take { fit!("take") } else { fit!("put") };
     Error::create(
         coll::List::derive_iter([fit!("close"), take_or_put]),
@@ -350,6 +378,8 @@ impl Derive<Out> for Item {
             Out::Timer(t) => Item::Timer(t),
             Out::Standard => Item::Standard,
             Out::Time => Item::Time,
+            #[cfg(feature = "database")]
+            Out::Stream(s) => Item::StreamOut(s),
         }
     }
 }
@@ -361,6 +391,8 @@ impl Derive<In> for Item {
             In::Socket(s) => Item::Socket(s),
             In::StaticFile(f) => Item::StaticFile(f),
             In::Standard => Item::Standard,
+            #[cfg(feature = "database")]
+            In::Stream(s) => Item::StreamIn(s),
         }
     }
 }
@@ -372,6 +404,8 @@ impl TryDerive<Item> for In {
             Item::Socket(s) => Ok(In::Socket(s)),
             Item::StaticFile(f) => Ok(In::StaticFile(f)),
             Item::Standard => Ok(In::Standard),
+            #[cfg(feature = "database")]
+            Item::StreamIn(s) => Ok(In::Stream(s)),
             i => Err(Error::expected(fit!("pipe"), i)),
         }
     }
@@ -387,6 +421,8 @@ impl TryDerive<Item> for Out {
             Item::Timer(t) => Ok(Out::Timer(t)),
             Item::Standard => Ok(Out::Standard),
             Item::Time => Ok(Out::Time),
+            #[cfg(feature = "database")]
+            Item::StreamOut(s) => Ok(Out::Stream(s)),
             i => Err(Error::expected(fit!("pipe"), i)),
         }
     }

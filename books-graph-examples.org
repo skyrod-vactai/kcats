@@ -1,0 +1,334 @@
+#+TITLE: Property Graph Queries in kcats (Books & Relationships Examples)
+#+STARTUP: showeverything
+#+PROPERTY: header-args:kcats :results code :exports both
+
+* Overview
+This notebook converts the original EAV / Datascript scratchpad queries from
+=kcats.org= (lines 16505–18403) into homoiconic =graph-query= blocks backed by
+the append-only Rust =graph_store= engine.
+
+Press =C-c C-c= on any =#+begin_src kcats= block in Emacs to run it directly.
+(You can also pass =:db /path/to/other.db= on any block header.)
+
+* 1. Ingesting =examples/books.kcats= into an Append-Only Stream
+Each book in =examples/books.kcats= becomes a =Book= node linked via
+=written_by= to a =Person= node and via =about= to its =Topic= nodes.
+Note that =graph-stream= and node/edge upserts are idempotent on live graph
+state, so re-running this setup block with =C-c C-c= simply appends new
+versions without breaking queries.
+
+#+begin_src kcats
+  [[full-name
+    ;; ( last first -- full_name )
+    [over 📏 zero? [🗑️ •🗑️] [" " 🔗 🔀 🔗] ↔️]]
+
+   [add-book-node
+    [[year title]
+     [[[type "Book"] [name 2️⃣] [year 1️⃣]] 🎒
+      "books" 🔀 graph-node]
+     🤹]]
+
+   [add-author-node
+    [[author-first author-last]
+     [["" or] 🪄 over over full-name
+      [[type "Person"] [name 1️⃣] [first_name 2️⃣] [last_name 3️⃣]] 🎒
+      "books" 🔀 graph-node]
+     🤹]]
+
+   [add-topic
+    [string [[type "Topic"] [name 1️⃣]] 🎒 "books" 🔀 graph-node
+     [[source 2️⃣] [relation "about"] [target 1️⃣]] 🎒 "books" 🔀 graph-edge]]
+
+   [ingest-book
+    [add-book-node
+     [add-author-node] 🪄
+     under [[source 1️⃣] [relation "written_by"] [target 2️⃣]] 🎒 "books" 🔀 graph-edge 🗑️
+     🔀 [subjects] 🔍 [add-topic] 🚜 ▶️ 🗑️ 🗑️]]
+
+   [enrich-authors
+    [[["F. Scott"  "Fitzgerald" "male"   "United States"  1896]
+      ["Jane"      "Austen"     "female" "United Kingdom" 1775]
+      ["Charlotte" "Bronte"     "female" "United Kingdom" 1816]
+      ["Leo"       "Tolstoy"    "male"   "Russia"         1828]
+      ["Charles"   "Dickens"    "male"   "United Kingdom" 1812]
+      ["Mark"      "Twain"      "male"   "United States"  1835]
+      ["George"    "Orwell"     "male"   "United Kingdom" 1903]]
+     [reverse 🍫
+      over over " " 🔗 🔀 🔗
+      [[type "Person"] [name 1️⃣] [first_name 2️⃣] [last_name 3️⃣]
+       [gender 4️⃣] [country 5️⃣] [birth_year 6️⃣]] 🎒
+      "books" 🔀 graph-node 🗑️]
+     🪜 ▶️]]]
+
+  ["librarian" encode key [public] 🔍 "books" 🔀 🔳 graph-stream 🗑️
+   "/home/v/workspace/kcats/examples/books.kcats" file-out slurp read [ingest-book] 🪜 ▶️
+   enrich-authors
+
+   ;; Alice -> Bob edge-with-properties example (IDs auto-derived from type + name!)
+   "books" [[type "Person"] [name "Alice"]] graph-node
+   "books" [[type "Person"] [name "Bob"]]   graph-node
+   [[source 2️⃣] [relation "knows"] [target 1️⃣] [nature "friends"] [trust 8]] 🎒
+   "books" 🔀 graph-edge 🗑️
+
+   [[b? Book]] [[books [count distinct b?]]] graph-query]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[books 20]]]
+#+end_src
+
+* 2. Default =name= Matching & Pure =graph-cypher=
+=graph-cypher= compiles any structural query into an openCypher string without
+touching disk or I/O (so it even runs inside =functional= sandboxes).
+Notice:
+- =[s? Person "Serena Weiss"]= matches =name = 'Serena Weiss'= by default when
+  the 3rd item is an atomic value.
+- =child_of= (bare word) compiles to directed =->=, while =[sibling_of]= (list)
+  compiles to undirected =-=.
+
+#+begin_src kcats
+  [[s? Person "Serena Weiss"]
+   [optional [s? child_of p?]]
+   [optional [s? [sibling_of] sib?]]
+   [p? Person]
+   [sib? Person]]
+  [[person   s?.name]
+   [parents  [collect distinct p?.name]]
+   [siblings [collect distinct sib?.name]]]
+  graph-cypher
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+"MATCH (s:Person {name: 'Serena Weiss'})\nOPTIONAL MATCH (s)-[:child_of]->(p:Person)\nOPTIONAL MATCH (s)-[:sibling_of]-(sib:Person)\nRETURN s.name AS person, collect(DISTINCT p.name) AS parents, collect(DISTINCT sib.name) AS siblings"
+#+end_src
+
+* 3. Reusable Partial Constraints & Truthiness Predicates (=[]= vs =[☯️]=)
+Because constraints are ordinary =kcats= lists, we can define a reusable
+partial-query word (=about-subject= using =[topic? Topic 1️⃣]=) and join (=🔗=)
+extra clauses onto it!
+
+In property pairs =[prop val_or_pred]=:
+- An atomic value (="Alice"=, =1903=) tests equality (=["Alice" =]=).
+- Anything in square brackets is a *unary postfix =kcats= predicate*:
+  - =[]=: *truthiness test* (=IS NOT NULL AND <> ''=)
+  - =[☯️]=: *falsiness / empty test* (=IS NULL OR = ''=)
+
+Find adventure books whose author has a non-empty =last_name= (=[last_name []]=):
+
+#+begin_src kcats
+  [[about-subject
+    [[[book? Book]
+      [topic? Topic 1️⃣]
+      [book? about topic?]] 🎒]]]
+  ["adventure" about-subject
+   [[author? Person [[last_name []]]]
+    [book? written_by author?]
+    [order-by [book?.name asc]]] 🔗
+   [[title book?.name] [author author?.last_name]]
+   graph-query]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[author "Twain"]
+  [title "Adventures of Huckleberry Finn"]]
+ [[author "Cervantes"]
+  [title "Don Quixote"]]
+ [[author "Tolkien"]
+  [title "The Lord of the Rings"]]]
+#+end_src
+
+Conversely, using =[last_name [☯️]]= finds books whose author has *no*
+=last_name= (Homer's /The Odyssey/):
+
+#+begin_src kcats
+  [[about-subject
+    [[[book? Book]
+      [topic? Topic 1️⃣]
+      [book? about topic?]] 🎒]]]
+  ["adventure" about-subject
+   [[author? Person [[last_name [☯️]]]]
+    [book? written_by author?]] 🔗
+   [[title book?.name] [first-name author?.first_name] [last-name author?.last_name]]
+   graph-query]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[first-name "Homer"]
+  [last-name 🔳]
+  [title "The Odyssey"]]]
+#+end_src
+
+* 4. Cross-Entity Author Filter (=kcats.org:16633=)
+Books written by authors born in =1903=:
+
+#+begin_src kcats
+  [[book? Book]
+   [author? Person [[birth_year 1903]]]
+   [book? written_by author?]]
+  [[title book?.name] [author author?.last_name] [published book?.year]]
+  graph-query
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[author "Orwell"]
+  [published 1949]
+  [title "1984"]]]
+#+end_src
+
+* 5. The 9-Join EAV Stress Test → 2 Graph Edges (=kcats.org:18397=)
+In the EAV scratchpad, finding books about =love= by male authors from the
+United States required 9 self-joins on the =EAV= table (=c0..c8=). Here scalar
+fields live on =Book= and =Person= and we only traverse =about= + =written_by=:
+
+#+begin_src kcats
+  [[about-subject
+    [[[book? Book]
+      [topic? Topic 1️⃣]
+      [book? about topic?]] 🎒]]]
+  ["love" about-subject
+   [[author? Person [[gender "male"] [country "United States"]]]
+    [book? written_by author?]] 🔗
+   [[title      book?.name]
+    [first-name author?.first_name]
+    [last-name  author?.last_name]
+    [birth-year author?.birth_year]]
+   graph-query]
+  let ▶️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[birth-year 1896]
+  [first-name "F. Scott"]
+  [last-name "Fitzgerald"]
+  [title "The Great Gatsby"]]]
+#+end_src
+
+* 6. Aggregation & Sorting (=kcats.org:17337=)
+Top 5 subjects across the 20-book library by distinct book count:
+
+#+begin_src kcats
+  [[book? Book]
+   [topic? Topic]
+   [book? about topic?]
+   [order-by [[count book?] desc] [topic?.name asc]]
+   [limit 5]]
+  [[subject topic?.name] [books [count distinct book?]]]
+  graph-query
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[books 10]
+  [subject "society"]]
+ [[books 5]
+  [subject "love"]]
+ [[books 5]
+  [subject "morality"]]
+ [[books 4]
+  [subject "adventure"]]
+ [[books 3]
+  [subject "dystopia"]]]
+#+end_src
+
+* 7. Multi-Hop Co-Subject Recommendations with Postfix =where=
+Find other books sharing subjects with ="1984"= via =[seed? Book "1984"]= and
+postfix =[where [rec?.id seed?.id = ☯️]]=:
+
+#+begin_src kcats
+  [[seed? Book "1984"]
+   [rec? Book]
+   [topic? Topic]
+   [seed? about topic?]
+   [rec? about topic?]
+   [where [rec?.id seed?.id = ☯️]]
+   [order-by [[count topic?] desc] [rec?.name asc]]
+   [limit 3]]
+  [[recommended rec?.name] [shared-topics [collect distinct topic?.name]]]
+  graph-query
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[recommended "Brave New World"]
+  [shared-topics ["dystopia"]]]
+ [[recommended "Fahrenheit 451"]
+  [shared-topics ["dystopia"]]]]
+#+end_src
+
+* 8. Edge Predicates & Homoiconic Combinator Expressions (=kcats.org:18585=)
+Edge property maps accept postfix =kcats= predicates directly too
+(=[trust [5 >=]]= on =knows=):
+
+#+begin_src kcats
+  [[a? Person "Alice"]
+   [b? Person]
+   [a? rel? knows [[trust [5 >=]]] b?]]
+  [[friend b?.name] [nature rel?.nature] [trust rel?.trust]]
+  graph-query
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[[friend "Bob"]
+  [nature "friends"]
+  [trust 8]]]
+#+end_src
+
+And the *exact same* =kcats= combinator predicate quotation
+(=[[[1800 >=] [1900 <] [even?]] [▶️] •🛡️ 💯 ▶️]=) can run both in-memory via
+=🧲= and pushed down to SQLite via =graph-query=:
+
+#+begin_src kcats
+  [[[1800 >=] [1900 <] [even?]] [▶️] •🛡️ 💯 ▶️]
+  👥 [1775 1812 1816 1828 1835 1896 1903] 🔀 🧲 ▶️
+  🔀 [[author? Person [[birth_year 1️⃣]]]
+      [order-by [author?.birth_year asc]]] 🎒
+  [[author author?.name] [born author?.birth_year]]
+  graph-query
+  [db-matches in-memory-years] label
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[db-matches [[[author "Charles Dickens"]
+               [born 1812]]
+              [[author "Charlotte Bronte"]
+               [born 1816]]
+              [[author "Leo Tolstoy"]
+               [born 1828]]
+              [[author "F. Scott Fitzgerald"]
+               [born 1896]]]]
+ [in-memory-years [1812 1816 1828 1896]]]
+#+end_src
+
+* 9. Sealing & Reconstructing the Verifiable Stream Chunk
+Seal all unsealed graph events in ="books"= into an Ed25519-signed Merkle
+=StreamHead=, then reconstruct chunk =0= (with its RFC 6962 inclusion proof)
+directly from SQLite:
+
+#+begin_src kcats
+  "librarian" encode key
+  "books" 🔀 🔳 stream-seal 🗑️
+  "books" 0 🔳 stream-chunk decodejson
+  ["seq_end" "seq_start" "chunk_index" "tree_size" "stream_id"]
+  [[seq-end seq-start chunk-index tree-size stream] label]
+  🤹 •🗑️
+#+end_src
+
+#+RESULTS:
+#+begin_src kcats
+[[chunk-index 0]
+ [seq-end 296]
+ [seq-start 0]
+ [stream "books"]
+ [tree-size 1]]
+#+end_src

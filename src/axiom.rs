@@ -7,7 +7,7 @@ use crate::{fit, list};
 use crate::config;
 use crate::derivation::*;
 #[cfg(feature = "database")]
-use crate::types::container::pipe::db;
+use crate::types::container::pipe::{db, p2p};
 use crate::types::container::program::Program;
 use crate::types::container::{
     self as coll, associative as assoc, dictionary as dict, environment::Environment, error::Error,
@@ -217,6 +217,159 @@ fn f_stack2_async(
     }
 }
 
+#[cfg(feature = "database")]
+fn f_async0(
+    f: fn() -> Sometime<'static, ItemResult>,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| match f() {
+        Sometime::Now(Ok(v)) => {
+            env.push(v);
+            StepResult::Done
+        }
+        Sometime::Now(Err(e)) => {
+            env.push_err(e);
+            StepResult::Done
+        }
+        Sometime::Future(fut) => {
+            let mut env_owned = std::mem::replace(env, Environment::empty());
+            StepResult::Async(Box::pin(fut.map(move |r| {
+                match r {
+                    Ok(v) => env_owned.push(v),
+                    Err(e) => env_owned.push_err(e),
+                }
+                env_owned
+            })))
+        }
+    }
+}
+
+#[cfg(feature = "database")]
+fn f_async1(
+    f: fn(Item) -> Sometime<'static, ItemResult>,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| {
+        let x = match env.stack.pop_front() {
+            Some(v) => v,
+            None => {
+                env.push_err(Error::stack_underflow());
+                return StepResult::Done;
+            }
+        };
+        match f(x) {
+            Sometime::Now(Ok(v)) => {
+                env.push(v);
+                StepResult::Done
+            }
+            Sometime::Now(Err(e)) => {
+                env.push_err(e);
+                StepResult::Done
+            }
+            Sometime::Future(fut) => {
+                let mut env_owned = std::mem::replace(env, Environment::empty());
+                StepResult::Async(Box::pin(fut.map(move |r| {
+                    match r {
+                        Ok(v) => env_owned.push(v),
+                        Err(e) => env_owned.push_err(e),
+                    }
+                    env_owned
+                })))
+            }
+        }
+    }
+}
+
+/// Async 3-arg helper using natural push order (`[arg1 arg2 arg3 word]` -> `f(arg1, arg2, arg3)`).
+#[cfg(feature = "database")]
+fn f_async3_push(
+    f: fn(Item, Item, Item) -> Sometime<'static, ItemResult>,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| {
+        if env.stack.len() < 3 {
+            env.push_err(Error::stack_underflow());
+            return StepResult::Done;
+        }
+        let arg3 = env.pop();
+        let arg2 = env.pop();
+        let arg1 = env.pop();
+        match f(arg1, arg2, arg3) {
+            Sometime::Now(Ok(v)) => {
+                env.push(v);
+                StepResult::Done
+            }
+            Sometime::Now(Err(e)) => {
+                env.push_err(e);
+                StepResult::Done
+            }
+            Sometime::Future(fut) => {
+                let mut env_owned = std::mem::replace(env, Environment::empty());
+                StepResult::Async(Box::pin(fut.map(move |r| {
+                    match r {
+                        Ok(v) => env_owned.push(v),
+                        Err(e) => env_owned.push_err(e),
+                    }
+                    env_owned
+                })))
+            }
+        }
+    }
+}
+
+/// Async 2-arg helper using natural push order (`[arg1 arg2 word]` -> `f(arg1, arg2)`).
+#[cfg(feature = "database")]
+fn f_async2_push(
+    f: fn(Item, Item) -> Sometime<'static, ItemResult>,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| {
+        if env.stack.len() < 2 {
+            env.push_err(Error::stack_underflow());
+            return StepResult::Done;
+        }
+        let arg2 = env.pop();
+        let arg1 = env.pop();
+        match f(arg1, arg2) {
+            Sometime::Now(Ok(v)) => {
+                env.push(v);
+                StepResult::Done
+            }
+            Sometime::Now(Err(e)) => {
+                env.push_err(e);
+                StepResult::Done
+            }
+            Sometime::Future(fut) => {
+                let mut env_owned = std::mem::replace(env, Environment::empty());
+                StepResult::Async(Box::pin(fut.map(move |r| {
+                    match r {
+                        Ok(v) => env_owned.push(v),
+                        Err(e) => env_owned.push_err(e),
+                    }
+                    env_owned
+                })))
+            }
+        }
+    }
+}
+
+/// Sync 4-arg helper using natural push order (`[arg1 arg2 arg3 arg4 word]` -> `f(arg1, arg2, arg3, arg4)`).
+fn f_stack4_item(
+    f: fn(Item, Item, Item, Item) -> ItemResult,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| {
+        if env.stack.len() < 4 {
+            env.push_err(Error::stack_underflow());
+            return StepResult::Done;
+        }
+        let d = env.pop();
+        let c = env.pop();
+        let b = env.pop();
+        let a = env.pop();
+        match f(a, b, c, d) {
+            Ok(v) => env.push(v),
+            Err(e) => env.push_err(e),
+        }
+        StepResult::Done
+    }
+}
+
 /// Wrapper function that allows you to use the ? operator in your own
 /// functions. If that function returns an error result, it will
 /// append that error to the env. The function `f` should return
@@ -338,6 +491,7 @@ lazy_static! {
         ("error?", Box::leak(Box::new(f_stack1(ok1(is_error))))),
         ("eval-step", Box::leak(Box::new(eval_step_outer))),
         ("evaluate", Box::leak(Box::new(evaluate))),
+        ("evaluate-bounded", Box::leak(Box::new(evaluate_bounded))),
         ("even?", Box::leak(Box::new(f_stack1(ok1(is_even))))),
         ("🧦", Box::leak(Box::new(evert))),
         ("▶️", Box::leak(Box::new(execute))),
@@ -371,6 +525,11 @@ lazy_static! {
         ("inspect", Box::leak(Box::new(f_stack1(ok1(inspect))))),
         ("🔗", Box::leak(Box::new(f_stack2(join)))),
         ("key", Box::leak(Box::new(f_stack1(crate::crypto::key)))),
+        ("dh-key", Box::leak(Box::new(f_stack1(crate::crypto::dh_key)))),
+        ("dh-shared", Box::leak(Box::new(f_stack2(crate::crypto::dh_shared)))),
+        ("hkdf", Box::leak(Box::new(f_stack3(crate::crypto::hkdf)))),
+        ("aead-seal", Box::leak(Box::new(f_stack4_item(crate::crypto::aead_seal)))),
+        ("aead-open", Box::leak(Box::new(f_stack4_item(crate::crypto::aead_open)))),
         ("last", Box::leak(Box::new(f_stack1(ok1(last))))),
         ("lingo", Box::leak(Box::new(f_stack1(ok1(lingo))))),
         ("list?", Box::leak(Box::new(f_stack1(ok1(is_list))))),
@@ -455,12 +614,45 @@ lazy_static! {
         ("xor", Box::leak(Box::new(f_stack2(xor)))),
         ("✅", Box::leak(Box::new(self_insert))),
         ("zero?", Box::leak(Box::new(f_stack1(ok1(is_zero))))),
+        (
+            "graph-cypher",
+            Box::leak(Box::new(f_stack2(
+                crate::types::container::pipe::structural_query::compile_structural_to_cypher,
+            ))),
+        ),
     ];
 
     #[cfg(feature = "database")]
     {
-        entries.push(("database", Box::leak(Box::new(f_stack2(db::query)))));
-        entries.push(("persist", Box::leak(Box::new(f_stack1(db::insert_object)))));
+        entries.push(("cypher", Box::leak(Box::new(f_stack2(db::cypher)))));
+        entries.push(("cypher-write", Box::leak(Box::new(f_stack3(db::cypher_write)))));
+        entries.push(("graph-query", Box::leak(Box::new(f_stack2(db::graph_query)))));
+        entries.push(("graph-fts", Box::leak(Box::new(f_stack2(db::graph_fts)))));
+        entries.push(("graph-activate", Box::leak(Box::new(f_stack2(db::graph_activate)))));
+        entries.push(("graph-stream", Box::leak(Box::new(f_stack3(db::graph_stream)))));
+        entries.push(("graph-node", Box::leak(Box::new(f_stack2(db::graph_node)))));
+        entries.push(("graph-edge", Box::leak(Box::new(f_stack2(db::graph_edge)))));
+        entries.push(("graph-tombstone", Box::leak(Box::new(f_stack2(db::graph_tombstone)))));
+        entries.push(("stream-seal", Box::leak(Box::new(f_stack3(db::stream_seal)))));
+        entries.push(("stream-chunk", Box::leak(Box::new(f_stack3(db::stream_chunk)))));
+        entries.push(("stream-ingest", Box::leak(Box::new(f_stack3(db::stream_ingest)))));
+        entries.push(("stream-unlock", Box::leak(Box::new(f_stack2(db::stream_unlock)))));
+        entries.push(("stream-freeze", Box::leak(Box::new(f_stack3(db::stream_freeze)))));
+        entries.push(("peer-start", Box::leak(Box::new(f_async1(p2p::peer_start)))));
+        entries.push(("default-peer", Box::leak(Box::new(f_async0(p2p::default_peer)))));
+        entries.push(("peer-connect", Box::leak(Box::new(f_async2_push(p2p::peer_connect)))));
+        entries.push(("peer-stop", Box::leak(Box::new(f_async1(p2p::peer_stop)))));
+        entries.push(("stream-create", Box::leak(Box::new(f_async1(p2p::stream_create)))));
+        entries.push(("stream-open", Box::leak(Box::new(f_async2_push(p2p::stream_open)))));
+        entries.push(("stream-info", Box::leak(Box::new(f_stack1(p2p::stream_info)))));
+        entries.push(("stream-share", Box::leak(Box::new(f_async2_push(p2p::stream_share)))));
+        entries.push(("stream-sync", Box::leak(Box::new(f_async2_push(p2p::stream_sync)))));
+        entries.push(("stream-watch", Box::leak(Box::new(f_async2_push(p2p::stream_watch)))));
+        entries.push(("identity-status", Box::leak(Box::new(f_stack1(db::identity_status)))));
+        entries.push(("root-create", Box::leak(Box::new(f_async2_push(p2p::root_create)))));
+        entries.push(("root-assign", Box::leak(Box::new(f_async2_push(p2p::root_assign)))));
+        entries.push(("root-revoke", Box::leak(Box::new(f_async3_push(p2p::root_revoke)))));
+        entries.push(("root-revoke-self", Box::leak(Box::new(f_async2_push(p2p::root_revoke_self)))));
     }
         HashMap::from_iter(entries.into_iter().map(|(s, f)| (Word::try_derive(s).unwrap(), dict::Executable::Axiom(Box::leak(Box::new(Builtin {name: s, f}))))))
     };
@@ -686,6 +878,10 @@ pub fn is_environment(i: Item) -> bool {
 }
 
 pub fn is_pipe(i: Item) -> bool {
+    #[cfg(feature = "database")]
+    if matches!(i, Item::StreamIn(_) | Item::StreamOut(_)) {
+        return true;
+    }
     matches!(
         i,
         Item::Handoff(_)
@@ -1551,6 +1747,125 @@ pub fn eval_step_outer(env: &mut Environment) -> StepResult {
         }
         Err(e) => {
             env.push(e);
+            StepResult::Done
+        }
+    }
+}
+
+pub async fn eval_with_limit(mut env: Environment, max_steps: usize) -> Result<Environment, Error> {
+    let mut steps = 0usize;
+    loop {
+        if let Some(err) = get_error(&env) {
+            if !err.is_handled {
+                env = unwind(env);
+            }
+        }
+        if !env.program.is_empty() {
+            if steps >= max_steps {
+                return Err(Error::create(
+                    list!("step-limit"),
+                    "execution exceeded step budget",
+                    Some(Item::Int(max_steps as Int)),
+                ));
+            }
+            steps += 1;
+            if let StepResult::Async(fenv) = eval_step(&mut env) {
+                env = fenv.await;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(env)
+}
+
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static BOUNDED_EVAL_TRACE: std::cell::RefCell<Option<Vec<([u8; 32], Option<Vec<u8>>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` while recording the entry-ordered runtime trace `(script_hash, returned_bytes_opt)`
+/// of every `evaluate-bounded` (`authenticate`) invocation on the current thread.
+pub fn with_bounded_eval_trace<R>(
+    f: impl FnOnce() -> R,
+) -> (R, Vec<([u8; 32], Option<Vec<u8>>)>) {
+    BOUNDED_EVAL_TRACE.with(|cell| {
+        *cell.borrow_mut() = Some(Vec::new());
+    });
+    let res = f();
+    let trace = BOUNDED_EVAL_TRACE.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+    (res, trace)
+}
+
+pub fn evaluate_bounded(env: &mut Environment) -> StepResult {
+    if env.stack.len() < 2 {
+        env.push_err(Error::stack_underflow());
+        return StepResult::Done;
+    }
+    let max_item = env.pop();
+    let max_steps = match Int::try_derive(max_item) {
+        Ok(n) if n >= 0 => n as usize,
+        Ok(n) => {
+            env.push_err(Error::too_small(n, 0));
+            return StepResult::Done;
+        }
+        Err(e) => {
+            env.push_err(e);
+            return StepResult::Done;
+        }
+    };
+    match Environment::try_derive((
+        env.tos()
+            .expect("stack depth checked above")
+            .clone(),
+        env.dictionary.clone(),
+    )) {
+        Ok(inner) => {
+            let trace_slot: Option<usize> = BOUNDED_EVAL_TRACE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(ref mut vec) = *guard {
+                    use sha2::Digest as _;
+                    let prog_item: crate::types::Item = inner.program.clone().fit();
+                    let sh: [u8; 32] = sha2::Sha256::digest(prog_item.emit().as_bytes()).into();
+                    let idx = vec.len();
+                    vec.push((sh, None));
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
+            let mut env_owned = std::mem::replace(env, Environment::empty());
+            StepResult::Async(Box::pin(eval_with_limit(inner, max_steps).map(
+                move |res| {
+                    env_owned.pop();
+                    match res {
+                        Ok(inner_done) => {
+                            if let Some(idx) = trace_slot {
+                                if let Some(crate::types::Item::Bytes(b)) =
+                                    inner_done.stack.to_list().front()
+                                {
+                                    if !b.is_empty() {
+                                        BOUNDED_EVAL_TRACE.with(|cell| {
+                                            if let Some(ref mut vec) = *cell.borrow_mut() {
+                                                if let Some(entry) = vec.get_mut(idx) {
+                                                    entry.1 = Some((**b).clone());
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            env_owned.push(inner_done);
+                        }
+                        Err(e) => env_owned.push_err(e),
+                    }
+                    env_owned
+                },
+            )))
+        }
+        Err(e) => {
+            env.push_err(e);
             StepResult::Done
         }
     }

@@ -210,6 +210,8 @@ pub fn select(i: Item) -> axiom::ItemResult {
                 t.start();
                 Ok(ChannelOp::Receive(Arc::new(t.receiver.unwrap())))
             }
+            #[cfg(feature = "database")]
+            Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
             i => {
                 let l = coll::List::try_derive(i.clone())?;
                 let p = l.front();

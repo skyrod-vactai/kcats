@@ -1006,6 +1006,8 @@ impl TryDerive<Item> for Receptacle {
             Item::Socket(s) => Ok(Receptacle::In(pipe::In::Socket(s))),
             Item::Handoff(h) => Ok(Receptacle::In(pipe::In::Handoff(h))),
             Item::Standard => Ok(Receptacle::In(pipe::In::Standard)),
+            #[cfg(feature = "database")]
+            Item::StreamIn(s) => Ok(Receptacle::In(pipe::In::Stream(s))),
             Item::Bytes(b) => Ok(Receptacle::Sized(Sized::Bytes(*b))),
             Item::String(s) => Ok(Receptacle::Sized(Sized::String(*s))),
             Item::List(l) => Ok(Receptacle::Sized(Sized::List(l))),
@@ -1152,6 +1154,8 @@ impl TryDerive<Item> for Dispenser {
             Item::Timer(f) => Ok(Dispenser::Out(pipe::Out::Timer(f))),
             Item::Standard => Ok(Dispenser::Out(pipe::Out::Standard)),
             Item::Time => Ok(Dispenser::Out(pipe::Out::Time)),
+            #[cfg(feature = "database")]
+            Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
 
             i => Err(Error::expected(fit!("iterable"), i)),
         }

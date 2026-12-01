@@ -1,36 +1,3008 @@
-use crate::types::container::pipe::FutureTake;
-use crate::types::container::Error;
-use flume::{Receiver, Sender};
-use libp2p::{
-    core::transport::Transport,
-    identity, noise,
-    swarm::{Swarm, SwarmEvent},
-    tcp, yamux, PeerId, StreamProtocol,
-};
-use std::io;
-use std::pin::Pin;
+//! Peer-to-peer stream discovery, NAT traversal, blind durability replication,
+//! and native `kcats` `In::Stream` / `Out::Stream` pipes built on `libp2p` and `graph_store`.
 
-pub struct P2P {
-    read_receiver: Receiver<Vec<u8>>,
-    write_sender: Sender<Vec<u8>>,
-    peer_id: PeerId,
-    protocol: StreamProtocol,
-    local_peer_id: PeerId,
+use crate::axiom;
+use crate::derivation::*;
+use crate::serialize::Emit;
+use crate::types::container::{self as coll, associative as assoc, error::Error};
+use crate::types::{self, Bytes, Item};
+use crate::{fit, list};
+
+use super::db;
+use super::FutureTake;
+
+use futures::StreamExt;
+use graph_store::crypto::{
+    derive_dht_key, derive_stream_capability, generate_signing_key, generate_stream_secret,
+    StreamHead, StreamKey,
+};
+use graph_store::ed25519_dalek::SigningKey;
+use graph_store::merkle::Hash;
+use graph_store::store::VerifiedChunk;
+use graph_store::GraphStore;
+
+use libp2p::kad::store::MemoryStore;
+use libp2p::kad::{self, Mode as KadMode, RecordKey};
+use libp2p::multiaddr::Protocol;
+use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::swarm::behaviour::toggle::Toggle;
+use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use libp2p::{autonat, dcutr, identify, identity, mdns, noise, ping, relay, tcp, yamux};
+use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm};
+
+use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+fn p2p_err(msg: impl AsRef<str>) -> Error {
+    Error::create(list!("p2p"), msg.as_ref(), Option::<Item>::None)
 }
 
-// Implement FutureTake for the LibP2PPipe
-impl FutureTake for P2P {
-    type Item = Vec<u8>;
+// --- Wire Protocol (`/subverse/stream/1.0.0`) ---
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StreamWireRequest {
+    GetHead {
+        stream_id: String,
+        known_tree_size: u64,
+        subscribe: bool,
+    },
+    GetChunks {
+        stream_id: String,
+        chunk_indices: Vec<u64>,
+    },
+    PushHead {
+        stream_id: String,
+        head: StreamHead,
+        consistency_proof: Option<Vec<Hash>>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StreamWireResponse {
+    Head {
+        stream_id: String,
+        head: Option<StreamHead>,
+        have_chunks: Vec<u64>,
+        consistency_proof: Option<Vec<Hash>>,
+    },
+    Chunks {
+        stream_id: String,
+        chunks: Vec<VerifiedChunk>,
+        historical_heads: Vec<StreamHead>,
+    },
+    Ack,
+    Error(String),
+}
+
+#[derive(NetworkBehaviour)]
+struct SubverseBehaviour {
+    relay_client: relay::client::Behaviour,
+    dcutr: dcutr::Behaviour,
+    autonat: autonat::Behaviour,
+    identify: identify::Behaviour,
+    ping: ping::Behaviour,
+    kad: kad::Behaviour<MemoryStore>,
+    mdns: Toggle<mdns::tokio::Behaviour>,
+    stream_rr: request_response::cbor::Behaviour<StreamWireRequest, StreamWireResponse>,
+}
+
+// --- Commands & Peer Actor State ---
+
+enum PeerCommand {
+    GetStatus(oneshot::Sender<(PeerId, Vec<String>)>),
+    Connect {
+        addr: Multiaddr,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ShareStream {
+        stream_id: String,
+        provide_dht: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    WatchStream {
+        stream_id: String,
+        share: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    NotifyLocalHead {
+        stream_id: String,
+        head: StreamHead,
+    },
+    QueryRemoteHeads {
+        stream_id: String,
+    },
+    Stop(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct TrackedStream {
+    shared: bool,
+    provide_dht: bool,
+    providing_started: bool,
+    want_sync: bool,
+    subscribers: HashSet<PeerId>,
+    peer_chunks: HashMap<PeerId, HashSet<u64>>,
+    inflight_chunks: HashMap<OutboundRequestId, (String, Vec<u64>)>,
+    inflight_indices: HashSet<u64>,
+}
+
+pub struct PeerHandle {
+    pub handle_id: usize,
+    pub peer_id: PeerId,
+    pub db_path: PathBuf,
+    pub store: Arc<Mutex<GraphStore>>,
+    cmd_tx: mpsc::UnboundedSender<PeerCommand>,
+    listen_addrs: Mutex<Vec<String>>,
+}
+
+static NEXT_PEER_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static PEER_REGISTRY: Lazy<Mutex<HashMap<usize, Arc<PeerHandle>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static DEFAULT_PEERS: Lazy<Mutex<HashMap<PathBuf, Arc<PeerHandle>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static STREAM_WRITER_LOCKS: Lazy<Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn writer_lock_for(db_path: &PathBuf, stream_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = (db::canonical_db_key(db_path), stream_id.to_string());
+    let mut guard = STREAM_WRITER_LOCKS.lock().unwrap();
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+impl PeerHandle {
+    pub async fn refresh_addrs(&self) -> Vec<String> {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(PeerCommand::GetStatus(tx)).is_ok() {
+            if let Ok((_, addrs)) = rx.await {
+                if let Ok(mut g) = self.listen_addrs.lock() {
+                    *g = addrs.clone();
+                }
+                return addrs;
+            }
+        }
+        self.listen_addrs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn to_assoc(&self) -> Item {
+        let addrs: coll::List = self
+            .listen_addrs
+            .lock()
+            .map(|g| g.iter().cloned().map(Item::derive).collect())
+            .unwrap_or_default();
+        assoc::Association::derive_iter([
+            (fit!("type"), fit!("peer")),
+            (fit!("handle-id"), Item::Int(self.handle_id as i64)),
+            (fit!("peer-id"), self.peer_id.to_string().fit()),
+            (fit!("addrs"), Item::derive(addrs)),
+            (
+                fit!("db"),
+                self.db_path.to_string_lossy().to_string().fit(),
+            ),
+        ])
+        .fit()
+    }
+
+    pub async fn share_stream(&self, stream_id: String, provide_dht: bool) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PeerCommand::ShareStream {
+                stream_id,
+                provide_dht,
+                reply: tx,
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        rx.await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?
+            .map_err(p2p_err)
+    }
+
+    pub async fn watch_stream(&self, stream_id: String, share: bool) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PeerCommand::WatchStream {
+                stream_id,
+                share,
+                reply: tx,
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        rx.await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?
+            .map_err(p2p_err)
+    }
+
+    pub fn notify_local_head(&self, stream_id: String, head: StreamHead) {
+        let _ = self
+            .cmd_tx
+            .send(PeerCommand::NotifyLocalHead { stream_id, head });
+    }
+
+    pub fn query_remote_heads(&self, stream_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(PeerCommand::QueryRemoteHeads { stream_id });
+    }
+}
+
+fn lookup_peer_handle(item: &Item) -> Result<Arc<PeerHandle>, Error> {
+    let a = assoc::Associative::try_derive(item.clone())?;
+    let hid_item = a
+        .get(&fit!("handle-id"))
+        .ok_or_else(|| Error::expected(fit!("peer"), item.clone()))?;
+    let hid: i64 = hid_item.try_fit()?;
+    let guard = PEER_REGISTRY
+        .lock()
+        .map_err(|_| p2p_err("peer registry poisoned"))?;
+    guard
+        .get(&(hid as usize))
+        .cloned()
+        .ok_or_else(|| p2p_err(format!("peer handle {hid} is no longer active")))
+}
+
+#[derive(Default)]
+struct PeerStartConfig {
+    listen_addrs: Vec<Multiaddr>,
+    bootstrap_addrs: Vec<Multiaddr>,
+    relay_addrs: Vec<Multiaddr>,
+    enable_mdns: bool,
+    ephemeral: bool,
+    db_path: Option<PathBuf>,
+    schemas: Vec<PathBuf>,
+}
+
+fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
+    let mut cfg = PeerStartConfig {
+        listen_addrs: Vec::new(),
+        bootstrap_addrs: Vec::new(),
+        relay_addrs: Vec::new(),
+        enable_mdns: true,
+        ephemeral: false,
+        db_path: None,
+        schemas: Vec::new(),
+    };
+
+    if !axiom::is_truthy(&item) {
+        cfg.listen_addrs = vec![
+            "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+            "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
+        ];
+        return Ok(cfg);
+    }
+
+    let a = assoc::Associative::try_derive(item)?;
+    if let Some(ep_val) = a.get(&fit!("ephemeral")) {
+        cfg.ephemeral = axiom::is_truthy(&ep_val);
+    }
+    if cfg.ephemeral {
+        cfg.enable_mdns = false;
+    }
+    if let Some(mdns_val) = a.get(&fit!("mdns")) {
+        cfg.enable_mdns = axiom::is_truthy(&mdns_val);
+    }
+    if let Some(db_val) = a.get(&fit!("db")) {
+        if axiom::is_truthy(&db_val) {
+            let s: String = db_val.try_fit()?;
+            cfg.db_path = Some(PathBuf::from(s));
+        }
+    }
+    if let Some(listen_val) = a.get(&fit!("listen")) {
+        if axiom::is_truthy(&listen_val) {
+            let list = coll::List::try_derive(listen_val)?;
+            for elem in list {
+                let s: String = elem.try_fit()?;
+                let ma: Multiaddr = s
+                    .parse()
+                    .map_err(|e| p2p_err(format!("invalid listen multiaddr '{s}': {e}")))?;
+                cfg.listen_addrs.push(ma);
+            }
+        }
+    } else if !cfg.ephemeral {
+        cfg.listen_addrs = vec![
+            "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+            "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
+        ];
+    } else {
+        cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    }
+
+    if let Some(boot_val) = a.get(&fit!("bootstrap")) {
+        if axiom::is_truthy(&boot_val) {
+            let list = coll::List::try_derive(boot_val)?;
+            for elem in list {
+                let s: String = elem.try_fit()?;
+                let ma: Multiaddr = s
+                    .parse()
+                    .map_err(|e| p2p_err(format!("invalid bootstrap multiaddr '{s}': {e}")))?;
+                cfg.bootstrap_addrs.push(ma);
+            }
+        }
+    }
+
+    if let Some(relay_val) = a.get(&fit!("relay")) {
+        if let Ok(list) = coll::List::try_derive(relay_val) {
+            for elem in list {
+                let s: String = elem.try_fit()?;
+                let ma: Multiaddr = s
+                    .parse()
+                    .map_err(|e| p2p_err(format!("invalid relay multiaddr '{s}': {e}")))?;
+                cfg.relay_addrs.push(ma);
+            }
+        }
+    }
+
+    if let Some(schemas_val) = a.get(&fit!("schemas")) {
+        if axiom::is_truthy(&schemas_val) {
+            if let Ok(s) = String::try_derive(schemas_val.clone()) {
+                cfg.schemas.push(PathBuf::from(s));
+            } else {
+                let list = coll::List::try_derive(schemas_val)?;
+                for elem in list {
+                    let s: String = elem.try_fit()?;
+                    cfg.schemas.push(PathBuf::from(s));
+                }
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
+fn extract_peer_id_from_multiaddr(addr: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
+    let mut clean = addr.clone();
+    if let Some(Protocol::P2p(peer_id)) = clean.pop() {
+        Some((peer_id, clean))
+    } else {
+        None
+    }
+}
+
+async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error> {
+    let db_path = match cfg.db_path {
+        Some(p) => p,
+        None => db::resolve_db_path()?,
+    };
+    let store = db::open_shared_store(&db_path)?;
+    if !cfg.schemas.is_empty() {
+        let mut guard = store
+            .lock()
+            .map_err(|_| p2p_err("graph store lock poisoned"))?;
+        guard
+            .load_schemas(&cfg.schemas)
+            .map_err(|e| p2p_err(format!("failed to load schemas: {e}")))?;
+    }
+
+    let id_keys = identity::Keypair::generate_ed25519();
+    let local_peer_id = id_keys.public().to_peer_id();
+    let enable_mdns = cfg.enable_mdns;
+    let ephemeral = cfg.ephemeral;
+
+    let mut swarm: Swarm<SubverseBehaviour> = libp2p::SwarmBuilder::with_existing_identity(id_keys)
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .map_err(|e| p2p_err(format!("tcp transport init failed: {e}")))?
+        .with_quic()
+        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .map_err(|e| p2p_err(format!("relay client init failed: {e}")))?
+        .with_behaviour(|key, relay_client| {
+            let peer_id = key.public().to_peer_id();
+            let mut kad_cfg = kad::Config::default();
+            kad_cfg.set_query_timeout(Duration::from_secs(15));
+            let mut kad = kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kad_cfg);
+            kad.set_mode(Some(if ephemeral {
+                KadMode::Client
+            } else {
+                KadMode::Server
+            }));
+
+            let mdns_opt = if enable_mdns {
+                mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id).ok()
+            } else {
+                None
+            };
+
+            let stream_rr = request_response::cbor::Behaviour::new(
+                [(
+                    StreamProtocol::new("/subverse/stream/1.0.0"),
+                    ProtocolSupport::Full,
+                )],
+                request_response::Config::default()
+                    .with_request_timeout(Duration::from_secs(15)),
+            );
+
+            Ok(SubverseBehaviour {
+                relay_client,
+                dcutr: dcutr::Behaviour::new(peer_id),
+                autonat: autonat::Behaviour::new(peer_id, autonat::Config::default()),
+                identify: identify::Behaviour::new(identify::Config::new(
+                    "/subverse/id/1.0.0".to_string(),
+                    key.public(),
+                )),
+                ping: ping::Behaviour::new(ping::Config::new()),
+                kad,
+                mdns: Toggle::from(mdns_opt),
+                stream_rr,
+            })
+        })
+        .map_err(|e| p2p_err(format!("swarm behaviour init failed: {e}")))?
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
+        .build();
+
+    let expected_listeners = cfg.listen_addrs.len();
+    for addr in &cfg.listen_addrs {
+        swarm
+            .listen_on(addr.clone())
+            .map_err(|e| p2p_err(format!("listen_on({addr}) failed: {e}")))?;
+    }
+
+    for boot in &cfg.bootstrap_addrs {
+        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(boot) {
+            if !base_addr.is_empty() {
+                swarm.behaviour_mut().kad.add_address(&pid, base_addr);
+            }
+        }
+        let _ = swarm.dial(boot.clone());
+    }
+
+    for relay_ma in &cfg.relay_addrs {
+        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(relay_ma) {
+            if !base_addr.is_empty() {
+                swarm.behaviour_mut().kad.add_address(&pid, base_addr);
+            }
+        }
+        let _ = swarm.dial(relay_ma.clone());
+        let circuit = relay_ma.clone().with(Protocol::P2pCircuit);
+        let _ = swarm.listen_on(circuit);
+    }
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCommand>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Vec<String>>();
+
+    let store_actor = store.clone();
+    let db_path_actor = db_path.clone();
+
+    tokio::spawn(async move {
+        let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
+        let mut known_listen_addrs: Vec<Multiaddr> = Vec::new();
+        let mut ready_tx_opt = Some(ready_tx);
+        let mut sync_tick = tokio::time::interval(Duration::from_millis(350));
+        sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let format_addrs = |addrs: &[Multiaddr], pid: PeerId| -> Vec<String> {
+            addrs
+                .iter()
+                .map(|a| {
+                    let mut full = a.clone();
+                    if !matches!(full.iter().last(), Some(Protocol::P2p(_))) {
+                        full.push(Protocol::P2p(pid));
+                    }
+                    full.to_string()
+                })
+                .collect()
+        };
+
+        let ready_deadline = tokio::time::sleep(Duration::from_millis(250));
+        tokio::pin!(ready_deadline);
+
+        loop {
+            tokio::select! {
+                _ = &mut ready_deadline, if ready_tx_opt.is_some() => {
+                    if let Some(tx) = ready_tx_opt.take() {
+                        let _ = tx.send(format_addrs(&known_listen_addrs, local_peer_id));
+                    }
+                }
+                _ = sync_tick.tick() => {
+                    // Periodic sync & provider discovery pass for streams still missing chunks or awaiting initial head.
+                    let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                    let mut queries_to_send: Vec<(PeerId, String, u64)> = Vec::new();
+                    let mut dht_queries: Vec<[u8; 32]> = Vec::new();
+                    let mut chunk_batches: Vec<(PeerId, String, Vec<u64>)> = Vec::new();
+
+                    for (stream_id, st) in tracked.iter_mut() {
+                        if st.shared && st.provide_dht && !st.providing_started && !connected.is_empty() {
+                            let dht_key = RecordKey::new(&derive_dht_key(stream_id));
+                            if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
+                                st.providing_started = true;
+                            }
+                        }
+
+                        if !st.want_sync {
+                            continue;
+                        }
+
+                        let (local_tree_size, missing) = {
+                            if let Ok(guard) = store_actor.lock() {
+                                let ts = guard.stream_info(stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                let miss = guard.missing_chunk_indices(stream_id).unwrap_or_default();
+                                (ts, miss)
+                            } else {
+                                (0, Vec::new())
+                            }
+                        };
+
+                        if local_tree_size == 0 || !missing.is_empty() {
+                            dht_queries.push(derive_dht_key(stream_id));
+                            for &pid in &connected {
+                                queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                            }
+                        }
+
+                        if !missing.is_empty() {
+                            for (&pid, have_set) in &st.peer_chunks {
+                                if !connected.contains(&pid) {
+                                    continue;
+                                }
+                                let batch: Vec<u64> = missing
+                                    .iter()
+                                    .copied()
+                                    .filter(|idx| have_set.contains(idx) && !st.inflight_indices.contains(idx))
+                                    .take(16)
+                                    .collect();
+                                if !batch.is_empty() {
+                                    for &idx in &batch {
+                                        st.inflight_indices.insert(idx);
+                                    }
+                                    chunk_batches.push((pid, stream_id.clone(), batch));
+                                }
+                            }
+                        }
+                    }
+
+                    for key_bytes in dht_queries {
+                        swarm.behaviour_mut().kad.get_providers(RecordKey::new(&key_bytes));
+                    }
+                    for (pid, sid, kts) in queries_to_send {
+                        swarm.behaviour_mut().stream_rr.send_request(
+                            &pid,
+                            StreamWireRequest::GetHead {
+                                stream_id: sid,
+                                known_tree_size: kts,
+                                subscribe: true,
+                            },
+                        );
+                    }
+                    for (pid, sid, batch) in chunk_batches {
+                        let req_id = swarm.behaviour_mut().stream_rr.send_request(
+                            &pid,
+                            StreamWireRequest::GetChunks {
+                                stream_id: sid.clone(),
+                                chunk_indices: batch.clone(),
+                            },
+                        );
+                        if let Some(st) = tracked.get_mut(&sid) {
+                            st.inflight_chunks.insert(req_id, (sid, batch));
+                        }
+                    }
+                }
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else { break; };
+                    match cmd {
+                        PeerCommand::GetStatus(reply) => {
+                            let _ = reply.send((local_peer_id, format_addrs(&known_listen_addrs, local_peer_id)));
+                        }
+                        PeerCommand::Connect { addr, reply } => {
+                            if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&addr) {
+                                if !base_addr.is_empty() {
+                                    swarm.behaviour_mut().kad.add_address(&pid, base_addr);
+                                }
+                            }
+                            let res = swarm.dial(addr).map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
+                            let st = tracked.entry(stream_id.clone()).or_default();
+                            st.shared = true;
+                            st.provide_dht = provide_dht;
+                            if provide_dht {
+                                let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                                if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
+                                    st.providing_started = true;
+                                }
+                            }
+                            let _ = reply.send(Ok(()));
+                        }
+                        PeerCommand::WatchStream { stream_id, share, reply } => {
+                            let st = tracked.entry(stream_id.clone()).or_default();
+                            st.want_sync = true;
+                            if share {
+                                st.shared = true;
+                                st.provide_dht = true;
+                            }
+                            let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                            if st.provide_dht && swarm.behaviour_mut().kad.start_providing(dht_key.clone()).is_ok() {
+                                st.providing_started = true;
+                            }
+                            swarm.behaviour_mut().kad.get_providers(dht_key);
+
+                            let local_tree_size = store_actor
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
+                                .unwrap_or(0);
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            for pid in connected {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &pid,
+                                    StreamWireRequest::GetHead {
+                                        stream_id: stream_id.clone(),
+                                        known_tree_size: local_tree_size,
+                                        subscribe: true,
+                                    },
+                                );
+                            }
+                            let _ = reply.send(Ok(()));
+                        }
+                        PeerCommand::NotifyLocalHead { stream_id, head } => {
+                            let st = tracked.entry(stream_id.clone()).or_default();
+                            if st.provide_dht && !st.providing_started {
+                                let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                                if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
+                                    st.providing_started = true;
+                                }
+                            }
+                            let subs: Vec<PeerId> = st.subscribers.iter().copied().collect();
+                            for pid in subs {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &pid,
+                                    StreamWireRequest::PushHead {
+                                        stream_id: stream_id.clone(),
+                                        head: head.clone(),
+                                        consistency_proof: None,
+                                    },
+                                );
+                            }
+                        }
+                        PeerCommand::QueryRemoteHeads { stream_id } => {
+                            let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                            swarm.behaviour_mut().kad.get_providers(dht_key);
+                            let local_tree_size = store_actor
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
+                                .unwrap_or(0);
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            for pid in connected {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &pid,
+                                    StreamWireRequest::GetHead {
+                                        stream_id: stream_id.clone(),
+                                        known_tree_size: local_tree_size,
+                                        subscribe: true,
+                                    },
+                                );
+                            }
+                        }
+                        PeerCommand::Stop(reply) => {
+                            let _ = reply.send(());
+                            break;
+                        }
+                    }
+                }
+                event = swarm.select_next_some() => {
+                    match event {
+                        SwarmEvent::NewListenAddr { address, .. } => {
+                            if !known_listen_addrs.contains(&address) {
+                                known_listen_addrs.push(address);
+                            }
+                            if known_listen_addrs.len() >= expected_listeners.max(1) {
+                                if let Some(tx) = ready_tx_opt.take() {
+                                    let _ = tx.send(format_addrs(&known_listen_addrs, local_peer_id));
+                                }
+                            }
+                        }
+                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            swarm.behaviour_mut().kad.add_address(&peer_id, endpoint.get_remote_address().clone());
+                            // Start any deferred Kademlia provider announcements and query active streams on newly connected peer!
+                            let mut to_query = Vec::new();
+                            let mut to_provide = Vec::new();
+                            for (sid, st) in tracked.iter_mut() {
+                                if st.shared && st.provide_dht && !st.providing_started {
+                                    to_provide.push(sid.clone());
+                                    st.providing_started = true;
+                                }
+                                if st.want_sync {
+                                    let kts = store_actor
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.stream_info(sid).ok().map(|i| i.tree_size))
+                                        .unwrap_or(0);
+                                    to_query.push((sid.clone(), kts));
+                                }
+                            }
+                            for sid in to_provide {
+                                let _ = swarm.behaviour_mut().kad.start_providing(RecordKey::new(&derive_dht_key(&sid)));
+                            }
+                            for (sid, kts) in to_query {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &peer_id,
+                                    StreamWireRequest::GetHead {
+                                        stream_id: sid,
+                                        known_tree_size: kts,
+                                        subscribe: true,
+                                    },
+                                );
+                            }
+                        }
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
+                            for addr in info.listen_addrs {
+                                swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                            }
+                        }
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                            for (peer_id, addr) in list {
+                                swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                                if !swarm.is_connected(&peer_id) {
+                                    let _ = swarm.dial(addr);
+                                }
+                            }
+                        }
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
+                            result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
+                            ..
+                        })) => {
+                            for provider in providers {
+                                if provider == local_peer_id {
+                                    continue;
+                                }
+                                if swarm.is_connected(&provider) {
+                                    let wants: Vec<(String, u64)> = tracked
+                                        .iter()
+                                        .filter(|(_, st)| st.want_sync)
+                                        .map(|(sid, _)| {
+                                            let kts = store_actor
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| g.stream_info(sid).ok().map(|i| i.tree_size))
+                                                .unwrap_or(0);
+                                            (sid.clone(), kts)
+                                        })
+                                        .collect();
+                                    for (sid, kts) in wants {
+                                        swarm.behaviour_mut().stream_rr.send_request(
+                                            &provider,
+                                            StreamWireRequest::GetHead {
+                                                stream_id: sid,
+                                                known_tree_size: kts,
+                                                subscribe: true,
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    let _ = swarm.dial(provider);
+                                }
+                            }
+                        }
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::Message { peer, message })) => {
+                            match message {
+                                request_response::Message::Request { request, channel, .. } => {
+                                    handle_inbound_request(
+                                        &mut swarm,
+                                        &store_actor,
+                                        &db_path_actor,
+                                        &mut tracked,
+                                        peer,
+                                        request,
+                                        channel,
+                                    );
+                                }
+                                request_response::Message::Response { request_id, response } => {
+                                    handle_inbound_response(
+                                        &mut swarm,
+                                        &store_actor,
+                                        &db_path_actor,
+                                        &mut tracked,
+                                        peer,
+                                        request_id,
+                                        response,
+                                    );
+                                }
+                            }
+                        }
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { request_id, .. })) => {
+                            for st in tracked.values_mut() {
+                                if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
+                                    for idx in indices {
+                                        st.inflight_indices.remove(&idx);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let initial_addrs = ready_rx.await.unwrap_or_default();
+    let handle_id = NEXT_PEER_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let handle = Arc::new(PeerHandle {
+        handle_id,
+        peer_id: local_peer_id,
+        db_path,
+        store,
+        cmd_tx,
+        listen_addrs: Mutex::new(initial_addrs),
+    });
+
+    if let Ok(mut reg) = PEER_REGISTRY.lock() {
+        reg.insert(handle_id, handle.clone());
+    }
+    Ok(handle)
+}
+
+fn handle_inbound_request(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    store_actor: &Arc<Mutex<GraphStore>>,
+    db_path: &PathBuf,
+    tracked: &mut HashMap<String, TrackedStream>,
+    peer: PeerId,
+    request: StreamWireRequest,
+    channel: ResponseChannel<StreamWireResponse>,
+) {
+    match request {
+        StreamWireRequest::GetHead {
+            stream_id,
+            known_tree_size,
+            subscribe,
+        } => {
+            if subscribe {
+                if let Some(st) = tracked.get_mut(&stream_id) {
+                    st.subscribers.insert(peer);
+                } else {
+                    let mut st = TrackedStream::default();
+                    st.subscribers.insert(peer);
+                    tracked.insert(stream_id.clone(), st);
+                }
+            }
+
+            let resp = if let Ok(guard) = store_actor.lock() {
+                match guard.latest_head(&stream_id) {
+                    Ok(head_opt) => {
+                        let have_chunks = guard.have_chunk_indices(&stream_id).unwrap_or_default();
+                        let cproof = if let Some(ref h) = head_opt {
+                            if known_tree_size > 0 && h.tree_size > known_tree_size {
+                                guard
+                                    .consistency_proof(&stream_id, known_tree_size, h.tree_size)
+                                    .ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        StreamWireResponse::Head {
+                            stream_id,
+                            head: head_opt,
+                            have_chunks,
+                            consistency_proof: cproof,
+                        }
+                    }
+                    Err(e) => StreamWireResponse::Error(e.to_string()),
+                }
+            } else {
+                StreamWireResponse::Error("store lock poisoned".into())
+            };
+            let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
+        }
+        StreamWireRequest::GetChunks {
+            stream_id,
+            chunk_indices,
+        } => {
+            let resp = if let Ok(guard) = store_actor.lock() {
+                let mut chunks = Vec::new();
+                let mut hist_sizes = HashSet::new();
+                let mut historical_heads = Vec::new();
+                for idx in chunk_indices.into_iter().take(32) {
+                    if let Ok(c) = guard.reconstruct_chunk(&stream_id, idx, None) {
+                        for ts in [idx + 1, c.tree_size] {
+                            if hist_sizes.insert(ts) {
+                                if let Ok(Some(h)) = guard.head_at_tree_size(&stream_id, ts) {
+                                    historical_heads.push(h);
+                                }
+                            }
+                        }
+                        chunks.push(c);
+                    }
+                }
+                StreamWireResponse::Chunks {
+                    stream_id,
+                    chunks,
+                    historical_heads,
+                }
+            } else {
+                StreamWireResponse::Error("store lock poisoned".into())
+            };
+            let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
+        }
+        StreamWireRequest::PushHead {
+            stream_id,
+            head,
+            consistency_proof,
+        } => {
+            let _ = swarm
+                .behaviour_mut()
+                .stream_rr
+                .send_response(channel, StreamWireResponse::Ack);
+
+            let want_it = tracked
+                .get(&stream_id)
+                .map(|st| st.want_sync)
+                .unwrap_or(false);
+            if !want_it {
+                return;
+            }
+
+            let local_tree_size = if let Ok(mut guard) = store_actor.lock() {
+                let local_ts = guard
+                    .stream_info(&stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
+                if local_ts == 0 || consistency_proof.is_some() {
+                    let _ = guard.verify_and_accept_head(&head, consistency_proof.as_deref());
+                    db::notify_local_stream(db_path, &stream_id);
+                }
+                local_ts
+            } else {
+                0
+            };
+
+            // Request full head + consistency proof + chunk bitfield from pushing peer.
+            swarm.behaviour_mut().stream_rr.send_request(
+                &peer,
+                StreamWireRequest::GetHead {
+                    stream_id,
+                    known_tree_size: local_tree_size,
+                    subscribe: true,
+                },
+            );
+        }
+    }
+}
+
+fn handle_inbound_response(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    store_actor: &Arc<Mutex<GraphStore>>,
+    db_path: &PathBuf,
+    tracked: &mut HashMap<String, TrackedStream>,
+    peer: PeerId,
+    request_id: OutboundRequestId,
+    response: StreamWireResponse,
+) {
+    match response {
+        StreamWireResponse::Head {
+            stream_id,
+            head,
+            have_chunks,
+            consistency_proof,
+        } => {
+            let st = tracked.entry(stream_id.clone()).or_default();
+            let have_set: HashSet<u64> = have_chunks.into_iter().collect();
+            st.peer_chunks.insert(peer, have_set.clone());
+
+            let missing = if let Ok(mut guard) = store_actor.lock() {
+                if let Some(ref remote_head) = head {
+                    let _ =
+                        guard.verify_and_accept_head(remote_head, consistency_proof.as_deref());
+                }
+                guard.missing_chunk_indices(&stream_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            db::notify_local_stream(db_path, &stream_id);
+
+            let batch: Vec<u64> = missing
+                .into_iter()
+                .filter(|idx| have_set.contains(idx) && !st.inflight_indices.contains(idx))
+                .take(16)
+                .collect();
+            if !batch.is_empty() {
+                for &idx in &batch {
+                    st.inflight_indices.insert(idx);
+                }
+                let req_id = swarm.behaviour_mut().stream_rr.send_request(
+                    &peer,
+                    StreamWireRequest::GetChunks {
+                        stream_id: stream_id.clone(),
+                        chunk_indices: batch.clone(),
+                    },
+                );
+                st.inflight_chunks.insert(req_id, (stream_id, batch));
+            }
+        }
+        StreamWireResponse::Chunks {
+            stream_id,
+            chunks,
+            historical_heads,
+        } => {
+            if let Some(st) = tracked.get_mut(&stream_id) {
+                if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        st.inflight_indices.remove(&idx);
+                    }
+                }
+            }
+
+            let mut latest_head_to_forward = None;
+            let remaining_missing = if let Ok(mut guard) = store_actor.lock() {
+                for h in &historical_heads {
+                    let _ = guard.verify_and_accept_head(h, None);
+                }
+                for chunk in &chunks {
+                    let _ = guard.ingest_verified_chunk(chunk, None);
+                }
+                latest_head_to_forward = guard.latest_head(&stream_id).ok().flatten();
+                guard.missing_chunk_indices(&stream_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            db::notify_local_stream(db_path, &stream_id);
+
+            if let Some(st) = tracked.get_mut(&stream_id) {
+                if st.shared && st.provide_dht && !st.providing_started {
+                    let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                    if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
+                        st.providing_started = true;
+                    }
+                }
+                if st.shared && remaining_missing.is_empty() {
+                    if let Some(head) = latest_head_to_forward {
+                        let subs: Vec<PeerId> = st.subscribers.iter().copied().collect();
+                        for sub_pid in subs {
+                            if sub_pid != peer {
+                                swarm.behaviour_mut().stream_rr.send_request(
+                                    &sub_pid,
+                                    StreamWireRequest::PushHead {
+                                        stream_id: stream_id.clone(),
+                                        head: head.clone(),
+                                        consistency_proof: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if let Some(have_set) = st.peer_chunks.get(&peer).cloned() {
+                    let next_batch: Vec<u64> = remaining_missing
+                        .into_iter()
+                        .filter(|idx| have_set.contains(idx) && !st.inflight_indices.contains(idx))
+                        .take(16)
+                        .collect();
+                    if !next_batch.is_empty() {
+                        for &idx in &next_batch {
+                            st.inflight_indices.insert(idx);
+                        }
+                        let req_id = swarm.behaviour_mut().stream_rr.send_request(
+                            &peer,
+                            StreamWireRequest::GetChunks {
+                                stream_id: stream_id.clone(),
+                                chunk_indices: next_batch.clone(),
+                            },
+                        );
+                        st.inflight_chunks.insert(req_id, (stream_id, next_batch));
+                    }
+                }
+            }
+        }
+        StreamWireResponse::Ack | StreamWireResponse::Error(_) => {
+            for st in tracked.values_mut() {
+                if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        st.inflight_indices.remove(&idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Native `kcats` Pipe Types (`StreamIn` & `StreamOut`) ---
+
+pub struct StreamIn {
+    pub stream_id: String,
+    pub peer: Arc<PeerHandle>,
+    pub writer_lock: Arc<tokio::sync::Mutex<()>>,
+    pub closed: AtomicBool,
+}
+
+impl std::fmt::Debug for StreamIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StreamIn({})", self.stream_id)
+    }
+}
+
+impl StreamIn {
+    pub fn put(&self, item: Item) -> types::Sometime<'static, Result<(), Error>> {
+        if self.closed.load(Ordering::Acquire) {
+            return types::Sometime::Now(Err(super::closed_error(false)));
+        }
+        if matches!(item, Item::Error(_)) {
+            return types::Sometime::Now(Err(p2p_err("cannot put an Error value into a stream")));
+        }
+
+        // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
+        if !axiom::is_truthy(&item) {
+            self.closed.store(true, Ordering::Release);
+            let stream_id = self.stream_id.clone();
+            let peer = self.peer.clone();
+            let wlock = self.writer_lock.clone();
+            return types::Sometime::Future(Box::pin(async move {
+                let _guard = wlock.lock().await;
+                let head_opt = {
+                    let mut store = peer
+                        .store
+                        .lock()
+                        .map_err(|_| p2p_err("store lock poisoned"))?;
+                    db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
+                };
+                if let Some(head) = head_opt {
+                    db::notify_local_stream(&peer.db_path, &stream_id);
+                    peer.notify_local_head(stream_id, head);
+                }
+                Ok(())
+            }));
+        }
+
+        let stream_id = self.stream_id.clone();
+        let peer = self.peer.clone();
+        let wlock = self.writer_lock.clone();
+        types::Sometime::Future(Box::pin(async move {
+            let _guard = wlock.lock().await;
+            let head_opt = {
+                let mut store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let now = db::now_unix();
+                db::append_kcats_item_to_stream(&mut store, &stream_id, &item, now)?;
+                match db::seal_stream_auto(&mut store, &stream_id, now) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = store.discard_unsealed_tail(&stream_id);
+                        return Err(e);
+                    }
+                }
+            };
+            db::notify_local_stream(&peer.db_path, &stream_id);
+            if let Some(head) = head_opt {
+                peer.notify_local_head(stream_id, head);
+            }
+            Ok(())
+        }))
+    }
+}
+
+pub fn build_stream_info_assoc(store: &GraphStore, stream_id: &str) -> Result<Item, Error> {
+    let info = store.stream_info(stream_id).map_err(db::store_err)?;
+    let kr = store
+        .get_keyring(stream_id)
+        .map_err(db::store_err)?
+        .unwrap_or_default();
+    let readable_seq = store.contiguous_readable_seq(stream_id).unwrap_or(0);
+
+    let mut entries: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("id"), info.stream_id.fit()),
+        (fit!("pubkey"), info.pubkey.to_vec().fit()),
+        (fit!("auth-mode"), info.auth_mode.clone().fit()),
+        (fit!("kind"), info.kind.fit()),
+        (fit!("encrypted"), Item::derive(info.encrypted)),
+        (fit!("next-seq"), Item::Int(info.next_seq as i64)),
+        (fit!("sealed-seq"), Item::Int(info.sealed_seq as i64)),
+        (fit!("readable-seq"), Item::Int(readable_seq as i64)),
+        (fit!("tree-size"), Item::Int(info.tree_size as i64)),
+    ];
+    if info.auth_mode == "script" {
+        entries.push((fit!("script-hash"), info.pubkey.to_vec().fit()));
+    }
+    if let Some(rid) = info.root_id {
+        entries.push((fit!("root-id"), rid.to_vec().fit()));
+    }
+    if let Some(root) = info.root_hash {
+        entries.push((fit!("root-hash"), root.to_vec().fit()));
+    }
+    if let Some(frozen) = info.frozen_tree_size {
+        entries.push((fit!("frozen-tree-size"), Item::Int(frozen as i64)));
+    }
+    if let Some(key) = kr.stream_key {
+        entries.push((fit!("key"), key.to_vec().fit()));
+    }
+    if let Some(sec) = kr.stream_secret {
+        entries.push((fit!("secret"), sec.to_vec().fit()));
+    }
+    Ok(assoc::Association::derive_iter(entries).fit())
+}
+
+impl crate::serialize::Display for StreamIn {
+    fn representation(&self) -> Item {
+        assoc::Association::derive_iter([
+            (fit!("type"), fit!("pipe")),
+            (fit!("pipe-type"), fit!("stream-in")),
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("peer-id"), self.peer.peer_id.to_string().fit()),
+        ])
+        .fit()
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub struct StreamOut {
+    pub stream_id: String,
+    pub consumer_id: Option<String>,
+    pub peer: Arc<PeerHandle>,
+    pub receiver: flume::Receiver<Item>,
+    _feeder: Arc<AbortOnDrop>,
+}
+
+impl std::fmt::Debug for StreamOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StreamOut({})", self.stream_id)
+    }
+}
+
+impl FutureTake for StreamOut {
+    type Item = Item;
     fn take_future<'a>(
         &'a mut self,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Self::Item>, Error>> + Send + 'a>>
     {
-        Box::pin(async move {
-            match self.read_receiver.recv_async().await {
-                Ok(data) => Ok(Some(data)),
-                Err(flume::RecvError::Disconnected) => Ok(None), // Channel closed normally
-            }
-        })
+        let rx = self.receiver.clone();
+        Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
     }
+}
+
+impl crate::serialize::Display for StreamOut {
+    fn representation(&self) -> Item {
+        let mut props = vec![
+            (fit!("type"), fit!("pipe")),
+            (fit!("pipe-type"), fit!("stream-out")),
+            (fit!("id"), self.stream_id.clone().fit()),
+            (fit!("peer-id"), self.peer.peer_id.to_string().fit()),
+        ];
+        if let Some(ref cid) = self.consumer_id {
+            props.push((fit!("consumer"), cid.clone().fit()));
+        }
+        assoc::Association::derive_iter(props).fit()
+    }
+}
+
+// --- Parsed Stream Spec Helper ---
+
+struct StreamWatchSpec {
+    stream_id: String,
+    encrypted: bool,
+    share: bool,
+    from_seq: Option<u64>,
+    consumer_id: Option<String>,
+    timeout_ms: u64,
+    min_tree_size: u64,
+}
+
+fn ensure_stream_from_spec(
+    peer: &Arc<PeerHandle>,
+    spec_item: Item,
+) -> Result<StreamWatchSpec, Error> {
+    // Shorthand: bare string `stream_id` for a stream already registered in local SQLite!
+    if let Item::String(s) = spec_item {
+        let info = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .stream_info(&s)
+            .map_err(db::store_err)?;
+        return Ok(StreamWatchSpec {
+            stream_id: info.stream_id,
+            encrypted: info.encrypted,
+            share: false,
+            from_seq: None,
+            consumer_id: None,
+            timeout_ms: 8000,
+            min_tree_size: 1,
+        });
+    }
+
+    let a = assoc::Associative::try_derive(spec_item)?;
+    let secret_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let b: Bytes = v.try_fit()?;
+            Some(
+                b.try_into()
+                    .map_err(|_| p2p_err("secret must be 32 bytes"))?,
+            )
+        }
+        _ => None,
+    };
+
+    let (derived_id, derived_key) = match secret_opt {
+        Some(ref sec) => {
+            let (id, k) = derive_stream_capability(sec);
+            (Some(id), Some(k))
+        }
+        None => (None, None),
+    };
+
+    let stream_id = match a.get(&fit!("id")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let s: String = v.try_fit()?;
+            s
+        }
+        _ => derived_id.ok_or_else(|| p2p_err("stream spec requires [id ...] or [secret ...]"))?,
+    };
+
+    let explicit_key: Option<StreamKey> = match a.get(&fit!("key")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let b: Bytes = v.try_fit()?;
+            Some(b.try_into().map_err(|_| p2p_err("key must be 32 bytes"))?)
+        }
+        _ => derived_key,
+    };
+
+    let explicit_kind: Option<String> = match a.get(&fit!("kind")) {
+        Some(v) if axiom::is_truthy(&v) => Some(String::try_derive(v)?),
+        _ => None,
+    };
+
+    let encrypted = match a.get(&fit!("encrypted")) {
+        Some(v) => axiom::is_truthy(&v),
+        None => explicit_kind.as_deref() != Some("root"),
+    };
+
+    let share = match a.get(&fit!("share")) {
+        Some(v) => axiom::is_truthy(&v),
+        None => false,
+    };
+
+    let from_seq = match a.get(&fit!("from-seq")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let n: i64 = v.try_fit()?;
+            Some(n.max(0) as u64)
+        }
+        _ => None,
+    };
+
+    let consumer_id = match a.get(&fit!("consumer")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let s: String = v.try_fit()?;
+            Some(s)
+        }
+        _ => None,
+    };
+
+    let timeout_ms = match a.get(&fit!("timeout-ms")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let n: i64 = v.try_fit()?;
+            n.max(50) as u64
+        }
+        _ => 8000,
+    };
+
+    let min_tree_size = match a.get(&fit!("min-tree-size")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let n: i64 = v.try_fit()?;
+            n.max(0) as u64
+        }
+        _ => 1,
+    };
+
+    let root_id_opt: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let b: Bytes = v.try_fit()?;
+            Some(
+                b.try_into()
+                    .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
+            )
+        }
+        _ => None,
+    };
+
+    let script_hash_opt: Option<[u8; 32]> = match a.get(&fit!("script-hash")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let b: Bytes = v.try_fit()?;
+            Some(
+                b.try_into()
+                    .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
+            )
+        }
+        _ => match a.get(&fit!("lock")) {
+            Some(lock_item) if axiom::is_truthy(&lock_item) => {
+                Some(db::hash_kcats_item(&lock_item))
+            }
+            _ => None,
+        },
+    };
+
+    let pubkey_opt: Option<[u8; 32]> = match a.get(&fit!("pubkey")) {
+        Some(v) if axiom::is_truthy(&v) => {
+            let b: Bytes = match v {
+                Item::Bytes(b) => *b,
+                other => {
+                    let ka = assoc::Associative::try_derive(other)?;
+                    let pb = ka
+                        .get(&fit!("public"))
+                        .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
+                    Bytes::try_derive(pb)?
+                }
+            };
+            Some(
+                b.try_into()
+                    .map_err(|_| p2p_err("stream pubkey must be 32 bytes"))?,
+            )
+        }
+        _ => None,
+    };
+
+    let (auth_mode, key_opt) = if let Some(sh) = script_hash_opt {
+        ("script", Some(sh))
+    } else {
+        ("ed25519", pubkey_opt)
+    };
+
+    {
+        let mut store = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let kind = explicit_kind.as_deref().unwrap_or_else(|| {
+            if encrypted && explicit_key.is_none() {
+                "opaque"
+            } else {
+                "stream"
+            }
+        });
+        if let Some(pk) = key_opt {
+            store
+                .ensure_stream_with_auth(&stream_id, &pk, kind, encrypted, auth_mode, root_id_opt.as_ref())
+                .map_err(db::store_err)?;
+        } else {
+            // Must already exist locally
+            store.stream_info(&stream_id).map_err(db::store_err)?;
+        }
+        if explicit_key.is_some() || secret_opt.is_some() {
+            store
+                .put_keyring(&stream_id, None, explicit_key.as_ref(), secret_opt.as_ref())
+                .map_err(db::store_err)?;
+            // If this node previously buffered blind `opaque_chunks`, auto-promote them now!
+            if let Some(ref k) = explicit_key {
+                let promoted = store.unlock_stream(&stream_id, k).map_err(db::store_err)?;
+                if promoted > 0 {
+                    db::notify_local_stream(&peer.db_path, &stream_id);
+                }
+            }
+        }
+    }
+
+    Ok(StreamWatchSpec {
+        stream_id,
+        encrypted,
+        share,
+        from_seq,
+        consumer_id,
+        timeout_ms,
+        min_tree_size,
+    })
+}
+
+// --- Public `kcats` Axiom Entrypoints ---
+
+/// `peer-start`: `( config_assoc_or_empty -- peer_assoc )`
+pub fn peer_start(cfg_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let cfg = match parse_peer_config(cfg_item) {
+        Ok(c) => c,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let handle = spawn_peer_actor(cfg).await?;
+        let _ = handle.refresh_addrs().await;
+        Ok(handle.to_assoc())
+    }))
+}
+
+/// `default-peer`: `( -- peer_assoc )`
+pub fn default_peer() -> types::Sometime<'static, axiom::ItemResult> {
+    types::Sometime::Future(Box::pin(async move {
+        let db_path = db::resolve_db_path()?;
+        let key = db::canonical_db_key(&db_path);
+        let existing_opt = DEFAULT_PEERS
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned());
+        if let Some(existing) = existing_opt {
+            let _ = existing.refresh_addrs().await;
+            return Ok(existing.to_assoc());
+        }
+        let cfg = PeerStartConfig {
+            listen_addrs: vec![
+                "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+                "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
+            ],
+            bootstrap_addrs: Vec::new(),
+            relay_addrs: Vec::new(),
+            enable_mdns: true,
+            ephemeral: false,
+            db_path: Some(db_path),
+            schemas: Vec::new(),
+        };
+        let handle = spawn_peer_actor(cfg).await?;
+        let _ = handle.refresh_addrs().await;
+        if let Ok(mut guard) = DEFAULT_PEERS.lock() {
+            guard.insert(key, handle.clone());
+        }
+        Ok(handle.to_assoc())
+    }))
+}
+
+/// `peer-connect`: `( peer_assoc multiaddr_str -- ✅ )`
+pub fn peer_connect(peer_item: Item, addr_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Multiaddr), Error> {
+        let handle = lookup_peer_handle(&peer_item)?;
+        let addr_str: String = addr_item.try_fit()?;
+        let ma: Multiaddr = addr_str
+            .parse()
+            .map_err(|e| p2p_err(format!("invalid multiaddr '{addr_str}': {e}")))?;
+        Ok((handle, ma))
+    })();
+    let (handle, addr) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(PeerCommand::Connect { addr, reply: tx })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        rx.await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?
+            .map_err(p2p_err)?;
+        // Brief yield so Noise/Identify handshake registers Kademlia address immediately
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `peer-stop`: `( peer_assoc -- ✅ )`
+pub fn peer_stop(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let handle = match lookup_peer_handle(&peer_item) {
+        Ok(h) => h,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let (tx, rx) = oneshot::channel();
+        if handle.cmd_tx.send(PeerCommand::Stop(tx)).is_ok() {
+            let _ = rx.await;
+        }
+        if let Ok(mut reg) = PEER_REGISTRY.lock() {
+            reg.remove(&handle.handle_id);
+        }
+        if let Ok(mut defs) = DEFAULT_PEERS.lock() {
+            defs.retain(|_, v| v.handle_id != handle.handle_id);
+        }
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `stream-create`: `( peer_assoc -- stream_in_pipe )`
+/// Zero-ceremony creation of a new encrypted, signed, DHT-shared append-only stream.
+pub fn stream_create(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    stream_open(peer_item, Item::default())
+}
+
+/// `stream-open`: `( peer_assoc id_str_or_options_assoc -- stream_in_pipe )`
+/// - When passed a `stream_id` string (or `[[id "..."]]` already in local DB/keyring): resumes
+///   writing where the previous `kcats` process left off (sealing any unsealed crash tail!).
+/// - Otherwise creates a new stream configured by `options_assoc` (`encrypted`, `secret`, `id`,
+///   `signing-key`, `share`, `provide`).
+pub fn stream_open(
+    peer_item: Item,
+    opts_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let peer = match lookup_peer_handle(&peer_item) {
+        Ok(p) => p,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        // Case 1: Resume existing stream by bare string ID
+        if let Item::String(existing_id) = opts_item {
+            let stream_id = *existing_id;
+            let wlock = writer_lock_for(&peer.db_path, &stream_id);
+            let tail_head = {
+                let _wg = wlock.lock().await;
+                let mut store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let kr = store
+                    .get_keyring(&stream_id)
+                    .map_err(db::store_err)?
+                    .ok_or_else(|| {
+                        p2p_err(format!("no keyring entry to write stream '{stream_id}'"))
+                    })?;
+                if kr.signing_secret.is_none()
+                    && (kr.auth_script.is_none() || kr.signer_prog.is_none())
+                {
+                    return Err(p2p_err(format!(
+                        "stream '{stream_id}' is read-only on this node (no signing key or script signer)"
+                    )));
+                }
+                db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
+            };
+            peer.share_stream(stream_id.clone(), true).await?;
+            if let Some(h) = tail_head {
+                peer.notify_local_head(stream_id.clone(), h);
+            }
+            let pipe = Arc::new(StreamIn {
+                stream_id,
+                peer,
+                writer_lock: wlock,
+                closed: AtomicBool::new(false),
+            });
+            return Ok(Item::StreamIn(pipe));
+        }
+
+        // Parse options association (or empty `🔳` for defaults)
+        struct OpenOpts {
+            encrypted: bool,
+            share: bool,
+            provide_dht: bool,
+            explicit_id: Option<String>,
+            secret_opt: Option<[u8; 32]>,
+            explicit_sk: Option<[u8; 32]>,
+            lock_edn: Option<String>,
+            script_hash: Option<[u8; 32]>,
+            signer_edn: Option<String>,
+            root_id: Option<[u8; 32]>,
+            kind: String,
+        }
+
+        let opts = if !axiom::is_truthy(&opts_item) {
+            OpenOpts {
+                encrypted: true,
+                share: true,
+                provide_dht: true,
+                explicit_id: None,
+                secret_opt: None,
+                explicit_sk: None,
+                lock_edn: None,
+                script_hash: None,
+                signer_edn: None,
+                root_id: None,
+                kind: "stream".to_string(),
+            }
+        } else {
+            let a = assoc::Associative::try_derive(opts_item)?;
+            let kind = match a.get(&fit!("kind")) {
+                Some(v) if axiom::is_truthy(&v) => String::try_derive(v)?,
+                _ => "stream".to_string(),
+            };
+            let enc = a
+                .get(&fit!("encrypted"))
+                .map(|v| axiom::is_truthy(&v))
+                .unwrap_or(kind != "root");
+            let sh = a
+                .get(&fit!("share"))
+                .map(|v| axiom::is_truthy(&v))
+                .unwrap_or(true);
+            let prov = a
+                .get(&fit!("provide"))
+                .map(|v| axiom::is_truthy(&v))
+                .unwrap_or(sh);
+            let id_opt = match a.get(&fit!("id")) {
+                Some(v) if axiom::is_truthy(&v) => Some(String::try_derive(v)?),
+                _ => None,
+            };
+            let sec_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
+                Some(v) if axiom::is_truthy(&v) => {
+                    let b: Bytes = v.try_fit()?;
+                    Some(
+                        b.try_into()
+                            .map_err(|_| p2p_err("secret must be 32 bytes"))?,
+                    )
+                }
+                _ => None,
+            };
+            let sk_opt: Option<[u8; 32]> = match a.get(&fit!("signing-key")) {
+                Some(v) if axiom::is_truthy(&v) => {
+                    let ka = assoc::Associative::try_derive(v)?;
+                    let sb = ka
+                        .get(&fit!("secret"))
+                        .ok_or_else(|| p2p_err("signing-key missing [secret]"))?;
+                    let b: Bytes = sb.try_fit()?;
+                    Some(
+                        b.try_into()
+                            .map_err(|_| p2p_err("signing secret must be 32 bytes"))?,
+                    )
+                }
+                _ => None,
+            };
+            let lock_item_opt = a.get(&fit!("lock")).filter(|v| axiom::is_truthy(v));
+            let lock_edn = lock_item_opt.as_ref().map(|v| v.emit());
+            let script_hash = match a.get(&fit!("script-hash")) {
+                Some(v) if axiom::is_truthy(&v) => {
+                    let b: Bytes = v.try_fit()?;
+                    Some(
+                        b.try_into()
+                            .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
+                    )
+                }
+                _ => lock_item_opt.as_ref().map(db::hash_kcats_item),
+            };
+            let signer_edn = a
+                .get(&fit!("signer"))
+                .filter(|v| axiom::is_truthy(v))
+                .map(|v| v.emit());
+            let root_id: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
+                Some(v) if axiom::is_truthy(&v) => {
+                    let b: Bytes = v.try_fit()?;
+                    Some(
+                        b.try_into()
+                            .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
+                    )
+                }
+                _ => None,
+            };
+            OpenOpts {
+                encrypted: enc,
+                share: sh,
+                provide_dht: prov,
+                explicit_id: id_opt,
+                secret_opt: sec_opt,
+                explicit_sk: sk_opt,
+                lock_edn,
+                script_hash,
+                signer_edn,
+                root_id,
+                kind,
+            }
+        };
+
+        // Check if `[id "..."]` refers to an already-existing local stream (resume OR in-place signer rotation!)
+        if let Some(ref existing_id) = opts.explicit_id {
+            let exists_locally = {
+                let store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                store.stream_info(existing_id).is_ok()
+            };
+            if exists_locally {
+                let wlock = writer_lock_for(&peer.db_path, existing_id);
+                let tail_head = {
+                    let _wg = wlock.lock().await;
+                    let mut store = peer
+                        .store
+                        .lock()
+                        .map_err(|_| p2p_err("store lock poisoned"))?;
+                    // Allow seamless in-place signer rotation (e.g. device_1 revoked -> device_2 takes over!)
+                    if opts.lock_edn.is_some() || opts.signer_edn.is_some() {
+                        store
+                            .put_script_keyring(
+                                existing_id,
+                                opts.lock_edn.as_deref(),
+                                opts.signer_edn.as_deref(),
+                            )
+                            .map_err(db::store_err)?;
+                    }
+                    let kr = store
+                        .get_keyring(existing_id)
+                        .map_err(db::store_err)?
+                        .unwrap_or_default();
+                    if kr.signing_secret.is_none()
+                        && (kr.auth_script.is_none() || kr.signer_prog.is_none())
+                    {
+                        return Err(p2p_err(format!(
+                            "stream '{existing_id}' is read-only on this node (no signing key or script signer)"
+                        )));
+                    }
+                    db::seal_stream_auto(&mut store, existing_id, db::now_unix())?
+                };
+                if opts.share {
+                    peer.share_stream(existing_id.clone(), opts.provide_dht)
+                        .await?;
+                }
+                if let Some(h) = tail_head {
+                    peer.notify_local_head(existing_id.clone(), h);
+                }
+                return Ok(Item::StreamIn(Arc::new(StreamIn {
+                    stream_id: existing_id.clone(),
+                    peer,
+                    writer_lock: wlock,
+                    closed: AtomicBool::new(false),
+                })));
+            }
+        }
+
+        // Create brand-new stream (either `auth_mode == "script"` or `auth_mode == "ed25519"`)
+        let secret = opts.secret_opt.unwrap_or_else(generate_stream_secret);
+        let (derived_id, derived_key) = derive_stream_capability(&secret);
+        let stream_id = opts.explicit_id.unwrap_or(derived_id);
+        let stream_key_opt = if opts.encrypted {
+            Some(derived_key)
+        } else {
+            None
+        };
+
+        if let (Some(lock_edn), Some(signer_edn)) = (opts.lock_edn, opts.signer_edn) {
+            let sh = opts.script_hash.ok_or_else(|| {
+                p2p_err("script stream requires [lock ...] or [script-hash ...]")
+            })?;
+            let store = peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            store
+                .ensure_stream_with_auth(
+                    &stream_id,
+                    &sh,
+                    &opts.kind,
+                    opts.encrypted,
+                    "script",
+                    opts.root_id.as_ref(),
+                )
+                .map_err(db::store_err)?;
+            store
+                .put_keyring(
+                    &stream_id,
+                    None,
+                    stream_key_opt.as_ref(),
+                    if opts.encrypted { Some(&secret) } else { None },
+                )
+                .map_err(db::store_err)?;
+            store
+                .put_script_keyring(&stream_id, Some(&lock_edn), Some(&signer_edn))
+                .map_err(db::store_err)?;
+        } else {
+            let sk_bytes = opts
+                .explicit_sk
+                .unwrap_or_else(|| generate_signing_key().to_bytes());
+            let sk = SigningKey::from_bytes(&sk_bytes);
+            let pk = sk.verifying_key().to_bytes();
+
+            let store = peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            store
+                .ensure_stream_with_auth(
+                    &stream_id,
+                    &pk,
+                    &opts.kind,
+                    opts.encrypted,
+                    "ed25519",
+                    opts.root_id.as_ref(),
+                )
+                .map_err(db::store_err)?;
+            store
+                .put_keyring(
+                    &stream_id,
+                    Some(&sk_bytes),
+                    stream_key_opt.as_ref(),
+                    if opts.encrypted { Some(&secret) } else { None },
+                )
+                .map_err(db::store_err)?;
+        }
+
+        if opts.share {
+            peer.share_stream(stream_id.clone(), opts.provide_dht)
+                .await?;
+        }
+
+        let wlock = writer_lock_for(&peer.db_path, &stream_id);
+        Ok(Item::StreamIn(Arc::new(StreamIn {
+            stream_id,
+            peer,
+            writer_lock: wlock,
+            closed: AtomicBool::new(false),
+        })))
+    }))
+}
+
+/// `stream-info`: `( stream_pipe_or_id_str -- info_assoc )`
+/// Returns the stream's metadata & local capability fields (`id`, `pubkey`, `key`, `secret`, `tree-size`, `next-seq`).
+pub fn stream_info(target: Item) -> axiom::ItemResult {
+    match target {
+        Item::StreamIn(s) => {
+            let store = s
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            build_stream_info_assoc(&store, &s.stream_id)
+        }
+        Item::StreamOut(s) => {
+            let store = s
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            build_stream_info_assoc(&store, &s.stream_id)
+        }
+        other => {
+            let stream_id: String = other.try_fit()?;
+            let db_path = db::resolve_db_path()?;
+            let shared = db::open_shared_store(&db_path)?;
+            let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+            build_stream_info_assoc(&store, &stream_id)
+        }
+    }
+}
+
+/// `stream-share`: `( peer_assoc stream_pipe_or_id_str -- ✅ )`
+pub fn stream_share(peer_item: Item, target: Item) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, String), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let sid = match target {
+            Item::StreamIn(s) => s.stream_id.clone(),
+            Item::StreamOut(s) => s.stream_id.clone(),
+            other => String::try_derive(other)?,
+        };
+        Ok((peer, sid))
+    })();
+    let (peer, stream_id) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        peer.share_stream(stream_id, true).await?;
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `stream-sync`: `( peer_assoc stream_spec -- info_assoc )`
+/// Discovers providers via Kademlia DHT & connected peers, verifies `StreamHead` + consistency proofs,
+/// downloads all missing chunks into SQLite (either decrypted into `nodes`/`edges`, or blind into
+/// `opaque_chunks` when `key` is omitted), and returns the stream summary association.
+pub fn stream_sync(
+    peer_item: Item,
+    spec_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, StreamWatchSpec), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let spec = ensure_stream_from_spec(&peer, spec_item)?;
+        Ok((peer, spec))
+    })();
+    let (peer, spec) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
+        let initial_tree_size = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .stream_info(&spec.stream_id)
+            .map_err(db::store_err)?
+            .tree_size;
+
+        peer.watch_stream(spec.stream_id.clone(), spec.share)
+            .await?;
+
+        // If we already had chunks locally, give remote peers a brief window to advertise a newer head.
+        if initial_tree_size > 0 {
+            peer.query_remote_heads(spec.stream_id.clone());
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(spec.timeout_ms);
+        loop {
+            let done = {
+                let store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let info = store.stream_info(&spec.stream_id).map_err(db::store_err)?;
+                let missing = store
+                    .missing_chunk_indices(&spec.stream_id)
+                    .map_err(db::store_err)?;
+                info.tree_size >= spec.min_tree_size && missing.is_empty()
+            };
+            if done || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let step_wait = remaining.min(Duration::from_millis(250));
+            let _ = tokio::time::timeout(step_wait, watch_rx.changed()).await;
+        }
+
+        let store = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?;
+        build_stream_info_assoc(&store, &spec.stream_id)
+    }))
+}
+
+/// `stream-watch`: `( peer_assoc stream_spec -- stream_out_pipe )`
+/// Feeds verified `kcats` objects from local SQLite first (resuming from `consumer` cursor if given),
+/// while swarming missing & live chunks from peers in the background and yielding them in strict `seq` order.
+pub fn stream_watch(
+    peer_item: Item,
+    spec_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, StreamWatchSpec), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let spec = ensure_stream_from_spec(&peer, spec_item)?;
+        Ok((peer, spec))
+    })();
+    let (peer, spec) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let _ = spec.encrypted;
+        let mut cursor_seq = if let Some(explicit) = spec.from_seq {
+            explicit
+        } else if let Some(ref cid) = spec.consumer_id {
+            peer.store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?
+                .get_cursor(cid, &spec.stream_id)
+                .map_err(db::store_err)?
+        } else {
+            0
+        };
+
+        let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
+        peer.watch_stream(spec.stream_id.clone(), spec.share)
+            .await?;
+
+        // Bounded(0) rendezvous channel guarantees `stream_cursors` advances strictly 1-for-1
+        // as items are actually taken by `📤` or `attend`!
+        let (tx, rx) = flume::bounded::<Item>(0);
+        let peer_feeder = peer.clone();
+        let stream_id_feeder = spec.stream_id.clone();
+        let consumer_feeder = spec.consumer_id.clone();
+
+        let join_handle = tokio::spawn(async move {
+            loop {
+                loop {
+                    let batch_res: Result<(u64, Vec<graph_store::StreamEvent>), Error> = {
+                        if let Ok(store) = peer_feeder.store.lock() {
+                            let frontier = store
+                                .contiguous_readable_seq(&stream_id_feeder)
+                                .unwrap_or(cursor_seq);
+                            if cursor_seq < frontier {
+                                let end = (cursor_seq + 32).min(frontier);
+                                match store.read_events(&stream_id_feeder, cursor_seq, end) {
+                                    Ok(evs) => Ok((frontier, evs)),
+                                    Err(e) => Err(db::store_err(e)),
+                                }
+                            } else {
+                                Ok((frontier, Vec::new()))
+                            }
+                        } else {
+                            break;
+                        }
+                    };
+
+                    let Ok((_, events)) = batch_res else {
+                        break;
+                    };
+                    if events.is_empty() {
+                        break;
+                    }
+
+                    for ev in events {
+                        let next_after = ev.seq() + 1;
+                        let Ok(item) = db::stream_event_to_kcats_item(&ev) else {
+                            cursor_seq = next_after;
+                            continue;
+                        };
+                        if tx.send_async(item).await.is_err() {
+                            return;
+                        }
+                        cursor_seq = next_after;
+                        if let Some(ref cid) = consumer_feeder {
+                            if let Ok(store) = peer_feeder.store.lock() {
+                                let _ = store.set_cursor(cid, &stream_id_feeder, cursor_seq);
+                            }
+                        }
+                    }
+                }
+
+                if tx.is_disconnected() {
+                    return;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(300), watch_rx.changed()).await;
+            }
+        });
+
+        let out = Arc::new(StreamOut {
+            stream_id: spec.stream_id,
+            consumer_id: spec.consumer_id,
+            peer,
+            receiver: rx,
+            _feeder: Arc::new(AbortOnDrop(join_handle)),
+        });
+        Ok(Item::StreamOut(out))
+    }))
+}
+
+// --- Root Identity Lifecycle Axioms (`root-create`, `root-assign`, `root-revoke`, `root-revoke-self`) ---
+
+struct ChildRef {
+    hash: [u8; 32],
+    pubkey: Option<[u8; 32]>,
+    label: String,
+    is_dh: bool,
+    child_lock_edn: Option<String>,
+    inner_root_lock: Option<([u8; 32], String)>,
+    top_lock: Option<([u8; 32], String)>,
+    del_proof_edn: Option<String>,
+}
+
+fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
+    match item {
+        Item::Bytes(b) => {
+            let h: [u8; 32] = (*b)
+                .try_into()
+                .map_err(|_| p2p_err("child hash must be 32 bytes"))?;
+            Ok(ChildRef {
+                hash: h,
+                pubkey: None,
+                label: String::new(),
+                is_dh: false,
+                child_lock_edn: None,
+                inner_root_lock: None,
+                top_lock: None,
+                del_proof_edn: None,
+            })
+        }
+        Item::String(s) => {
+            let h = graph_store::decode_digest_32(s.as_str()).map_err(db::store_err)?;
+            Ok(ChildRef {
+                hash: h,
+                pubkey: None,
+                label: String::new(),
+                is_dh: false,
+                child_lock_edn: None,
+                inner_root_lock: None,
+                top_lock: None,
+                del_proof_edn: None,
+            })
+        }
+        other => {
+            let a = assoc::Associative::try_derive(other)?;
+            let label = match a.get(&fit!("label")) {
+                Some(v) if axiom::is_truthy(&v) => String::try_derive(v).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let type_str = a
+                .get(&fit!("type"))
+                .and_then(|v| match v {
+                    Item::Word(w) => Some(w.data.as_str().to_string()),
+                    Item::String(s) => Some(s.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let is_dh = type_str == "dh-key"
+                || type_str == "DiffieHellmanKey"
+                || label == "dh-x25519"
+                || a.get(&fit!("algorithm"))
+                    .and_then(|v| String::try_derive(v).ok())
+                    .as_deref()
+                    == Some("x25519");
+
+            let pk_opt: Option<[u8; 32]> = a
+                .get(&fit!("pubkey"))
+                .or_else(|| a.get(&fit!("public")))
+                .and_then(|v| Bytes::try_derive(v).ok())
+                .and_then(|b| b.try_into().ok());
+
+            let child_lock_edn = a.get(&fit!("child-lock")).map(|v| v.emit()).or_else(|| {
+                if !is_dh && a.get(&fit!("child-hash")).is_none() {
+                    if let Some(pk) = pk_opt {
+                        let pub_assoc: Item = assoc::Association::derive_iter([
+                            (fit!("public"), pk.to_vec().fit()),
+                            (fit!("type"), fit!("elliptic-curve-key")),
+                        ])
+                        .fit();
+                        return Some(format!("[{} ⚓ verify]", pub_assoc.emit()));
+                    }
+                }
+                None
+            });
+
+            let inner_root_lock = match (a.get(&fit!("inner-root-hash")), a.get(&fit!("inner-root-lock"))) {
+                (Some(hv), Some(lv)) => {
+                    if let Ok(b) = Bytes::try_derive(hv) {
+                        if let Ok(arr) = (*b).try_into() {
+                            Some((arr, lv.emit()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let top_lock = match (a.get(&fit!("root-id")), a.get(&fit!("lock"))) {
+                (Some(hv), Some(lv)) => {
+                    if let Ok(b) = Bytes::try_derive(hv) {
+                        if let Ok(arr) = (*b).try_into() {
+                            Some((arr, lv.emit()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let del_proof_edn = a.get(&fit!("del-proof")).map(|v| v.emit());
+
+            let h: [u8; 32] = if let Some(v) = a.get(&fit!("child-hash")) {
+                let b: Bytes = v.try_fit()?;
+                b.try_into()
+                    .map_err(|_| p2p_err("child-hash must be 32 bytes"))?
+            } else if !is_dh {
+                if let Some(ref c_edn) = child_lock_edn {
+                    db::hash_kcats_item(&c_edn.clone().fit())
+                } else if let Some(v) = a.get(&fit!("script-hash")) {
+                    let b: Bytes = v.try_fit()?;
+                    b.try_into()
+                        .map_err(|_| p2p_err("script-hash must be 32 bytes"))?
+                } else if let Some(pk) = pk_opt {
+                    pk
+                } else {
+                    return Err(p2p_err(
+                        "child reference must be 32-byte hash, base64 string, or auth/key assoc",
+                    ));
+                }
+            } else if let Some(pk) = pk_opt {
+                pk
+            } else {
+                return Err(p2p_err(
+                    "child reference must be 32-byte hash, base64 string, or auth/key assoc",
+                ));
+            };
+
+            Ok(ChildRef {
+                hash: h,
+                pubkey: pk_opt,
+                label,
+                is_dh,
+                child_lock_edn,
+                inner_root_lock,
+                top_lock,
+                del_proof_edn,
+            })
+        }
+    }
+}
+
+fn ensure_lock_script_node(
+    store: &mut GraphStore,
+    root_stream_id: &str,
+    owner_node_id: &str,
+    script_hash: &[u8; 32],
+    script_edn: &str,
+    role: &str,
+    now: i64,
+) -> Result<String, Error> {
+    let sh_b64 = graph_store::encode_b64(script_hash);
+    let node_id = format!("script_{sh_b64}");
+    store
+        .put_lock_script(script_hash, script_edn)
+        .map_err(db::store_err)?;
+    if store
+        .get_live_node(root_stream_id, &node_id)
+        .map_err(db::store_err)?
+        .is_none()
+    {
+        store
+            .append_node_upsert(
+                root_stream_id,
+                &node_id,
+                "LockScript",
+                &sh_b64[..12],
+                &serde_json::json!({
+                    "script_hash": sh_b64,
+                    "script_edn": script_edn,
+                    "role": role,
+                }),
+                now,
+            )
+            .map_err(db::store_err)?;
+        store
+            .append_edge_upsert(
+                root_stream_id,
+                None,
+                owner_node_id,
+                "uses_script",
+                &node_id,
+                &serde_json::json!({ "role": role }),
+                now,
+            )
+            .map_err(db::store_err)?;
+    }
+    Ok(node_id)
+}
+
+fn active_root_stream_signer(
+    store: &GraphStore,
+    stream_id: &str,
+) -> Result<([u8; 32], Vec<[u8; 32]>, Option<[u8; 32]>), Error> {
+    let info = store.stream_info(stream_id).map_err(db::store_err)?;
+    let kr = store
+        .get_keyring(stream_id)
+        .map_err(db::store_err)?
+        .ok_or_else(|| p2p_err(format!("no local keyring entry for '{stream_id}'")))?;
+    let (Some(ref auth_edn), Some(ref signer_edn)) = (kr.auth_script, kr.signer_prog) else {
+        return Ok((info.pubkey, vec![info.pubkey], Some(info.pubkey)));
+    };
+    db::ensure_head_verifier_registered();
+    let probe = b"subverse-revoke-auth-probe";
+    let sig_payload = db::run_script_signer(auth_edn, signer_edn, probe).map_err(db::store_err)?;
+    let verifier = graph_store::default_head_verifier()
+        .ok_or_else(|| p2p_err("no script HeadVerifier registered"))?;
+    let verified = verifier
+        .verify_script_head_with_preimages(&info.pubkey, probe, &sig_payload, &|h| {
+            store.get_lock_script(h).ok().flatten()
+        })
+        .map_err(db::store_err)?;
+    Ok((info.pubkey, verified.trace, verified.signer_hash))
+}
+
+fn ensure_subverse_identity_node(
+    store: &mut GraphStore,
+    root_stream_id: &str,
+    now: i64,
+) -> Result<String, Error> {
+    let ident_node_id = format!("subverse_{root_stream_id}");
+    if store
+        .get_live_node(root_stream_id, &ident_node_id)
+        .map_err(db::store_err)?
+        .is_none()
+    {
+        let short = &root_stream_id[..root_stream_id.len().min(12)];
+        store
+            .append_node_upsert(
+                root_stream_id,
+                &ident_node_id,
+                "SubverseIdentity",
+                short,
+                &serde_json::json!({
+                    "address": root_stream_id,
+                    "status": "active",
+                }),
+                now,
+            )
+            .map_err(db::store_err)?;
+    }
+    Ok(ident_node_id)
+}
+
+/// `root-create`: `( peer_assoc root_key_or_auth -- root_stream_in_pipe )`
+/// Creates or resumes a public identity stream (`kind = "root"`, `auth_mode = "script"`),
+/// locked by the top-level delegation script `T = inner_root_hash delegated-by` (`stream_id = b64(hash(T))`).
+/// Accepts either a cold Ed25519 keypair, an inner root auth bundle (`threshold-auth` / `p2pk-auth`),
+/// or a delegated leaf auth bundle (`delegate-auth`) so day-to-day contact updates do not require the cold vault key!
+pub fn root_create(
+    peer_item: Item,
+    root_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    #[allow(clippy::type_complexity)]
+    let parsed = (|| -> Result<
+        (
+            Arc<PeerHandle>,
+            String,
+            [u8; 32],
+            String,
+            String,
+            Vec<([u8; 32], String)>,
+        ),
+        Error,
+    > {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let a = assoc::Associative::try_derive(root_item)?;
+        let mut preimages: Vec<([u8; 32], String)> = Vec::new();
+
+        let (lock_edn, script_hash, signer_edn) = if let (Some(lock), Some(signer)) =
+            (a.get(&fit!("lock")), a.get(&fit!("signer")))
+        {
+            if a.get(&fit!("root-id")).is_some() {
+                // Already a top-level `delegate-auth` bundle (`script_hash == root_id == hash(T)`)!
+                let sh = match a.get(&fit!("script-hash")) {
+                    Some(v) if axiom::is_truthy(&v) => {
+                        let b: Bytes = v.try_fit()?;
+                        b.try_into()
+                            .map_err(|_| p2p_err("script-hash must be 32 bytes"))?
+                    }
+                    _ => db::hash_kcats_item(&lock),
+                };
+                let l_edn = lock.emit();
+                preimages.push((sh, l_edn.clone()));
+                if let (Some(ih), Some(il)) =
+                    (a.get(&fit!("inner-root-hash")), a.get(&fit!("inner-root-lock")))
+                {
+                    if let Ok(b) = Bytes::try_derive(ih) {
+                        if let Ok(arr) = (*b).try_into() {
+                            preimages.push((arr, il.emit()));
+                        }
+                    }
+                }
+                if let (Some(ch), Some(cl)) =
+                    (a.get(&fit!("child-hash")), a.get(&fit!("child-lock")))
+                {
+                    if let Ok(b) = Bytes::try_derive(ch) {
+                        if let Ok(arr) = (*b).try_into() {
+                            preimages.push((arr, cl.emit()));
+                        }
+                    }
+                }
+                (l_edn, sh, signer.emit())
+            } else {
+                // Inner root auth bundle (`threshold-auth` or `p2pk-auth`): wrap into `T = H_root delegated-by`!
+                let inner_hash = match a.get(&fit!("script-hash")) {
+                    Some(v) if axiom::is_truthy(&v) => {
+                        let b: Bytes = v.try_fit()?;
+                        b.try_into()
+                            .map_err(|_| p2p_err("script-hash must be 32 bytes"))?
+                    }
+                    _ => db::hash_kcats_item(&lock),
+                };
+                let inner_edn = lock.emit();
+                let (top_edn, top_hash) =
+                    db::build_delegated_by_lock(&inner_hash).map_err(db::store_err)?;
+                let top_signer = format!("[{} ▶️ {} 🔀 pair]", signer.emit(), inner_edn);
+                preimages.push((inner_hash, inner_edn));
+                preimages.push((top_hash, top_edn.clone()));
+                (top_edn, top_hash, top_signer)
+            }
+        } else if let (Some(pub_v), Some(sec_v)) = (a.get(&fit!("public")), a.get(&fit!("secret")))
+        {
+            // Raw cold Ed25519 keypair: build inner `p2pk` R and top-level `T = hash(R) delegated-by`!
+            let pub_assoc: Item = assoc::Association::derive_iter([
+                (fit!("public"), pub_v.clone()),
+                (fit!("type"), fit!("elliptic-curve-key")),
+            ])
+            .fit();
+            let full_key: Item = assoc::Association::derive_iter([
+                (fit!("public"), pub_v),
+                (fit!("secret"), sec_v),
+                (fit!("type"), fit!("elliptic-curve-key")),
+            ])
+            .fit();
+            let inner_str = format!("[{} ⚓ verify]", pub_assoc.emit());
+            let inner_parsed = crate::serialize::parse(inner_str)?;
+            let inner_item = inner_parsed
+                .front()
+                .cloned()
+                .ok_or_else(|| p2p_err("failed to build p2pk lock"))?;
+            let inner_edn = inner_item.emit();
+            let inner_hash = db::hash_kcats_item(&inner_item);
+            let (top_edn, top_hash) =
+                db::build_delegated_by_lock(&inner_hash).map_err(db::store_err)?;
+            let top_signer = format!(
+                "[{} association 🔀 [sign] 🛡️ ▶️ ••🗑️ 🔀 pair {} 🔀 pair]",
+                full_key.emit(),
+                inner_edn
+            );
+            preimages.push((inner_hash, inner_edn));
+            preimages.push((top_hash, top_edn.clone()));
+            (top_edn, top_hash, top_signer)
+        } else {
+            return Err(p2p_err(
+                "root-create requires an auth bundle [[lock ...] [signer ...]] or Ed25519 keypair",
+            ));
+        };
+
+        let stream_id = graph_store::encode_b64(&script_hash);
+        Ok((peer, stream_id, script_hash, lock_edn, signer_edn, preimages))
+    })();
+
+    let (peer, stream_id, script_hash, lock_edn, signer_edn, preimages) = match parsed {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let wlock = writer_lock_for(&peer.db_path, &stream_id);
+        let tail_head = {
+            let _wg = wlock.lock().await;
+            let mut store = peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            for (h, edn) in &preimages {
+                store.put_lock_script(h, edn).map_err(db::store_err)?;
+            }
+            store
+                .ensure_stream_with_auth(
+                    &stream_id,
+                    &script_hash,
+                    "root",
+                    false,
+                    "script",
+                    Some(&script_hash),
+                )
+                .map_err(db::store_err)?;
+            store
+                .put_script_keyring(&stream_id, Some(&lock_edn), Some(&signer_edn))
+                .map_err(db::store_err)?;
+            db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
+        };
+        peer.share_stream(stream_id.clone(), true).await?;
+        if let Some(h) = tail_head {
+            peer.notify_local_head(stream_id.clone(), h);
+        }
+        Ok(Item::StreamIn(Arc::new(StreamIn {
+            stream_id,
+            peer,
+            writer_lock: wlock,
+            closed: AtomicBool::new(false),
+        })))
+    }))
+}
+
+/// `root-assign`: `( root_pipe child_ref -- root_pipe )`
+/// Appends & seals schema-conforming `DelegatedKey` or `DiffieHellmanKey` nodes + edges on the root stream.
+pub fn root_assign(
+    pipe_item: Item,
+    child_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let parsed = (|| -> Result<(Arc<StreamIn>, ChildRef), Error> {
+        let Item::StreamIn(s) = pipe_item else {
+            return Err(p2p_err("root-assign requires a root StreamIn pipe"));
+        };
+        let cref = extract_child_ref(child_item)?;
+        Ok((s, cref))
+    })();
+
+    let (s, cref) = match parsed {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let _wg = s.writer_lock.lock().await;
+        let head_opt = {
+            let mut store = s
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let now = db::now_unix();
+            let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
+            let child_b64 = graph_store::encode_b64(&cref.hash);
+            let short_b64 = &child_b64[..12];
+
+            if cref.is_dh {
+                let dh_id = format!("dh_{child_b64}");
+                let eff_label = if cref.label.is_empty() {
+                    "dh-x25519".to_string()
+                } else {
+                    cref.label
+                };
+                store
+                    .append_node_upsert(
+                        &s.stream_id,
+                        &dh_id,
+                        "DiffieHellmanKey",
+                        &eff_label,
+                        &serde_json::json!({
+                            "pubkey": child_b64,
+                            "algorithm": "x25519",
+                            "label": eff_label,
+                            "status": "active",
+                        }),
+                        now,
+                    )
+                    .map_err(db::store_err)?;
+                store
+                    .append_edge_upsert(
+                        &s.stream_id,
+                        None,
+                        &ident_node_id,
+                        "advertises_key",
+                        &dh_id,
+                        &serde_json::json!({}),
+                        now,
+                    )
+                    .map_err(db::store_err)?;
+            } else {
+                if let Some((ref top_h, ref top_edn)) = cref.top_lock {
+                    ensure_lock_script_node(
+                        &mut store,
+                        &s.stream_id,
+                        &ident_node_id,
+                        top_h,
+                        top_edn,
+                        "top",
+                        now,
+                    )?;
+                }
+                if let Some((ref inner_h, ref inner_edn)) = cref.inner_root_lock {
+                    ensure_lock_script_node(
+                        &mut store,
+                        &s.stream_id,
+                        &ident_node_id,
+                        inner_h,
+                        inner_edn,
+                        "root",
+                        now,
+                    )?;
+                }
+
+                let dkey_id = format!("dkey_{child_b64}");
+                let display_name = if cref.label.is_empty() {
+                    short_b64.to_string()
+                } else {
+                    cref.label.clone()
+                };
+                let mut props = serde_json::Map::new();
+                props.insert("key_hash".into(), serde_json::Value::String(child_b64));
+                props.insert("label".into(), serde_json::Value::String(cref.label));
+                props.insert("status".into(), serde_json::Value::String("active".into()));
+                if let Some(pk) = cref.pubkey {
+                    props.insert(
+                        "pubkey".into(),
+                        serde_json::Value::String(graph_store::encode_b64(&pk)),
+                    );
+                }
+                if let Some(ref dp) = cref.del_proof_edn {
+                    props.insert(
+                        "delegation_proof".into(),
+                        serde_json::Value::String(dp.clone()),
+                    );
+                }
+                store
+                    .append_node_upsert(
+                        &s.stream_id,
+                        &dkey_id,
+                        "DelegatedKey",
+                        &display_name,
+                        &serde_json::Value::Object(props),
+                        now,
+                    )
+                    .map_err(db::store_err)?;
+                store
+                    .append_edge_upsert(
+                        &s.stream_id,
+                        None,
+                        &ident_node_id,
+                        "delegates_to",
+                        &dkey_id,
+                        &serde_json::json!({}),
+                        now,
+                    )
+                    .map_err(db::store_err)?;
+
+                if let Some(ref child_edn) = cref.child_lock_edn {
+                    ensure_lock_script_node(
+                        &mut store,
+                        &s.stream_id,
+                        &dkey_id,
+                        &cref.hash,
+                        child_edn,
+                        "delegate",
+                        now,
+                    )?;
+                }
+            }
+
+            match db::seal_stream_auto(&mut store, &s.stream_id, now) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = store.discard_unsealed_tail(&s.stream_id);
+                    return Err(e);
+                }
+            }
+        };
+        db::notify_local_stream(&s.peer.db_path, &s.stream_id);
+        if let Some(h) = head_opt {
+            s.peer.notify_local_head(s.stream_id.clone(), h);
+        }
+        drop(_wg);
+        Ok(Item::StreamIn(s))
+    }))
+}
+
+/// `root-revoke`: `( root_pipe child_ref checkpoints_or_empty -- root_pipe )`
+/// Appends & seals a schema-conforming `KeyRevocation` node + `revokes` edge on the root stream
+/// (optionally pinning pre-compromise `[[[stream "..."] [tree-size N] [root-hash <32B>]] ...]` checkpoints).
+pub fn root_revoke(
+    pipe_item: Item,
+    child_item: Item,
+    checkpoints_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let parsed = (|| -> Result<(Arc<StreamIn>, ChildRef, Vec<serde_json::Value>), Error> {
+        let Item::StreamIn(s) = pipe_item else {
+            return Err(p2p_err("root-revoke requires a root StreamIn pipe"));
+        };
+        let cref = extract_child_ref(child_item)?;
+        let mut cps = Vec::new();
+        if axiom::is_truthy(&checkpoints_item) {
+            let list = coll::List::try_derive(checkpoints_item)?;
+            for elem in list.iter() {
+                let ca = assoc::Associative::try_derive(elem.clone())?;
+                let sid: String = ca
+                    .get(&fit!("stream"))
+                    .or_else(|| ca.get(&fit!("id")))
+                    .ok_or_else(|| p2p_err("checkpoint missing [stream] or [id]"))?
+                    .try_fit()?;
+                let ts: i64 = ca
+                    .get(&fit!("tree-size"))
+                    .ok_or_else(|| p2p_err("checkpoint missing [tree-size]"))?
+                    .try_fit()?;
+                let rh_b: Bytes = ca
+                    .get(&fit!("root-hash"))
+                    .ok_or_else(|| p2p_err("checkpoint missing [root-hash]"))?
+                    .try_fit()?;
+                let rh: [u8; 32] = rh_b
+                    .try_into()
+                    .map_err(|_| p2p_err("checkpoint root-hash must be 32 bytes"))?;
+                cps.push(serde_json::json!({
+                    "stream": sid,
+                    "tree_size": ts as u64,
+                    "root_hash": graph_store::encode_b64(&rh),
+                }));
+            }
+        }
+        Ok((s, cref, cps))
+    })();
+
+    let (s, cref, cps) = match parsed {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let _wg = s.writer_lock.lock().await;
+        let head_opt = {
+            let mut store = s
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let (root_id, trace, signer_hash) =
+                active_root_stream_signer(&store, &s.stream_id)?;
+            if !store
+                .can_signer_revoke(
+                    &root_id,
+                    &trace,
+                    signer_hash.as_ref(),
+                    "child",
+                    Some(&cref.hash),
+                )
+                .map_err(db::store_err)?
+            {
+                return Err(p2p_err(
+                    "unauthorized revocation: a delegated key can only revoke itself or keys it delegated to",
+                ));
+            }
+            let now = db::now_unix();
+            let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
+            let child_b64 = graph_store::encode_b64(&cref.hash);
+            let rev_id = format!("rev_{child_b64}");
+
+            // Mark matching live DelegatedKey / DiffieHellmanKey node `status = "revoked"` if present
+            let target_node_id = if cref.is_dh {
+                format!("dh_{child_b64}")
+            } else {
+                format!("dkey_{child_b64}")
+            };
+            for candidate_id in [format!("dkey_{child_b64}"), format!("dh_{child_b64}")] {
+                if let Ok(Some(existing)) = store.get_live_node(&s.stream_id, &candidate_id) {
+                    if let Ok(mut pv) = serde_json::from_str::<serde_json::Value>(&existing.properties) {
+                        if let Some(obj) = pv.as_object_mut() {
+                            obj.insert("status".into(), serde_json::Value::String("revoked".into()));
+                        }
+                        let _ = store.append_node_upsert(
+                            &s.stream_id,
+                            &candidate_id,
+                            &existing.node_type,
+                            &existing.name,
+                            &pv,
+                            now,
+                        );
+                    }
+                }
+            }
+
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "revocation_kind".into(),
+                serde_json::Value::String("child".into()),
+            );
+            map.insert(
+                "target_hash".into(),
+                serde_json::Value::String(child_b64.clone()),
+            );
+            if let Some(pk) = cref.pubkey {
+                map.insert(
+                    "pubkey".into(),
+                    serde_json::Value::String(graph_store::encode_b64(&pk)),
+                );
+            }
+            if !cps.is_empty() {
+                map.insert("checkpoints".into(), serde_json::Value::Array(cps));
+            }
+            store
+                .append_node_upsert(
+                    &s.stream_id,
+                    &rev_id,
+                    "KeyRevocation",
+                    &format!("revoke:{}", &child_b64[..12]),
+                    &serde_json::Value::Object(map),
+                    now,
+                )
+                .map_err(db::store_err)?;
+            store
+                .append_edge_upsert(
+                    &s.stream_id,
+                    None,
+                    &ident_node_id,
+                    "part_of",
+                    &rev_id,
+                    &serde_json::json!({}),
+                    now,
+                )
+                .map_err(db::store_err)?;
+            store
+                .append_edge_upsert(
+                    &s.stream_id,
+                    None,
+                    &rev_id,
+                    "revokes",
+                    &target_node_id,
+                    &serde_json::json!({}),
+                    now,
+                )
+                .map_err(db::store_err)?;
+
+            match db::seal_stream_auto(&mut store, &s.stream_id, now) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = store.discard_unsealed_tail(&s.stream_id);
+                    return Err(e);
+                }
+            }
+        };
+        db::notify_local_stream(&s.peer.db_path, &s.stream_id);
+        if let Some(h) = head_opt {
+            s.peer.notify_local_head(s.stream_id.clone(), h);
+        }
+        drop(_wg);
+        Ok(Item::StreamIn(s))
+    }))
+}
+
+/// `root-revoke-self`: `( root_pipe reason_str_or_empty -- ✅ )`
+/// Appends & seals a terminal `KeyRevocation { revocation_kind: "self" }` event, updates
+/// `SubverseIdentity.status = "revoked"`, broadcasts the final head, and marks the identity dead.
+pub fn root_revoke_self(
+    pipe_item: Item,
+    reason_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let parsed = (|| -> Result<(Arc<StreamIn>, String), Error> {
+        let Item::StreamIn(s) = pipe_item else {
+            return Err(p2p_err("root-revoke-self requires a root StreamIn pipe"));
+        };
+        let reason = if axiom::is_truthy(&reason_item) {
+            String::try_derive(reason_item)?
+        } else {
+            "self-revoked".to_string()
+        };
+        Ok((s, reason))
+    })();
+
+    let (s, reason) = match parsed {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+
+    types::Sometime::Future(Box::pin(async move {
+        let _wg = s.writer_lock.lock().await;
+        let head_opt = {
+            let mut store = s
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let (root_id, trace, signer_hash) =
+                active_root_stream_signer(&store, &s.stream_id)?;
+            if !store
+                .can_signer_revoke(&root_id, &trace, signer_hash.as_ref(), "self", None)
+                .map_err(db::store_err)?
+            {
+                return Err(p2p_err(
+                    "unauthorized self-revocation: a delegated key cannot revoke the root identity",
+                ));
+            }
+            let now = db::now_unix();
+            let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
+            let short = &s.stream_id[..s.stream_id.len().min(12)];
+
+            store
+                .append_node_upsert(
+                    &s.stream_id,
+                    &ident_node_id,
+                    "SubverseIdentity",
+                    short,
+                    &serde_json::json!({
+                        "address": s.stream_id,
+                        "status": "revoked",
+                        "revoked_reason": reason,
+                    }),
+                    now,
+                )
+                .map_err(db::store_err)?;
+
+            let rev_id = format!("rev_self_{}", s.stream_id);
+            let props = serde_json::json!({
+                "revocation_kind": "self",
+                "target_hash": s.stream_id,
+                "reason": reason,
+            });
+            store
+                .append_node_upsert(
+                    &s.stream_id,
+                    &rev_id,
+                    "KeyRevocation",
+                    "revoke-self",
+                    &props,
+                    now,
+                )
+                .map_err(db::store_err)?;
+            store
+                .append_edge_upsert(
+                    &s.stream_id,
+                    None,
+                    &rev_id,
+                    "revokes",
+                    &ident_node_id,
+                    &serde_json::json!({}),
+                    now,
+                )
+                .map_err(db::store_err)?;
+
+            match db::seal_stream_auto(&mut store, &s.stream_id, now) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = store.discard_unsealed_tail(&s.stream_id);
+                    return Err(e);
+                }
+            }
+        };
+        s.closed.store(true, Ordering::Release);
+        db::notify_local_stream(&s.peer.db_path, &s.stream_id);
+        if let Some(h) = head_opt {
+            s.peer.notify_local_head(s.stream_id.clone(), h);
+        }
+        Ok(fit!("✅"))
+    }))
 }
