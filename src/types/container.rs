@@ -1154,6 +1154,7 @@ impl TryDerive<Item> for Dispenser {
             Item::Timer(f) => Ok(Dispenser::Out(pipe::Out::Timer(f))),
             Item::Standard => Ok(Dispenser::Out(pipe::Out::Standard)),
             Item::Time => Ok(Dispenser::Out(pipe::Out::Time)),
+            Item::Watch(w) => Ok(Dispenser::Out(pipe::Out::Watch(w))),
             #[cfg(feature = "database")]
             Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
 

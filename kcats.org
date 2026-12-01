@@ -141,10 +141,7 @@ the location where you installed the kcats binary.
   # The blob cache
   cache = {path = "./cache"}
 
-  # Android
-  # android logging
   libc = "0.2"
-  jni = "0.21"
 
   uuid = { version = "=1.10.0", features = ["v4", "v7", "fast-rng"] }
 
@@ -188,7 +185,7 @@ the location where you installed the kcats binary.
 
   [lib]
   name = "kcats"
-  crate-type = ["cdylib", "rlib"]
+  crate-type = ["rlib"]
   path = "src/lib.rs"
 
   [[bin]]
@@ -265,7 +262,7 @@ internally, to keep track of things like the stack, program, lists etc.
   use crate::types::container::error::{Error, OkItem};
   #[cfg(feature = "database")]
   use crate::types::container::pipe::p2p;
-  use crate::types::container::pipe::{channel, fs, net};
+  use crate::types::container::pipe::{channel, fs, net, platform};
   use crate::types::container::program::Program;
   use crate::{fit, list};
   use core::default::Default;
@@ -562,6 +559,8 @@ internally, to keep track of things like the stack, program, lists etc.
       Time,
       /// A pipe that produces bytes from standard in.
       Standard,
+      /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
+      Watch(Arc<platform::WatchPipe>),
       /// An append-only cryptographic P2P stream sink
       #[cfg(feature = "database")]
       StreamIn(Arc<p2p::StreamIn>),
@@ -598,6 +597,7 @@ internally, to keep track of things like the stack, program, lists etc.
               Item::Timer(t) => write!(f, "{:?}", t),
               Item::Standard => write!(f, "Standard"),
               Item::Time => write!(f, "Time"),
+              Item::Watch(w) => write!(f, "{:?}", w),
               #[cfg(feature = "database")]
               Item::StreamIn(s) => write!(f, "{:?}", s),
               #[cfg(feature = "database")]
@@ -719,6 +719,7 @@ internally, to keep track of things like the stack, program, lists etc.
               (Item::Handoff(h1), Item::Handoff(h2)) => h1 == h2,
               (Item::Time, Item::Time) => true,
               (Item::Standard, Item::Standard) => true,
+              (Item::Watch(w1), Item::Watch(w2)) => Arc::ptr_eq(w1, w2),
               #[cfg(feature = "database")]
               (Item::StreamIn(s1), Item::StreamIn(s2)) => Arc::ptr_eq(s1, s2),
               #[cfg(feature = "database")]
@@ -1205,6 +1206,7 @@ internally, to keep track of things like the stack, program, lists etc.
                   Item::Timer(t) => t.representation().serialize(serializer),
                   Item::Time => time::representation().serialize(serializer),
                   Item::Standard => standard::representation().serialize(serializer),
+                  Item::Watch(w) => w.representation().serialize(serializer),
                   #[cfg(feature = "database")]
                   Item::StreamIn(s) => s.representation().serialize(serializer),
                   #[cfg(feature = "database")]
@@ -2648,6 +2650,7 @@ internally, to keep track of things like the stack, program, lists etc.
               Item::Timer(f) => Ok(Dispenser::Out(pipe::Out::Timer(f))),
               Item::Standard => Ok(Dispenser::Out(pipe::Out::Standard)),
               Item::Time => Ok(Dispenser::Out(pipe::Out::Time)),
+              Item::Watch(w) => Ok(Dispenser::Out(pipe::Out::Watch(w))),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
 
@@ -5601,6 +5604,7 @@ internally, to keep track of things like the stack, program, lists etc.
               | Item::StaticFile(_)
               | Item::Time
               | Item::Timer(_)
+              | Item::Watch(_)
               | Item::String(_)
               | Item::Bytes(_)
               | Item::Dictionary(_)
@@ -5650,7 +5654,8 @@ internally, to keep track of things like the stack, program, lists etc.
               | Item::ServerSocket(_)
               | Item::StaticFile(_)
               | Item::Time
-              | Item::Timer(_),
+              | Item::Timer(_)
+              | Item::Watch(_),
           ) if *w == *S_PIPE => true,
 
           #[cfg(feature = "database")]
@@ -6647,6 +6652,7 @@ example, in order to read/write to/from disk).
               Item::Handoff(t) => (&t.representation()).into(),
               Item::Timer(t) => edn_format::Value::from(&t.representation()),
               Item::Time => edn_format::Value::from(&time::representation()),
+              Item::Watch(w) => (&w.representation()).into(),
               #[cfg(feature = "database")]
               Item::StreamIn(s) => (&s.representation()).into(),
               #[cfg(feature = "database")]
@@ -8335,6 +8341,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
               Box::leak(Box::new(f_stack1(crate::types::container::pipe::channel::timer))),
           ),
           ("timestamps", Box::leak(Box::new(timestamps))),
+          ("platform", Box::leak(Box::new(platform_pipes))),
           ("unassign", Box::leak(Box::new(f_stack2(unassign)))),
           ("unnamespace", Box::leak(Box::new(unnamespace))),
           ("📤", Box::leak(Box::new(take))),
@@ -8628,6 +8635,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
               | Item::Standard
               | Item::Timer(_)
               | Item::Time
+              | Item::Watch(_)
       )
   }
 
@@ -9884,6 +9892,14 @@ We'll define some words as axioms (not in terms of other words, only defined in 
       StepResult::Done
   }
 
+  pub fn platform_pipes(env: &mut Environment) -> StepResult {
+      match config::PlatformConfig::get() {
+          Ok(cfg) => env.push(cfg.state_hub.to_platform_assoc()),
+          Err(e) => env.push_err(e),
+      }
+      StepResult::Done
+  }
+
   pub fn standard(env: &mut Environment) -> StepResult {
       env.push(Item::Standard);
       StepResult::Done
@@ -10584,161 +10600,13 @@ rust project or some other language through FFI.
   pub mod traits;
   pub mod types;
   pub mod compile;
-  #[cfg(target_os = "android")]
-  mod android {
-      use crate::axiom;
-      use crate::config::PlatformConfig;
-      use crate::serialize::{self, Emit};
-      use crate::types::container::environment::Environment;
-      use std::ffi::CString;
-      use std::path::PathBuf;
-
-      use cache::cache;
-      use jni::objects::{JClass, JString};
-      use jni::sys::jstring;
-      use jni::JNIEnv;
-      use libc::c_char as lc_char;
-      use once_cell::sync::Lazy;
-      use tokio::runtime::Runtime;
-
-      static RUNTIME: Lazy<Runtime> =
-          Lazy::new(|| Runtime::new().expect("Failed to create Tokio runtime"));
-
-      #[link(name = "log")]
-      extern "C" {
-          fn __android_log_print(prio: i32, tag: *const lc_char, fmt: *const lc_char, ...) -> i32;
-      }
-
-      const ANDROID_LOG_INFO: i32 = 4;
-
-      pub fn log(message: &str) {
-          let tag = CString::new("kcats").unwrap();
-          let message = CString::new(message).unwrap();
-
-          unsafe {
-              __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), message.as_ptr());
-          }
-      }
-
-      #[no_mangle]
-      pub extern "system" fn Java_org_skyrod_subverse_MainActivity_kcatsEval<'local>(
-          mut jnienv: JNIEnv<'local>,
-          _class: JClass<'local>,
-          env: *mut Environment,
-          program: JString,
-      ) -> jstring {
-          log("Starting eval");
-          let mut program: String = jnienv
-              .get_string(&program)
-              .expect("Couldn't get java string!")
-              .into();
-          // to ensure errors are handled by the repl- so that the
-          // user can continue with more input.
-          program.push_str(" handle");
-
-          log(format!("Got program {:?}", program).as_str());
-          if env.is_null() {
-              return jnienv
-                  .new_string("Invalid environment pointer")
-                  .unwrap()
-                  .as_raw();
-          }
-
-          log("Taking pointer ownership");
-          // Take ownership of the Environment safely
-          unsafe {
-              let env_ref = &mut *env;
-              let mut env_val = std::mem::replace(env_ref, Environment::default());
-              log("Parsing input");
-              match serialize::parse_input(&mut env_val, program) {
-                  Ok(_) => {
-                      // Execute the eval and re-assign the result back to the env pointer
-                      log("Executing environment");
-                      env_val = RUNTIME.block_on(async { axiom::eval(env_val).await });
-                      log("Formatting result");
-                      let result = serialize::auto_format(
-                          env_val.stack.to_list().iter().emit().as_str(),
-                          10,
-                          40,
-                      );
-                      // Write the updated environment back to the pointer
-                      ,*env_ref = env_val;
-
-                      // Convert the evaluation result back to a C string
-                      jnienv.new_string(result).unwrap().as_raw()
-                  }
-                  Err(e) => {
-                      ,*env_ref = env_val;
-                      jnienv
-                          .new_string(format!("Error: {:?}", e))
-                          .unwrap()
-                          .as_raw()
-                  }
-              }
-          }
-      }
-
-      #[no_mangle]
-      pub extern "system" fn Java_org_skyrod_subverse_MainActivity_kcatsNew<'local>(
-          mut jnienv: JNIEnv<'local>,
-          _class: JClass<'local>,
-          cachepath: JString,
-          dbfile: JString,
-      ) -> *mut Environment {
-          //set panic hook to log panics
-          std::panic::set_hook(Box::new(|panic_info| {
-              // Log panic info
-              log(format!("Rust panic: {:?}", panic_info).as_str());
-          }));
-
-          log("creating new kcats env");
-          let cacheloc: String = jnienv
-              .get_string(&cachepath)
-              .expect("Couldn't get java string!")
-              .into();
-          log("creating new cache");
-          let cache = cache::Cache::new(PathBuf::from(cacheloc)).expect("Valid cache location");
-          let dbloc: String = jnienv
-              .get_string(&dbfile)
-              .expect("Couldn't get java string!")
-              .into();
-          log("setting platform config");
-
-          let result = std::panic::catch_unwind(|| {
-              // Your potentially panicking code here
-
-              PlatformConfig::init(PathBuf::from(dbloc), cache).expect("Failed platform init");
-              Box::into_raw(Box::new(Environment::default()))
-          });
-
-          match result {
-              Ok(value) => return value,
-              Err(e) => {
-                  if let Some(s) = e.downcast_ref::<String>() {
-                      log(format!("Panic occurred: {}", s).as_str());
-                  } else if let Some(s) = e.downcast_ref::<&str>() {
-                      log(format!("Panic occurred: {}", s).as_str());
-                  }
-                  // Handle the panic
-              }
-          }
-          panic!("uh oh");
-      }
-
-      #[no_mangle]
-      pub extern "C" fn Java_org_skyrod_subverse_MainActivity_katsFree(env: *mut Environment) {
-          log("FREE");
-          if !env.is_null() {
-              unsafe {
-                  drop(Box::from_raw(env));
-              }
-          }
-      }
-  }
 
   pub mod config {
       use crate::fit;
       use crate::types::container::error::Error;
+      use crate::types::container::pipe::platform::{
+          NetworkSnapshot, PlatformStateHub, PowerSnapshot,
+      };
       use crate::types::Item;
       use cache::cache;
       use directories::ProjectDirs;
@@ -10752,39 +10620,57 @@ rust project or some other language through FFI.
 
       lazy_static! {
           pub static ref PLATFORM_CONFIG: RwLock<Option<PlatformConfig>> = {
-              //println!("Creating PLATFORM_CONFIG at {}:{}", file!(), line!());
               RwLock::new(None)
           };
       }
 
       /// A configuration struct for the platform we're running on,
-      /// specifies where some filesystem resources are located. On some
-      /// platforms (like android) we can't guess and will only know at
-      /// runtime.
+      /// specifies where some filesystem resources are located and holds
+      /// live OS watch channels (`platform`).
       #[derive(Clone, Debug)]
       pub struct PlatformConfig {
           pub database: Option<Arc<PathBuf>>,
           pub cache: Arc<cache::Cache>,
+          pub state_hub: Arc<PlatformStateHub>,
       }
 
       impl PlatformConfig {
           pub fn init(database: PathBuf, cache: cache::Cache) -> Result<(), Error> {
-              //println!("Initializing with {:?} and {:?}", database, cache);
+              Self::init_with_hub(database, cache, Arc::new(PlatformStateHub::default()))
+          }
+
+          pub fn init_with_hub(
+              database: PathBuf,
+              cache: cache::Cache,
+              state_hub: Arc<PlatformStateHub>,
+          ) -> Result<(), Error> {
               let mut config = PLATFORM_CONFIG.write().unwrap();
               ,*config = Some(PlatformConfig {
                   database: Some(Arc::new(database)),
                   cache: Arc::new(cache),
+                  state_hub,
               });
               Ok(())
           }
 
           pub fn get() -> Result<PlatformConfig, Error> {
               let config = PLATFORM_CONFIG.read().unwrap();
-              //println!("Getting platform config: {:?}", config);
               config
                   .as_ref()
                   .ok_or(Error::expected(fit!("initialization"), None::<Item>))
                   .cloned()
+          }
+
+          pub fn update_network(snapshot: NetworkSnapshot) -> Result<(), Error> {
+              let cfg = Self::get()?;
+              cfg.state_hub.update_network(snapshot);
+              Ok(())
+          }
+
+          pub fn update_power(snapshot: PowerSnapshot) -> Result<(), Error> {
+              let cfg = Self::get()?;
+              cfg.state_hub.update_power(snapshot);
+              Ok(())
           }
       }
       /// If we call this function it's because kcats is running as a binary
@@ -11510,6 +11396,7 @@ The basic pipe contracts.
 
   pub mod fs;
   pub mod net;
+  pub mod platform;
   pub mod standard;
   pub mod time;
 
@@ -11567,6 +11454,8 @@ The basic pipe contracts.
       Time,
       /// A pipe that produces bytes from standard in.
       Standard,
+      /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
+      Watch(Arc<platform::WatchPipe>),
       /// An append-only cryptographic P2P stream source
       #[cfg(feature = "database")]
       Stream(Arc<p2p::StreamOut>),
@@ -11581,6 +11470,7 @@ The basic pipe contracts.
               (Out::Handoff(h1), Out::Handoff(h2)) => h1 == h2,
               (Out::Time, Out::Time) => true,
               (Out::Standard, Out::Standard) => true,
+              (Out::Watch(w1), Out::Watch(w2)) => Arc::ptr_eq(w1, w2),
               #[cfg(feature = "database")]
               (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
               _ => false,
@@ -11749,6 +11639,10 @@ The basic pipe contracts.
                   .take_simple()
                   .map(Item::derive)))),
               Out::Standard => Box::pin(standard::take_future()),
+              Out::Watch(w) => {
+                  let rx = w.receiver.clone();
+                  Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+              }
               #[cfg(feature = "database")]
               Out::Stream(s) => {
                   let rx = s.receiver.clone();
@@ -11785,6 +11679,7 @@ The basic pipe contracts.
               Out::Timer(t) => t.representation(),
               Out::Time => time::representation(),
               Out::Standard => standard::representation(),
+              Out::Watch(w) => w.representation(),
               #[cfg(feature = "database")]
               Out::Stream(s) => s.representation(),
           }
@@ -11869,6 +11764,7 @@ The basic pipe contracts.
               Out::Timer(t) => Item::Timer(t),
               Out::Standard => Item::Standard,
               Out::Time => Item::Time,
+              Out::Watch(w) => Item::Watch(w),
               #[cfg(feature = "database")]
               Out::Stream(s) => Item::StreamOut(s),
           }
@@ -11912,6 +11808,7 @@ The basic pipe contracts.
               Item::Timer(t) => Ok(Out::Timer(t)),
               Item::Standard => Ok(Out::Standard),
               Item::Time => Ok(Out::Time),
+              Item::Watch(w) => Ok(Out::Watch(w)),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(Out::Stream(s)),
               i => Err(Error::expected(fit!("pipe"), i)),
@@ -12537,6 +12434,7 @@ Implement the =handoff= type
                   t.start();
                   Ok(ChannelOp::Receive(Arc::new(t.receiver.unwrap())))
               }
+              Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
               i => {

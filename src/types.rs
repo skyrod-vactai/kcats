@@ -10,7 +10,7 @@ use crate::types::container::environment as env;
 use crate::types::container::error::{Error, OkItem};
 #[cfg(feature = "database")]
 use crate::types::container::pipe::p2p;
-use crate::types::container::pipe::{channel, fs, net};
+use crate::types::container::pipe::{channel, fs, net, platform};
 use crate::types::container::program::Program;
 use crate::{fit, list};
 use core::default::Default;
@@ -307,6 +307,8 @@ pub enum Item {
     Time,
     /// A pipe that produces bytes from standard in.
     Standard,
+    /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
+    Watch(Arc<platform::WatchPipe>),
     /// An append-only cryptographic P2P stream sink
     #[cfg(feature = "database")]
     StreamIn(Arc<p2p::StreamIn>),
@@ -343,6 +345,7 @@ impl fmt::Debug for Item {
             Item::Timer(t) => write!(f, "{:?}", t),
             Item::Standard => write!(f, "Standard"),
             Item::Time => write!(f, "Time"),
+            Item::Watch(w) => write!(f, "{:?}", w),
             #[cfg(feature = "database")]
             Item::StreamIn(s) => write!(f, "{:?}", s),
             #[cfg(feature = "database")]
@@ -464,6 +467,7 @@ impl PartialEq for Item {
             (Item::Handoff(h1), Item::Handoff(h2)) => h1 == h2,
             (Item::Time, Item::Time) => true,
             (Item::Standard, Item::Standard) => true,
+            (Item::Watch(w1), Item::Watch(w2)) => Arc::ptr_eq(w1, w2),
             #[cfg(feature = "database")]
             (Item::StreamIn(s1), Item::StreamIn(s2)) => Arc::ptr_eq(s1, s2),
             #[cfg(feature = "database")]
@@ -950,6 +954,7 @@ mod serde {
                 Item::Timer(t) => t.representation().serialize(serializer),
                 Item::Time => time::representation().serialize(serializer),
                 Item::Standard => standard::representation().serialize(serializer),
+                Item::Watch(w) => w.representation().serialize(serializer),
                 #[cfg(feature = "database")]
                 Item::StreamIn(s) => s.representation().serialize(serializer),
                 #[cfg(feature = "database")]

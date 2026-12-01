@@ -19,6 +19,7 @@ pub mod structural_query;
 
 pub mod fs;
 pub mod net;
+pub mod platform;
 pub mod standard;
 pub mod time;
 
@@ -76,6 +77,8 @@ pub enum Out {
     Time,
     /// A pipe that produces bytes from standard in.
     Standard,
+    /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
+    Watch(Arc<platform::WatchPipe>),
     /// An append-only cryptographic P2P stream source
     #[cfg(feature = "database")]
     Stream(Arc<p2p::StreamOut>),
@@ -90,6 +93,7 @@ impl PartialEq for Out {
             (Out::Handoff(h1), Out::Handoff(h2)) => h1 == h2,
             (Out::Time, Out::Time) => true,
             (Out::Standard, Out::Standard) => true,
+            (Out::Watch(w1), Out::Watch(w2)) => Arc::ptr_eq(w1, w2),
             #[cfg(feature = "database")]
             (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
             _ => false,
@@ -258,6 +262,10 @@ impl FutureTake for Out {
                 .take_simple()
                 .map(Item::derive)))),
             Out::Standard => Box::pin(standard::take_future()),
+            Out::Watch(w) => {
+                let rx = w.receiver.clone();
+                Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+            }
             #[cfg(feature = "database")]
             Out::Stream(s) => {
                 let rx = s.receiver.clone();
@@ -294,6 +302,7 @@ impl crate::serialize::Display for Out {
             Out::Timer(t) => t.representation(),
             Out::Time => time::representation(),
             Out::Standard => standard::representation(),
+            Out::Watch(w) => w.representation(),
             #[cfg(feature = "database")]
             Out::Stream(s) => s.representation(),
         }
@@ -378,6 +387,7 @@ impl Derive<Out> for Item {
             Out::Timer(t) => Item::Timer(t),
             Out::Standard => Item::Standard,
             Out::Time => Item::Time,
+            Out::Watch(w) => Item::Watch(w),
             #[cfg(feature = "database")]
             Out::Stream(s) => Item::StreamOut(s),
         }
@@ -421,6 +431,7 @@ impl TryDerive<Item> for Out {
             Item::Timer(t) => Ok(Out::Timer(t)),
             Item::Standard => Ok(Out::Standard),
             Item::Time => Ok(Out::Time),
+            Item::Watch(w) => Ok(Out::Watch(w)),
             #[cfg(feature = "database")]
             Item::StreamOut(s) => Ok(Out::Stream(s)),
             i => Err(Error::expected(fit!("pipe"), i)),

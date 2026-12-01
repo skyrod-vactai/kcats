@@ -286,6 +286,7 @@ fn check_type(i: &Item, w: &Word) -> bool {
             | Item::StaticFile(_)
             | Item::Time
             | Item::Timer(_)
+            | Item::Watch(_)
             | Item::String(_)
             | Item::Bytes(_)
             | Item::Dictionary(_)
@@ -335,7 +336,8 @@ fn check_type(i: &Item, w: &Word) -> bool {
             | Item::ServerSocket(_)
             | Item::StaticFile(_)
             | Item::Time
-            | Item::Timer(_),
+            | Item::Timer(_)
+            | Item::Watch(_),
         ) if *w == *S_PIPE => true,
 
         #[cfg(feature = "database")]

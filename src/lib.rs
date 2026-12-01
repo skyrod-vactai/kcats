@@ -7,161 +7,13 @@ pub mod stdlib_hashes;
 pub mod traits;
 pub mod types;
 pub mod compile;
-#[cfg(target_os = "android")]
-mod android {
-    use crate::axiom;
-    use crate::config::PlatformConfig;
-    use crate::serialize::{self, Emit};
-    use crate::types::container::environment::Environment;
-    use std::ffi::CString;
-    use std::path::PathBuf;
-
-    use cache::cache;
-    use jni::objects::{JClass, JString};
-    use jni::sys::jstring;
-    use jni::JNIEnv;
-    use libc::c_char as lc_char;
-    use once_cell::sync::Lazy;
-    use tokio::runtime::Runtime;
-
-    static RUNTIME: Lazy<Runtime> =
-        Lazy::new(|| Runtime::new().expect("Failed to create Tokio runtime"));
-
-    #[link(name = "log")]
-    extern "C" {
-        fn __android_log_print(prio: i32, tag: *const lc_char, fmt: *const lc_char, ...) -> i32;
-    }
-
-    const ANDROID_LOG_INFO: i32 = 4;
-
-    pub fn log(message: &str) {
-        let tag = CString::new("kcats").unwrap();
-        let message = CString::new(message).unwrap();
-
-        unsafe {
-            __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), message.as_ptr());
-        }
-    }
-
-    #[no_mangle]
-    pub extern "system" fn Java_org_skyrod_subverse_MainActivity_kcatsEval<'local>(
-        mut jnienv: JNIEnv<'local>,
-        _class: JClass<'local>,
-        env: *mut Environment,
-        program: JString,
-    ) -> jstring {
-        log("Starting eval");
-        let mut program: String = jnienv
-            .get_string(&program)
-            .expect("Couldn't get java string!")
-            .into();
-        // to ensure errors are handled by the repl- so that the
-        // user can continue with more input.
-        program.push_str(" handle");
-
-        log(format!("Got program {:?}", program).as_str());
-        if env.is_null() {
-            return jnienv
-                .new_string("Invalid environment pointer")
-                .unwrap()
-                .as_raw();
-        }
-
-        log("Taking pointer ownership");
-        // Take ownership of the Environment safely
-        unsafe {
-            let env_ref = &mut *env;
-            let mut env_val = std::mem::replace(env_ref, Environment::default());
-            log("Parsing input");
-            match serialize::parse_input(&mut env_val, program) {
-                Ok(_) => {
-                    // Execute the eval and re-assign the result back to the env pointer
-                    log("Executing environment");
-                    env_val = RUNTIME.block_on(async { axiom::eval(env_val).await });
-                    log("Formatting result");
-                    let result = serialize::auto_format(
-                        env_val.stack.to_list().iter().emit().as_str(),
-                        10,
-                        40,
-                    );
-                    // Write the updated environment back to the pointer
-                    *env_ref = env_val;
-
-                    // Convert the evaluation result back to a C string
-                    jnienv.new_string(result).unwrap().as_raw()
-                }
-                Err(e) => {
-                    *env_ref = env_val;
-                    jnienv
-                        .new_string(format!("Error: {:?}", e))
-                        .unwrap()
-                        .as_raw()
-                }
-            }
-        }
-    }
-
-    #[no_mangle]
-    pub extern "system" fn Java_org_skyrod_subverse_MainActivity_kcatsNew<'local>(
-        mut jnienv: JNIEnv<'local>,
-        _class: JClass<'local>,
-        cachepath: JString,
-        dbfile: JString,
-    ) -> *mut Environment {
-        //set panic hook to log panics
-        std::panic::set_hook(Box::new(|panic_info| {
-            // Log panic info
-            log(format!("Rust panic: {:?}", panic_info).as_str());
-        }));
-
-        log("creating new kcats env");
-        let cacheloc: String = jnienv
-            .get_string(&cachepath)
-            .expect("Couldn't get java string!")
-            .into();
-        log("creating new cache");
-        let cache = cache::Cache::new(PathBuf::from(cacheloc)).expect("Valid cache location");
-        let dbloc: String = jnienv
-            .get_string(&dbfile)
-            .expect("Couldn't get java string!")
-            .into();
-        log("setting platform config");
-
-        let result = std::panic::catch_unwind(|| {
-            // Your potentially panicking code here
-
-            PlatformConfig::init(PathBuf::from(dbloc), cache).expect("Failed platform init");
-            Box::into_raw(Box::new(Environment::default()))
-        });
-
-        match result {
-            Ok(value) => return value,
-            Err(e) => {
-                if let Some(s) = e.downcast_ref::<String>() {
-                    log(format!("Panic occurred: {}", s).as_str());
-                } else if let Some(s) = e.downcast_ref::<&str>() {
-                    log(format!("Panic occurred: {}", s).as_str());
-                }
-                // Handle the panic
-            }
-        }
-        panic!("uh oh");
-    }
-
-    #[no_mangle]
-    pub extern "C" fn Java_org_skyrod_subverse_MainActivity_katsFree(env: *mut Environment) {
-        log("FREE");
-        if !env.is_null() {
-            unsafe {
-                drop(Box::from_raw(env));
-            }
-        }
-    }
-}
 
 pub mod config {
     use crate::fit;
     use crate::types::container::error::Error;
+    use crate::types::container::pipe::platform::{
+        NetworkSnapshot, PlatformStateHub, PowerSnapshot,
+    };
     use crate::types::Item;
     use cache::cache;
     use directories::ProjectDirs;
@@ -175,39 +27,57 @@ pub mod config {
 
     lazy_static! {
         pub static ref PLATFORM_CONFIG: RwLock<Option<PlatformConfig>> = {
-            //println!("Creating PLATFORM_CONFIG at {}:{}", file!(), line!());
             RwLock::new(None)
         };
     }
 
     /// A configuration struct for the platform we're running on,
-    /// specifies where some filesystem resources are located. On some
-    /// platforms (like android) we can't guess and will only know at
-    /// runtime.
+    /// specifies where some filesystem resources are located and holds
+    /// live OS watch channels (`platform`).
     #[derive(Clone, Debug)]
     pub struct PlatformConfig {
         pub database: Option<Arc<PathBuf>>,
         pub cache: Arc<cache::Cache>,
+        pub state_hub: Arc<PlatformStateHub>,
     }
 
     impl PlatformConfig {
         pub fn init(database: PathBuf, cache: cache::Cache) -> Result<(), Error> {
-            //println!("Initializing with {:?} and {:?}", database, cache);
+            Self::init_with_hub(database, cache, Arc::new(PlatformStateHub::default()))
+        }
+
+        pub fn init_with_hub(
+            database: PathBuf,
+            cache: cache::Cache,
+            state_hub: Arc<PlatformStateHub>,
+        ) -> Result<(), Error> {
             let mut config = PLATFORM_CONFIG.write().unwrap();
             *config = Some(PlatformConfig {
                 database: Some(Arc::new(database)),
                 cache: Arc::new(cache),
+                state_hub,
             });
             Ok(())
         }
 
         pub fn get() -> Result<PlatformConfig, Error> {
             let config = PLATFORM_CONFIG.read().unwrap();
-            //println!("Getting platform config: {:?}", config);
             config
                 .as_ref()
                 .ok_or(Error::expected(fit!("initialization"), None::<Item>))
                 .cloned()
+        }
+
+        pub fn update_network(snapshot: NetworkSnapshot) -> Result<(), Error> {
+            let cfg = Self::get()?;
+            cfg.state_hub.update_network(snapshot);
+            Ok(())
+        }
+
+        pub fn update_power(snapshot: PowerSnapshot) -> Result<(), Error> {
+            let cfg = Self::get()?;
+            cfg.state_hub.update_power(snapshot);
+            Ok(())
         }
     }
     /// If we call this function it's because kcats is running as a binary

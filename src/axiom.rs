@@ -598,6 +598,7 @@ lazy_static! {
             Box::leak(Box::new(f_stack1(crate::types::container::pipe::channel::timer))),
         ),
         ("timestamps", Box::leak(Box::new(timestamps))),
+        ("platform", Box::leak(Box::new(platform_pipes))),
         ("unassign", Box::leak(Box::new(f_stack2(unassign)))),
         ("unnamespace", Box::leak(Box::new(unnamespace))),
         ("📤", Box::leak(Box::new(take))),
@@ -891,6 +892,7 @@ pub fn is_pipe(i: Item) -> bool {
             | Item::Standard
             | Item::Timer(_)
             | Item::Time
+            | Item::Watch(_)
     )
 }
 
@@ -2144,6 +2146,14 @@ pub fn inspect(i: Item) -> String {
 
 pub fn timestamps(env: &mut Environment) -> StepResult {
     env.push(Item::Time);
+    StepResult::Done
+}
+
+pub fn platform_pipes(env: &mut Environment) -> StepResult {
+    match config::PlatformConfig::get() {
+        Ok(cfg) => env.push(cfg.state_hub.to_platform_assoc()),
+        Err(e) => env.push_err(e),
+    }
     StepResult::Done
 }
 
