@@ -1122,6 +1122,7 @@ pub struct StreamIn {
     pub peer: Arc<PeerHandle>,
     pub writer_lock: Arc<tokio::sync::Mutex<()>>,
     pub closed: AtomicBool,
+    pub metadata: std::sync::Mutex<Option<Item>>,
 }
 
 impl std::fmt::Debug for StreamIn {
@@ -1131,7 +1132,39 @@ impl std::fmt::Debug for StreamIn {
 }
 
 impl StreamIn {
-    pub fn put(&self, item: Item) -> types::Sometime<'static, Result<(), Error>> {
+    pub fn id_bytes_32(&self) -> Option<[u8; 32]> {
+        db::decode_stream_id_32(&self.stream_id)
+    }
+
+    pub fn metadata(&self) -> Option<Item> {
+        if let Ok(guard) = self.metadata.lock() {
+            if guard.is_some() {
+                return guard.clone();
+            }
+        }
+        let fetched = self
+            .peer
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
+        if let Some(ref m) = fetched {
+            if let Ok(mut guard) = self.metadata.lock() {
+                *guard = Some(m.clone());
+            }
+        }
+        fetched
+    }
+
+    pub fn read_items(&self) -> Vec<Item> {
+        self.peer
+            .store
+            .lock()
+            .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
+            .unwrap_or_default()
+    }
+
+    pub fn put(self: &Arc<Self>, item: Item) -> types::Sometime<'static, Result<(), Error>> {
         if self.closed.load(Ordering::Acquire) {
             return types::Sometime::Now(Err(super::closed_error(false)));
         }
@@ -1162,26 +1195,39 @@ impl StreamIn {
             }));
         }
 
+        let this = self.clone();
         let stream_id = self.stream_id.clone();
         let peer = self.peer.clone();
         let wlock = self.writer_lock.clone();
         types::Sometime::Future(Box::pin(async move {
             let _guard = wlock.lock().await;
-            let head_opt = {
+            let (head_opt, was_first) = {
                 let mut store = peer
                     .store
                     .lock()
                     .map_err(|_| p2p_err("store lock poisoned"))?;
+                let is_first = store
+                    .stream_info(&stream_id)
+                    .map(|inf| inf.next_seq <= 1)
+                    .unwrap_or(false);
                 let now = db::now_unix();
                 db::append_kcats_item_to_stream(&mut store, &stream_id, &item, now)?;
-                match db::seal_stream_auto(&mut store, &stream_id, now) {
+                let h = match db::seal_stream_auto(&mut store, &stream_id, now) {
                     Ok(h) => h,
                     Err(e) => {
                         let _ = store.discard_unsealed_tail(&stream_id);
                         return Err(e);
                     }
-                }
+                };
+                (h, is_first)
             };
+            if was_first {
+                if let Ok(mut mg) = this.metadata.lock() {
+                    if mg.is_none() {
+                        *mg = Some(item);
+                    }
+                }
+            }
             db::notify_local_stream(&peer.db_path, &stream_id);
             if let Some(head) = head_opt {
                 peer.notify_local_head(stream_id, head);
@@ -1228,18 +1274,24 @@ pub fn build_stream_info_assoc(store: &GraphStore, stream_id: &str) -> Result<It
     if let Some(sec) = kr.stream_secret {
         entries.push((fit!("secret"), sec.to_vec().fit()));
     }
+    if let Some(meta) = db::read_first_stream_item(store, stream_id) {
+        entries.push((fit!("metadata"), meta));
+    }
     Ok(assoc::Association::derive_iter(entries).fit())
 }
 
 impl crate::serialize::Display for StreamIn {
     fn representation(&self) -> Item {
-        assoc::Association::derive_iter([
+        let mut props = vec![
             (fit!("type"), fit!("pipe")),
             (fit!("pipe-type"), fit!("stream-in")),
             (fit!("id"), self.stream_id.clone().fit()),
             (fit!("peer-id"), self.peer.peer_id.to_string().fit()),
-        ])
-        .fit()
+        ];
+        if let Some(meta) = self.metadata() {
+            props.push((fit!("metadata"), meta));
+        }
+        assoc::Association::derive_iter(props).fit()
     }
 }
 
@@ -1255,7 +1307,42 @@ pub struct StreamOut {
     pub consumer_id: Option<String>,
     pub peer: Arc<PeerHandle>,
     pub receiver: flume::Receiver<Item>,
+    pub metadata: std::sync::Mutex<Option<Item>>,
     _feeder: Arc<AbortOnDrop>,
+}
+
+impl StreamOut {
+    pub fn id_bytes_32(&self) -> Option<[u8; 32]> {
+        db::decode_stream_id_32(&self.stream_id)
+    }
+
+    pub fn metadata(&self) -> Option<Item> {
+        if let Ok(guard) = self.metadata.lock() {
+            if guard.is_some() {
+                return guard.clone();
+            }
+        }
+        let fetched = self
+            .peer
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
+        if let Some(ref m) = fetched {
+            if let Ok(mut guard) = self.metadata.lock() {
+                *guard = Some(m.clone());
+            }
+        }
+        fetched
+    }
+
+    pub fn read_items(&self) -> Vec<Item> {
+        self.peer
+            .store
+            .lock()
+            .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
+            .unwrap_or_default()
+    }
 }
 
 impl std::fmt::Debug for StreamOut {
@@ -1285,6 +1372,9 @@ impl crate::serialize::Display for StreamOut {
         ];
         if let Some(ref cid) = self.consumer_id {
             props.push((fit!("consumer"), cid.clone().fit()));
+        }
+        if let Some(meta) = self.metadata() {
+            props.push((fit!("metadata"), meta));
         }
         assoc::Association::derive_iter(props).fit()
     }
@@ -1631,7 +1721,7 @@ pub fn stream_open(
         if let Item::String(existing_id) = opts_item {
             let stream_id = *existing_id;
             let wlock = writer_lock_for(&peer.db_path, &stream_id);
-            let tail_head = {
+            let (tail_head, existing_meta) = {
                 let _wg = wlock.lock().await;
                 let mut store = peer
                     .store
@@ -1650,7 +1740,9 @@ pub fn stream_open(
                         "stream '{stream_id}' is read-only on this node (no signing key or script signer)"
                     )));
                 }
-                db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
+                let h = db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?;
+                let meta = db::read_first_stream_item(&store, &stream_id);
+                (h, meta)
             };
             peer.share_stream(stream_id.clone(), true).await?;
             if let Some(h) = tail_head {
@@ -1661,6 +1753,7 @@ pub fn stream_open(
                 peer,
                 writer_lock: wlock,
                 closed: AtomicBool::new(false),
+                metadata: std::sync::Mutex::new(existing_meta),
             });
             return Ok(Item::StreamIn(pipe));
         }
@@ -1678,6 +1771,7 @@ pub fn stream_open(
             signer_edn: Option<String>,
             root_id: Option<[u8; 32]>,
             kind: String,
+            metadata: Option<Item>,
         }
 
         let opts = if !axiom::is_truthy(&opts_item) {
@@ -1693,6 +1787,7 @@ pub fn stream_open(
                 signer_edn: None,
                 root_id: None,
                 kind: "stream".to_string(),
+                metadata: None,
             }
         } else {
             let a = assoc::Associative::try_derive(opts_item)?;
@@ -1766,6 +1861,7 @@ pub fn stream_open(
                 }
                 _ => None,
             };
+            let metadata = a.get(&fit!("metadata")).filter(|v| axiom::is_truthy(v));
             OpenOpts {
                 encrypted: enc,
                 share: sh,
@@ -1778,6 +1874,7 @@ pub fn stream_open(
                 signer_edn,
                 root_id,
                 kind,
+                metadata,
             }
         };
 
@@ -1792,7 +1889,7 @@ pub fn stream_open(
             };
             if exists_locally {
                 let wlock = writer_lock_for(&peer.db_path, existing_id);
-                let tail_head = {
+                let (tail_head, existing_meta) = {
                     let _wg = wlock.lock().await;
                     let mut store = peer
                         .store
@@ -1819,7 +1916,9 @@ pub fn stream_open(
                             "stream '{existing_id}' is read-only on this node (no signing key or script signer)"
                         )));
                     }
-                    db::seal_stream_auto(&mut store, existing_id, db::now_unix())?
+                    let h = db::seal_stream_auto(&mut store, existing_id, db::now_unix())?;
+                    let meta = db::read_first_stream_item(&store, existing_id);
+                    (h, meta)
                 };
                 if opts.share {
                     peer.share_stream(existing_id.clone(), opts.provide_dht)
@@ -1833,6 +1932,7 @@ pub fn stream_open(
                     peer,
                     writer_lock: wlock,
                     closed: AtomicBool::new(false),
+                    metadata: std::sync::Mutex::new(existing_meta),
                 })));
             }
         }
@@ -1907,9 +2007,34 @@ pub fn stream_open(
                 .map_err(db::store_err)?;
         }
 
+        let initial_meta = opts.metadata;
+        let meta_head = if let Some(ref meta_item) = initial_meta {
+            let mut store = peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let now = db::now_unix();
+            db::append_kcats_item_to_stream(&mut store, &stream_id, meta_item, now)?;
+            match db::seal_stream_auto(&mut store, &stream_id, now) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = store.discard_unsealed_tail(&stream_id);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
         if opts.share {
             peer.share_stream(stream_id.clone(), opts.provide_dht)
                 .await?;
+        }
+        if meta_head.is_some() {
+            db::notify_local_stream(&peer.db_path, &stream_id);
+        }
+        if let Some(h) = meta_head {
+            peer.notify_local_head(stream_id.clone(), h);
         }
 
         let wlock = writer_lock_for(&peer.db_path, &stream_id);
@@ -1918,6 +2043,7 @@ pub fn stream_open(
             peer,
             writer_lock: wlock,
             closed: AtomicBool::new(false),
+            metadata: std::sync::Mutex::new(initial_meta),
         })))
     }))
 }
@@ -2135,11 +2261,18 @@ pub fn stream_watch(
             }
         });
 
+        let initial_meta = peer
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| db::read_first_stream_item(&s, &spec.stream_id));
+
         let out = Arc::new(StreamOut {
             stream_id: spec.stream_id,
             consumer_id: spec.consumer_id,
             peer,
             receiver: rx,
+            metadata: std::sync::Mutex::new(initial_meta),
             _feeder: Arc::new(AbortOnDrop(join_handle)),
         });
         Ok(Item::StreamOut(out))
@@ -2559,11 +2692,17 @@ pub fn root_create(
         if let Some(h) = tail_head {
             peer.notify_local_head(stream_id.clone(), h);
         }
+        let root_meta = peer
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| db::read_first_stream_item(&s, &stream_id));
         Ok(Item::StreamIn(Arc::new(StreamIn {
             stream_id,
             peer,
             writer_lock: wlock,
             closed: AtomicBool::new(false),
+            metadata: std::sync::Mutex::new(root_meta),
         })))
     }))
 }

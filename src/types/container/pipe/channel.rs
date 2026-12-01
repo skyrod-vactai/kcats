@@ -30,7 +30,10 @@ pub struct Handoff<T> {
 impl<T> PartialEq for Handoff<T> {
     fn eq(&self, other: &Self) -> bool {
         match (&self.receiver, &other.receiver, &self.sender, &other.sender) {
-            (Some(sr), Some(or), Some(ss), Some(os)) => ptr::eq(&sr, &or) && ptr::eq(&ss, &os),
+            (Some(sr), Some(or), Some(ss), Some(os)) => {
+                (ptr::eq(&sr, &or) && ptr::eq(&ss, &os)) || self.id == other.id
+            }
+            (None, None, Some(_), Some(_)) => self.id == other.id,
             _ => false,
         }
     }
@@ -70,6 +73,20 @@ impl Handoff<Item> {
             bidirectional,
             id,
         }
+    }
+
+    pub fn unbounded_sink() -> (Handoff<Item>, flume::Receiver<Item>) {
+        let (sender, receiver) = flume::unbounded::<Item>();
+        let id = ID.fetch_add(1, Ordering::Relaxed);
+        (
+            Handoff::<Item> {
+                sender: Some(sender),
+                receiver: None,
+                bidirectional: false,
+                id,
+            },
+            receiver,
+        )
     }
 
     pub fn put(&mut self, i: Item) -> types::Sometime<'static, Result<(), error::Error>> {

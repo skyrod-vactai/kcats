@@ -1092,6 +1092,46 @@ pub fn stream_event_to_kcats_item(ev: &StreamEvent) -> Result<Item, Error> {
     }
 }
 
+/// Decodes a canonical 32-byte stream ID from URL-safe unpadded Base64 (43 chars) or hex (64 chars).
+pub fn decode_stream_id_32(stream_id: &str) -> Option<[u8; 32]> {
+    graph_store::crypto::decode_digest_32(stream_id).ok()
+}
+
+/// Encodes a 32-byte stream ID into canonical URL-safe unpadded Base64 (43 chars).
+pub fn encode_stream_id_32(bytes: &[u8]) -> String {
+    graph_store::encode_b64(bytes)
+}
+
+/// Reads the first (`seq == 1`) `kcats` `Item` sealed in `stream_id` (used as stream metadata).
+pub fn read_first_stream_item(store: &GraphStore, stream_id: &str) -> Option<Item> {
+    let frontier = store.contiguous_readable_seq(stream_id).unwrap_or(0);
+    if frontier == 0 {
+        return None;
+    }
+    let evs = store.read_events(stream_id, 0, 1).ok()?;
+    let ev = evs.first()?;
+    stream_event_to_kcats_item(ev).ok()
+}
+
+/// Reads all contiguous readable `kcats` `Item`s from `stream_id` in `store` in strict `seq` order.
+pub fn read_stream_items_from_store(store: &GraphStore, stream_id: &str) -> Vec<Item> {
+    let frontier = store.contiguous_readable_seq(stream_id).unwrap_or(0);
+    if frontier == 0 {
+        return Vec::new();
+    }
+    let Ok(evs) = store.read_events(stream_id, 0, frontier) else {
+        return Vec::new();
+    };
+    evs.iter()
+        .filter_map(|ev| stream_event_to_kcats_item(ev).ok())
+        .collect()
+}
+
+/// Reads all contiguous readable `kcats` `Item`s for `stream_id` from the active local `GraphStore`.
+pub fn read_local_stream_items(stream_id: &str) -> Result<Vec<Item>, Error> {
+    with_store(|store| Ok(read_stream_items_from_store(store, stream_id)))
+}
+
 /// `stream-seal`: `( stream_id signing_key_assoc stream_key_or_empty -- head_json_str_or_empty )`
 pub fn stream_seal(
     stream_item: Item,
