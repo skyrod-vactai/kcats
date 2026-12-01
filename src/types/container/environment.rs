@@ -270,7 +270,7 @@ impl Default for Environment {
 /// Returns false if the [Item] is not of the type specified by
 /// [Word] `w`. This allows specs to have their own little type
 /// hierarchy, eg, `integer` is a `number`, `list` is a `sized` etc.
-fn check_type(i: &Item, w: &Word) -> bool {
+pub fn check_type(i: &Item, w: &Word) -> bool {
     //println!("Check {:?} is {:?}", w, i);
     //if *w == *S_DISPENSER {
     //   println!("Dispenser? {:?}", i);
