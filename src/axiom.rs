@@ -511,6 +511,7 @@ lazy_static! {
         ("floor", Box::leak(Box::new(f_stack1(ok1(floor))))),
         ("format", Box::leak(Box::new(f_stack2(format)))),
         ("handle", Box::leak(Box::new(handle))),
+        ("halt", Box::leak(Box::new(halt_pipe))),
         (
             "handoff",
             Box::leak(Box::new(crate::types::container::pipe::channel::handoff)),
@@ -547,6 +548,7 @@ lazy_static! {
         ("parse-utf8", Box::leak(Box::new(f_result(serialize::parse_utf8)))),
         ("pop", Box::leak(Box::new(pop))),
         ("📮", Box::leak(Box::new(put))),
+        ("pipe-info", Box::leak(Box::new(f_stack1(pipe_info)))),
         ("pipe?", Box::leak(Box::new(f_stack1(ok1(is_pipe))))),
         ("quot", Box::leak(Box::new(f_stack2(div)))),
         (
@@ -897,6 +899,7 @@ pub fn is_pipe(i: Item) -> bool {
             | Item::Timer(_)
             | Item::Time
             | Item::Watch(_)
+            | Item::Task(_)
     )
 }
 
@@ -2078,17 +2081,68 @@ pub fn write_blob(env: &mut Environment) -> Result<(), Error> {
 /// Takes an inner environment from the top of the stack, and spawns a
 /// tokio task to evaluate that environment.
 pub fn animate(env: &mut Environment) -> StepResult {
-    let tos = env.pop();
+    let Some(tos) = env.stack.pop_front() else {
+        env.push_err(Error::stack_underflow());
+        return StepResult::Done;
+    };
     let inner_env = Environment::try_derive(tos);
     match inner_env {
         Ok(inner) => {
-            tokio::spawn(async move { eval(inner).await });
+            let task_pipe = crate::types::container::pipe::task::TaskPipe::spawn(inner);
+            env.push(Item::Task(task_pipe));
             StepResult::Done
         }
         Err(e) => {
-            env.push(e);
+            env.push_err(e);
             StepResult::Done
         }
+    }
+}
+
+pub fn halt_pipe(env: &mut Environment) -> StepResult {
+    let Some(tos) = env.stack.pop_front() else {
+        env.push_err(Error::stack_underflow());
+        return StepResult::Done;
+    };
+    match tos {
+        Item::Task(t) => {
+            t.halt();
+            StepResult::Done
+        }
+        other if is_pipe(other.clone()) => {
+            std::mem::drop(other);
+            StepResult::Done
+        }
+        other => {
+            env.push_err(Error::expected(fit!("pipe"), other));
+            StepResult::Done
+        }
+    }
+}
+
+pub fn pipe_info(i: Item) -> ItemResult {
+    use crate::serialize::Display;
+    match i {
+        Item::Task(t) => Ok(t.representation()),
+        Item::Watch(w) => Ok(w.representation()),
+        Item::Handoff(h) => Ok(h.representation()),
+        Item::Timer(t) => Ok(t.representation()),
+        Item::Time => Ok(crate::types::container::pipe::time::representation()),
+        Item::Standard => Ok(crate::types::container::pipe::standard::representation()),
+        Item::StaticFile(f) => {
+            Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+        }
+        Item::Socket(f) => {
+            Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+        }
+        Item::ServerSocket(f) => {
+            Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+        }
+        #[cfg(feature = "database")]
+        Item::StreamIn(s) => Ok(s.representation()),
+        #[cfg(feature = "database")]
+        Item::StreamOut(s) => Ok(s.representation()),
+        other => Err(Error::expected(fit!("pipe"), other)),
     }
 }
 

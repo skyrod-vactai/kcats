@@ -124,6 +124,7 @@ impl From<&Item> for edn_format::Value {
             Item::Timer(t) => edn_format::Value::from(&t.representation()),
             Item::Time => edn_format::Value::from(&time::representation()),
             Item::Watch(w) => (&w.representation()).into(),
+            Item::Task(t) => (&t.representation()).into(),
             #[cfg(feature = "database")]
             Item::StreamIn(s) => (&s.representation()).into(),
             #[cfg(feature = "database")]

@@ -228,6 +228,7 @@ pub fn select(i: Item) -> axiom::ItemResult {
                 Ok(ChannelOp::Receive(Arc::new(t.receiver.unwrap())))
             }
             Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
+            Item::Task(t) => Ok(ChannelOp::Receive(Arc::new(t.receiver.clone()))),
             #[cfg(feature = "database")]
             Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
             i => {

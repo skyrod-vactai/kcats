@@ -266,7 +266,7 @@ internally, to keep track of things like the stack, program, lists etc.
   use crate::types::container::error::{Error, OkItem};
   #[cfg(feature = "database")]
   use crate::types::container::pipe::p2p;
-  use crate::types::container::pipe::{channel, fs, net, platform};
+  use crate::types::container::pipe::{channel, fs, net, platform, task};
   use crate::types::container::program::Program;
   use crate::{fit, list};
   use core::default::Default;
@@ -565,6 +565,8 @@ internally, to keep track of things like the stack, program, lists etc.
       Standard,
       /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
       Watch(Arc<platform::WatchPipe>),
+      /// An animated background kcats task yielding its final Environment upon completion
+      Task(Arc<task::TaskPipe>),
       /// An append-only cryptographic P2P stream sink
       #[cfg(feature = "database")]
       StreamIn(Arc<p2p::StreamIn>),
@@ -602,6 +604,7 @@ internally, to keep track of things like the stack, program, lists etc.
               Item::Standard => write!(f, "Standard"),
               Item::Time => write!(f, "Time"),
               Item::Watch(w) => write!(f, "{:?}", w),
+              Item::Task(t) => write!(f, "{:?}", t),
               #[cfg(feature = "database")]
               Item::StreamIn(s) => write!(f, "{:?}", s),
               #[cfg(feature = "database")]
@@ -724,6 +727,7 @@ internally, to keep track of things like the stack, program, lists etc.
               (Item::Time, Item::Time) => true,
               (Item::Standard, Item::Standard) => true,
               (Item::Watch(w1), Item::Watch(w2)) => Arc::ptr_eq(w1, w2),
+              (Item::Task(t1), Item::Task(t2)) => Arc::ptr_eq(t1, t2),
               #[cfg(feature = "database")]
               (Item::StreamIn(s1), Item::StreamIn(s2)) => Arc::ptr_eq(s1, s2),
               #[cfg(feature = "database")]
@@ -1211,6 +1215,7 @@ internally, to keep track of things like the stack, program, lists etc.
                   Item::Time => time::representation().serialize(serializer),
                   Item::Standard => standard::representation().serialize(serializer),
                   Item::Watch(w) => w.representation().serialize(serializer),
+                  Item::Task(t) => t.representation().serialize(serializer),
                   #[cfg(feature = "database")]
                   Item::StreamIn(s) => s.representation().serialize(serializer),
                   #[cfg(feature = "database")]
@@ -2655,6 +2660,7 @@ internally, to keep track of things like the stack, program, lists etc.
               Item::Standard => Ok(Dispenser::Out(pipe::Out::Standard)),
               Item::Time => Ok(Dispenser::Out(pipe::Out::Time)),
               Item::Watch(w) => Ok(Dispenser::Out(pipe::Out::Watch(w))),
+              Item::Task(t) => Ok(Dispenser::Out(pipe::Out::Task(t))),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
 
@@ -5609,6 +5615,7 @@ internally, to keep track of things like the stack, program, lists etc.
               | Item::Time
               | Item::Timer(_)
               | Item::Watch(_)
+              | Item::Task(_)
               | Item::String(_)
               | Item::Bytes(_)
               | Item::Dictionary(_)
@@ -5659,7 +5666,8 @@ internally, to keep track of things like the stack, program, lists etc.
               | Item::StaticFile(_)
               | Item::Time
               | Item::Timer(_)
-              | Item::Watch(_),
+              | Item::Watch(_)
+              | Item::Task(_),
           ) if *w == *S_PIPE => true,
 
           #[cfg(feature = "database")]
@@ -6657,6 +6665,7 @@ example, in order to read/write to/from disk).
               Item::Timer(t) => edn_format::Value::from(&t.representation()),
               Item::Time => edn_format::Value::from(&time::representation()),
               Item::Watch(w) => (&w.representation()).into(),
+              Item::Task(t) => (&t.representation()).into(),
               #[cfg(feature = "database")]
               Item::StreamIn(s) => (&s.representation()).into(),
               #[cfg(feature = "database")]
@@ -8258,6 +8267,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           ("floor", Box::leak(Box::new(f_stack1(ok1(floor))))),
           ("format", Box::leak(Box::new(f_stack2(format)))),
           ("handle", Box::leak(Box::new(handle))),
+          ("halt", Box::leak(Box::new(halt_pipe))),
           (
               "handoff",
               Box::leak(Box::new(crate::types::container::pipe::channel::handoff)),
@@ -8294,6 +8304,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           ("parse-utf8", Box::leak(Box::new(f_result(serialize::parse_utf8)))),
           ("pop", Box::leak(Box::new(pop))),
           ("📮", Box::leak(Box::new(put))),
+          ("pipe-info", Box::leak(Box::new(f_stack1(pipe_info)))),
           ("pipe?", Box::leak(Box::new(f_stack1(ok1(is_pipe))))),
           ("quot", Box::leak(Box::new(f_stack2(div)))),
           (
@@ -8644,6 +8655,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
               | Item::Timer(_)
               | Item::Time
               | Item::Watch(_)
+              | Item::Task(_)
       )
   }
 
@@ -9825,17 +9837,68 @@ We'll define some words as axioms (not in terms of other words, only defined in 
   /// Takes an inner environment from the top of the stack, and spawns a
   /// tokio task to evaluate that environment.
   pub fn animate(env: &mut Environment) -> StepResult {
-      let tos = env.pop();
+      let Some(tos) = env.stack.pop_front() else {
+          env.push_err(Error::stack_underflow());
+          return StepResult::Done;
+      };
       let inner_env = Environment::try_derive(tos);
       match inner_env {
           Ok(inner) => {
-              tokio::spawn(async move { eval(inner).await });
+              let task_pipe = crate::types::container::pipe::task::TaskPipe::spawn(inner);
+              env.push(Item::Task(task_pipe));
               StepResult::Done
           }
           Err(e) => {
-              env.push(e);
+              env.push_err(e);
               StepResult::Done
           }
+      }
+  }
+
+  pub fn halt_pipe(env: &mut Environment) -> StepResult {
+      let Some(tos) = env.stack.pop_front() else {
+          env.push_err(Error::stack_underflow());
+          return StepResult::Done;
+      };
+      match tos {
+          Item::Task(t) => {
+              t.halt();
+              StepResult::Done
+          }
+          other if is_pipe(other.clone()) => {
+              std::mem::drop(other);
+              StepResult::Done
+          }
+          other => {
+              env.push_err(Error::expected(fit!("pipe"), other));
+              StepResult::Done
+          }
+      }
+  }
+
+  pub fn pipe_info(i: Item) -> ItemResult {
+      use crate::serialize::Display;
+      match i {
+          Item::Task(t) => Ok(t.representation()),
+          Item::Watch(w) => Ok(w.representation()),
+          Item::Handoff(h) => Ok(h.representation()),
+          Item::Timer(t) => Ok(t.representation()),
+          Item::Time => Ok(crate::types::container::pipe::time::representation()),
+          Item::Standard => Ok(crate::types::container::pipe::standard::representation()),
+          Item::StaticFile(f) => {
+              Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+          }
+          Item::Socket(f) => {
+              Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+          }
+          Item::ServerSocket(f) => {
+              Ok(futures::executor::block_on(async move { f.read().await.representation() }))
+          }
+          #[cfg(feature = "database")]
+          Item::StreamIn(s) => Ok(s.representation()),
+          #[cfg(feature = "database")]
+          Item::StreamOut(s) => Ok(s.representation()),
+          other => Err(Error::expected(fit!("pipe"), other)),
       }
   }
 
@@ -11406,6 +11469,7 @@ The basic pipe contracts.
   pub mod net;
   pub mod platform;
   pub mod standard;
+  pub mod task;
   pub mod time;
 
   pub trait FutureTake {
@@ -11464,6 +11528,8 @@ The basic pipe contracts.
       Standard,
       /// A watch-pipe yielding current OS state immediately and awaiting changes thereafter
       Watch(Arc<platform::WatchPipe>),
+      /// An animated background kcats task yielding its final Environment upon completion
+      Task(Arc<task::TaskPipe>),
       /// An append-only cryptographic P2P stream source
       #[cfg(feature = "database")]
       Stream(Arc<p2p::StreamOut>),
@@ -11479,6 +11545,7 @@ The basic pipe contracts.
               (Out::Time, Out::Time) => true,
               (Out::Standard, Out::Standard) => true,
               (Out::Watch(w1), Out::Watch(w2)) => Arc::ptr_eq(w1, w2),
+              (Out::Task(t1), Out::Task(t2)) => Arc::ptr_eq(t1, t2),
               #[cfg(feature = "database")]
               (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
               _ => false,
@@ -11651,6 +11718,10 @@ The basic pipe contracts.
                   let rx = w.receiver.clone();
                   Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
               }
+              Out::Task(t) => {
+                  let rx = t.receiver.clone();
+                  Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+              }
               #[cfg(feature = "database")]
               Out::Stream(s) => {
                   let rx = s.receiver.clone();
@@ -11688,6 +11759,7 @@ The basic pipe contracts.
               Out::Time => time::representation(),
               Out::Standard => standard::representation(),
               Out::Watch(w) => w.representation(),
+              Out::Task(t) => t.representation(),
               #[cfg(feature = "database")]
               Out::Stream(s) => s.representation(),
           }
@@ -11773,6 +11845,7 @@ The basic pipe contracts.
               Out::Standard => Item::Standard,
               Out::Time => Item::Time,
               Out::Watch(w) => Item::Watch(w),
+              Out::Task(t) => Item::Task(t),
               #[cfg(feature = "database")]
               Out::Stream(s) => Item::StreamOut(s),
           }
@@ -11817,6 +11890,7 @@ The basic pipe contracts.
               Item::Standard => Ok(Out::Standard),
               Item::Time => Ok(Out::Time),
               Item::Watch(w) => Ok(Out::Watch(w)),
+              Item::Task(t) => Ok(Out::Task(t)),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(Out::Stream(s)),
               i => Err(Error::expected(fit!("pipe"), i)),
@@ -12183,6 +12257,189 @@ How to interact with the network (TCP/IP sockets)
       .fit()
   }
 #+end_src
+***** Task
+#+begin_src rust :tangle src/types/container/pipe/task.rs :mkdirp yes
+  use crate::axiom::eval;
+  use crate::derivation::*;
+  use crate::fit;
+  use crate::list;
+  use crate::serialize::Emit;
+  use crate::types::container::associative as assoc;
+  use crate::types::container::environment::Environment;
+  use crate::types::Item;
+  use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+  use std::sync::{Arc, Mutex};
+  use std::time::{SystemTime, UNIX_EPOCH};
+  use tokio::task::AbortHandle;
+
+  static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+  pub const STATUS_RUNNING: u8 = 0;
+  pub const STATUS_FINISHED: u8 = 1;
+  pub const STATUS_ERRORED: u8 = 2;
+  pub const STATUS_HALTED: u8 = 3;
+
+  /// Handle pipe for an animated `kcats` background `Environment`.
+  ///
+  /// - `📤` (`take_future`) awaits completion and yields the final `Environment` once
+  ///   (and `🔳` thereafter, or immediately `🔳` if halted).
+  /// - `attend` / `select` can wait on any number of `TaskPipe`s alongside timers and handoffs.
+  /// - Dropping the last `Arc<TaskPipe>` (`🗑️` / `close`) or calling `halt` aborts the underlying
+  ///   Tokio task immediately, cleaning up any pipes/sockets owned exclusively by that task.
+  #[derive(Debug)]
+  pub struct TaskPipe {
+      pub id: u64,
+      pub label: String,
+      pub started_unix_ms: i64,
+      pub status: Arc<AtomicU8>,
+      pub last_error: Arc<Mutex<Option<Item>>>,
+      pub receiver: flume::Receiver<Item>,
+      sender_slot: Arc<Mutex<Option<flume::Sender<Item>>>>,
+      abort_handle: AbortHandle,
+  }
+
+  impl TaskPipe {
+      pub fn spawn(inner: Environment) -> Arc<Self> {
+          let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+          let raw_prog: Item = inner.program.clone().fit();
+          let prog_str = raw_prog.emit().replace('\n', " ");
+          let collapsed = prog_str.split_whitespace().collect::<Vec<_>>().join(" ");
+          let label = if collapsed.chars().count() > 72 {
+              let prefix: String = collapsed.chars().take(71).collect();
+              format!("{}…", prefix)
+          } else if collapsed.is_empty() {
+              "🔳".to_string()
+          } else {
+              collapsed
+          };
+
+          let started_unix_ms = SystemTime::now()
+              .duration_since(UNIX_EPOCH)
+              .map(|d| d.as_millis() as i64)
+              .unwrap_or(0);
+
+          let (tx, rx) = flume::bounded::<Item>(1);
+          let sender_slot = Arc::new(Mutex::new(Some(tx)));
+          let status = Arc::new(AtomicU8::new(STATUS_RUNNING));
+          let last_error = Arc::new(Mutex::new(None));
+
+          let status_bg = Arc::clone(&status);
+          let err_bg = Arc::clone(&last_error);
+          let sender_bg = Arc::clone(&sender_slot);
+
+          let join = tokio::spawn(async move {
+              let finished = eval(inner).await;
+              let top_err = finished.stack.front().and_then(|item| {
+                  if matches!(item, Item::Error(_)) {
+                      Some(item.clone())
+                  } else {
+                      None
+                  }
+              });
+
+              if let Some(err_item) = top_err {
+                  if let Ok(mut g) = err_bg.lock() {
+                      ,*g = Some(err_item);
+                  }
+                  let _ = status_bg.compare_exchange(
+                      STATUS_RUNNING,
+                      STATUS_ERRORED,
+                      Ordering::SeqCst,
+                      Ordering::SeqCst,
+                  );
+              } else {
+                  let _ = status_bg.compare_exchange(
+                      STATUS_RUNNING,
+                      STATUS_FINISHED,
+                      Ordering::SeqCst,
+                      Ordering::SeqCst,
+                  );
+              }
+
+              let tx_opt = sender_bg.lock().ok().and_then(|mut g| g.take());
+              if let Some(tx) = tx_opt {
+                  let _ = tx.send(Item::derive(finished));
+              }
+          });
+
+          Arc::new(Self {
+              id,
+              label,
+              started_unix_ms,
+              status,
+              last_error,
+              receiver: rx,
+              sender_slot,
+              abort_handle: join.abort_handle(),
+          })
+      }
+
+      pub fn halt(&self) -> bool {
+          if let Ok(mut g) = self.sender_slot.lock() {
+              g.take();
+          }
+          self.abort_handle.abort();
+          self.status
+              .compare_exchange(
+                  STATUS_RUNNING,
+                  STATUS_HALTED,
+                  Ordering::SeqCst,
+                  Ordering::SeqCst,
+              )
+              .is_ok()
+      }
+
+      pub fn status_str(&self) -> &'static str {
+          match self.status.load(Ordering::SeqCst) {
+              STATUS_RUNNING => "running",
+              STATUS_FINISHED => "finished",
+              STATUS_ERRORED => "errored",
+              STATUS_HALTED => "halted",
+              _ => "unknown",
+          }
+      }
+
+      pub fn representation(&self) -> Item {
+          let status_item: Item = match self.status.load(Ordering::SeqCst) {
+              STATUS_RUNNING => fit!("running"),
+              STATUS_FINISHED => fit!("finished"),
+              STATUS_ERRORED => fit!("errored"),
+              STATUS_HALTED => fit!("halted"),
+              _ => fit!("unknown"),
+          };
+          let label_item: Item = self.label.clone().fit();
+          let task_word: Item = fit!("task");
+          let id_item: Item = (self.id as i64).fit();
+          let inner_endpoint: Item = list![task_word, id_item].fit();
+          let endpoint_item: Item = list![inner_endpoint].fit();
+
+          let mut pairs: Vec<(assoc::KeyItem, Item)> = vec![
+              (fit!("type"), fit!("pipe")),
+              (fit!("endpoint"), endpoint_item),
+              (fit!("status"), status_item),
+              (fit!("out"), fit!("environment")),
+              (fit!("label"), label_item),
+              (fit!("started"), (self.started_unix_ms).fit()),
+          ];
+          if let Ok(g) = self.last_error.lock() {
+              if let Some(err_item) = g.as_ref() {
+                  pairs.push((fit!("error"), err_item.clone()));
+              }
+          }
+          assoc::Association::derive_iter(pairs).fit()
+      }
+  }
+
+  impl Drop for TaskPipe {
+      fn drop(&mut self) {
+          if let Ok(mut g) = self.sender_slot.lock() {
+              g.take();
+          }
+          self.abort_handle.abort();
+      }
+  }
+
+#+end_src
 ***** Standard in/out
 #+begin_src rust :tangle src/types/container/pipe/standard.rs :mkdirp yes
   use crate::types::container::associative as assoc;
@@ -12460,6 +12717,7 @@ Implement the =handoff= type
                   Ok(ChannelOp::Receive(Arc::new(t.receiver.unwrap())))
               }
               Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
+              Item::Task(t) => Ok(ChannelOp::Receive(Arc::new(t.receiver.clone()))),
               #[cfg(feature = "database")]
               Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
               i => {
