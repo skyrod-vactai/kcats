@@ -384,8 +384,24 @@ pub fn resolve_db_path() -> Result<PathBuf, Error> {
         .ok_or_else(|| db_err("no database path configured (set KCATS_DB or PlatformConfig)"))
 }
 
+static CANONICAL_DB_KEYS: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 pub fn canonical_db_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(guard) = CANONICAL_DB_KEYS.lock() {
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canon) => {
+            if let Ok(mut guard) = CANONICAL_DB_KEYS.lock() {
+                guard.insert(path.to_path_buf(), canon.clone());
+            }
+            canon
+        }
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
@@ -1160,6 +1176,9 @@ pub fn stream_seal(
 
     match head_opt {
         Some(head) => {
+            if let Ok(path) = resolve_db_path() {
+                notify_local_stream(&path, &stream_id);
+            }
             let s = serde_json::to_string(&head).map_err(|e| db_err(e.to_string()))?;
             Ok(s.fit())
         }

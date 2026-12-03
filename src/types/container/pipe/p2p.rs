@@ -159,9 +159,38 @@ struct TrackedStream {
     providing_started: bool,
     want_sync: bool,
     subscribers: HashSet<PeerId>,
+    synced_peers: HashSet<PeerId>,
+    has_local_head: bool,
+    has_missing_chunks: bool,
+    last_dht_query: Option<tokio::time::Instant>,
+    dht_backoff: Duration,
     peer_chunks: HashMap<PeerId, HashSet<u64>>,
     inflight_chunks: HashMap<OutboundRequestId, (String, Vec<u64>)>,
     inflight_indices: HashSet<u64>,
+}
+
+fn send_get_head_dedup(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String)>,
+    peer_id: PeerId,
+    stream_id: String,
+    known_tree_size: u64,
+) {
+    if inflight_heads
+        .values()
+        .any(|(p, s)| *p == peer_id && s == &stream_id)
+    {
+        return;
+    }
+    let req_id = swarm.behaviour_mut().stream_rr.send_request(
+        &peer_id,
+        StreamWireRequest::GetHead {
+            stream_id: stream_id.clone(),
+            known_tree_size,
+            subscribe: true,
+        },
+    );
+    inflight_heads.insert(req_id, (peer_id, stream_id));
 }
 
 pub struct PeerHandle {
@@ -536,9 +565,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         let mut kv_records: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         let mut pending_get_records: HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>> =
             HashMap::new();
+        let mut inflight_heads: HashMap<OutboundRequestId, (PeerId, String)> = HashMap::new();
+        let mut dht_query_streams: HashMap<kad::QueryId, String> = HashMap::new();
+        let mut dial_cooldowns: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
+        let mut relay_connected_at: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
+        let mut last_relay_poll: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
         let mut known_listen_addrs: Vec<Multiaddr> = Vec::new();
         let mut ready_tx_opt = Some(ready_tx);
-        let mut sync_tick = tokio::time::interval(Duration::from_millis(350));
+        let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
         sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let format_addrs = |addrs: &[Multiaddr], pid: PeerId| -> Vec<String> {
@@ -565,14 +599,17 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                     }
                 }
                 _ = sync_tick.tick() => {
-                    // Periodic sync & provider discovery pass for streams still missing chunks or awaiting initial head.
                     let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                    if connected.is_empty() {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
                     let mut queries_to_send: Vec<(PeerId, String, u64)> = Vec::new();
-                    let mut dht_queries: Vec<[u8; 32]> = Vec::new();
+                    let mut dht_queries: Vec<(String, [u8; 32])> = Vec::new();
                     let mut chunk_batches: Vec<(PeerId, String, Vec<u64>)> = Vec::new();
 
                     for (stream_id, st) in tracked.iter_mut() {
-                        if st.shared && st.provide_dht && !st.providing_started && !connected.is_empty() {
+                        if st.shared && st.provide_dht && !st.providing_started {
                             let dht_key = RecordKey::new(&derive_dht_key(stream_id));
                             if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                 st.providing_started = true;
@@ -580,6 +617,25 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         }
 
                         if !st.want_sync {
+                            continue;
+                        }
+
+                        if st.has_local_head && !st.has_missing_chunks {
+                            let unsynced: Vec<PeerId> = connected
+                                .iter()
+                                .copied()
+                                .filter(|pid| !st.synced_peers.contains(pid))
+                                .collect();
+                            if !unsynced.is_empty() {
+                                let local_tree_size = store_actor
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.stream_info(stream_id).ok().map(|i| i.tree_size))
+                                    .unwrap_or(0);
+                                for pid in unsynced {
+                                    queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                                }
+                            }
                             continue;
                         }
 
@@ -592,11 +648,31 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 (0, Vec::new())
                             }
                         };
+                        st.has_local_head = local_tree_size > 0;
+                        st.has_missing_chunks = !missing.is_empty();
 
                         if local_tree_size == 0 || !missing.is_empty() {
-                            dht_queries.push(derive_dht_key(stream_id));
+                            let min_interval = if !missing.is_empty() {
+                                Duration::from_secs(2)
+                            } else {
+                                st.dht_backoff.max(Duration::from_secs(2))
+                            };
+                            let dht_due = st
+                                .last_dht_query
+                                .is_none_or(|t| now.duration_since(t) >= min_interval);
+                            if dht_due {
+                                st.last_dht_query = Some(now);
+                                if missing.is_empty() {
+                                    st.dht_backoff = (min_interval * 2).min(Duration::from_secs(60));
+                                } else {
+                                    st.dht_backoff = Duration::from_secs(2);
+                                }
+                                dht_queries.push((stream_id.clone(), derive_dht_key(stream_id)));
+                            }
                             for &pid in &connected {
-                                queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                                if !st.synced_peers.contains(&pid) {
+                                    queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                                }
                             }
                         }
 
@@ -623,25 +699,33 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
                     for (&hub_pid, _) in &relay_hubs {
                         if connected.contains(&hub_pid) {
-                            swarm
-                                .behaviour_mut()
-                                .stream_rr
-                                .send_request(&hub_pid, StreamWireRequest::GetPeers);
+                            let fast_window = relay_connected_at
+                                .get(&hub_pid)
+                                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3));
+                            let interval = if fast_window {
+                                Duration::from_millis(500)
+                            } else {
+                                Duration::from_secs(5)
+                            };
+                            let due = last_relay_poll
+                                .get(&hub_pid)
+                                .is_none_or(|t| now.duration_since(*t) >= interval);
+                            if due {
+                                last_relay_poll.insert(hub_pid, now);
+                                swarm
+                                    .behaviour_mut()
+                                    .stream_rr
+                                    .send_request(&hub_pid, StreamWireRequest::GetPeers);
+                            }
                         }
                     }
 
-                    for key_bytes in dht_queries {
-                        swarm.behaviour_mut().kad.get_providers(RecordKey::new(&key_bytes));
+                    for (sid, key_bytes) in dht_queries {
+                        let qid = swarm.behaviour_mut().kad.get_providers(RecordKey::new(&key_bytes));
+                        dht_query_streams.insert(qid, sid);
                     }
                     for (pid, sid, kts) in queries_to_send {
-                        swarm.behaviour_mut().stream_rr.send_request(
-                            &pid,
-                            StreamWireRequest::GetHead {
-                                stream_id: sid,
-                                known_tree_size: kts,
-                                subscribe: true,
-                            },
-                        );
+                        send_get_head_dedup(&mut swarm, &mut inflight_heads, pid, sid, kts);
                     }
                     for (pid, sid, batch) in chunk_batches {
                         let req_id = swarm.behaviour_mut().stream_rr.send_request(
@@ -729,44 +813,81 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
-                            let st = tracked.entry(stream_id.clone()).or_default();
-                            st.shared = true;
-                            st.provide_dht = provide_dht;
-                            if provide_dht {
-                                let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
-                                if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
-                                    st.providing_started = true;
+                            let subs_to_push = {
+                                let st = tracked.entry(stream_id.clone()).or_default();
+                                st.shared = true;
+                                st.provide_dht = provide_dht;
+                                if provide_dht {
+                                    let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                                    if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
+                                        st.providing_started = true;
+                                    }
+                                }
+                                if st.subscribers.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    st.subscribers.iter().copied().collect()
+                                }
+                            };
+                            if !subs_to_push.is_empty() {
+                                if let Some(head) = store_actor
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.latest_head(&stream_id).ok().flatten())
+                                {
+                                    for pid in subs_to_push {
+                                        swarm.behaviour_mut().stream_rr.send_request(
+                                            &pid,
+                                            StreamWireRequest::PushHead {
+                                                stream_id: stream_id.clone(),
+                                                head: head.clone(),
+                                                consistency_proof: None,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::WatchStream { stream_id, share, reply } => {
+                            let (local_tree_size, has_missing) = store_actor
+                                .lock()
+                                .ok()
+                                .map(|g| {
+                                    let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                    let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                    (ts, miss)
+                                })
+                                .unwrap_or((0, false));
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                             let st = tracked.entry(stream_id.clone()).or_default();
                             st.want_sync = true;
+                            st.has_local_head = local_tree_size > 0;
+                            st.has_missing_chunks = has_missing;
+                            st.dht_backoff = Duration::from_secs(2);
                             if share {
                                 st.shared = true;
                                 st.provide_dht = true;
                             }
-                            let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                             if st.provide_dht && swarm.behaviour_mut().kad.start_providing(dht_key.clone()).is_ok() {
                                 st.providing_started = true;
                             }
-                            swarm.behaviour_mut().kad.get_providers(dht_key);
+                            if !connected.is_empty() {
+                                st.last_dht_query = Some(tokio::time::Instant::now());
+                                let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
+                                dht_query_streams.insert(qid, stream_id.clone());
+                            } else {
+                                st.last_dht_query = None;
+                            }
 
-                            let local_tree_size = store_actor
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
-                                .unwrap_or(0);
-                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             for pid in connected {
-                                swarm.behaviour_mut().stream_rr.send_request(
-                                    &pid,
-                                    StreamWireRequest::GetHead {
-                                        stream_id: stream_id.clone(),
-                                        known_tree_size: local_tree_size,
-                                        subscribe: true,
-                                    },
+                                send_get_head_dedup(
+                                    &mut swarm,
+                                    &mut inflight_heads,
+                                    pid,
+                                    stream_id.clone(),
+                                    local_tree_size,
                                 );
                             }
                             let _ = reply.send(Ok(()));
@@ -792,22 +913,27 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         PeerCommand::QueryRemoteHeads { stream_id } => {
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
-                            swarm.behaviour_mut().kad.get_providers(dht_key);
+                            let st = tracked.entry(stream_id.clone()).or_default();
+                            st.dht_backoff = Duration::from_secs(2);
+                            if !connected.is_empty() {
+                                st.last_dht_query = Some(tokio::time::Instant::now());
+                                let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
+                                dht_query_streams.insert(qid, stream_id.clone());
+                            }
                             let local_tree_size = store_actor
                                 .lock()
                                 .ok()
                                 .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
                                 .unwrap_or(0);
-                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             for pid in connected {
-                                swarm.behaviour_mut().stream_rr.send_request(
-                                    &pid,
-                                    StreamWireRequest::GetHead {
-                                        stream_id: stream_id.clone(),
-                                        known_tree_size: local_tree_size,
-                                        subscribe: true,
-                                    },
+                                send_get_head_dedup(
+                                    &mut swarm,
+                                    &mut inflight_heads,
+                                    pid,
+                                    stream_id.clone(),
+                                    local_tree_size,
                                 );
                             }
                         }
@@ -833,6 +959,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            let now = tokio::time::Instant::now();
                             let remote_addr = endpoint.get_remote_address().clone();
                             swarm.behaviour_mut().kad.add_address(&peer_id, remote_addr.clone());
 
@@ -859,6 +986,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 );
                             }
                             if relay_hubs.contains_key(&peer_id) {
+                                relay_connected_at.insert(peer_id, now);
+                                last_relay_poll.insert(peer_id, now);
                                 swarm
                                     .behaviour_mut()
                                     .stream_rr
@@ -868,12 +997,17 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             // Start any deferred Kademlia provider announcements and query active streams on newly connected peer!
                             let mut to_query = Vec::new();
                             let mut to_provide = Vec::new();
+                            let mut to_find_providers = Vec::new();
                             for (sid, st) in tracked.iter_mut() {
                                 if st.shared && st.provide_dht && !st.providing_started {
                                     to_provide.push(sid.clone());
                                     st.providing_started = true;
                                 }
                                 if st.want_sync {
+                                    if st.last_dht_query.is_none() {
+                                        st.last_dht_query = Some(now);
+                                        to_find_providers.push(sid.clone());
+                                    }
                                     let kts = store_actor
                                         .lock()
                                         .ok()
@@ -885,15 +1019,27 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             for sid in to_provide {
                                 let _ = swarm.behaviour_mut().kad.start_providing(RecordKey::new(&derive_dht_key(&sid)));
                             }
+                            for sid in to_find_providers {
+                                let qid = swarm.behaviour_mut().kad.get_providers(RecordKey::new(&derive_dht_key(&sid)));
+                                dht_query_streams.insert(qid, sid);
+                            }
                             for (sid, kts) in to_query {
-                                swarm.behaviour_mut().stream_rr.send_request(
-                                    &peer_id,
-                                    StreamWireRequest::GetHead {
-                                        stream_id: sid,
-                                        known_tree_size: kts,
-                                        subscribe: true,
-                                    },
+                                send_get_head_dedup(
+                                    &mut swarm,
+                                    &mut inflight_heads,
+                                    peer_id,
+                                    sid,
+                                    kts,
                                 );
+                            }
+                        }
+                        SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                            relay_connected_at.remove(&peer_id);
+                            last_relay_poll.remove(&peer_id);
+                            for st in tracked.values_mut() {
+                                st.synced_peers.remove(&peer_id);
+                                st.subscribers.remove(&peer_id);
+                                st.peer_chunks.remove(&peer_id);
                             }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
@@ -910,38 +1056,69 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
-                            result: kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })),
+                            id: query_id,
+                            result: kad::QueryResult::GetProviders(res),
+                            step,
                             ..
                         })) => {
-                            for provider in providers {
-                                if provider == local_peer_id {
-                                    continue;
-                                }
-                                if swarm.is_connected(&provider) {
-                                    let wants: Vec<(String, u64)> = tracked
-                                        .iter()
-                                        .filter(|(_, st)| st.want_sync)
-                                        .map(|(sid, _)| {
-                                            let kts = store_actor
-                                                .lock()
-                                                .ok()
-                                                .and_then(|g| g.stream_info(sid).ok().map(|i| i.tree_size))
-                                                .unwrap_or(0);
-                                            (sid.clone(), kts)
-                                        })
-                                        .collect();
-                                    for (sid, kts) in wants {
-                                        swarm.behaviour_mut().stream_rr.send_request(
-                                            &provider,
-                                            StreamWireRequest::GetHead {
-                                                stream_id: sid,
-                                                known_tree_size: kts,
-                                                subscribe: true,
-                                            },
-                                        );
+                            let now = tokio::time::Instant::now();
+                            match res {
+                                Ok(kad::GetProvidersOk::FoundProviders { key, providers }) => {
+                                    let target_sid = dht_query_streams.get(&query_id).cloned().or_else(|| {
+                                        tracked
+                                            .keys()
+                                            .find(|sid| RecordKey::new(&derive_dht_key(sid)) == key)
+                                            .cloned()
+                                    });
+                                    if let Some(sid) = target_sid {
+                                        if let Some((kts, need_query)) = tracked.get(&sid).map(|st| {
+                                            let kts = if st.has_local_head {
+                                                store_actor
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|g| g.stream_info(&sid).ok().map(|i| i.tree_size))
+                                                    .unwrap_or(0)
+                                            } else {
+                                                0
+                                            };
+                                            (kts, st.want_sync)
+                                        }) {
+                                            if need_query {
+                                                for provider in providers {
+                                                    if provider == local_peer_id {
+                                                        continue;
+                                                    }
+                                                    if swarm.is_connected(&provider) {
+                                                        let should_query = tracked.get(&sid).is_some_and(|st| {
+                                                            !st.synced_peers.contains(&provider)
+                                                        });
+                                                        if should_query {
+                                                            send_get_head_dedup(
+                                                                &mut swarm,
+                                                                &mut inflight_heads,
+                                                                provider,
+                                                                sid.clone(),
+                                                                kts,
+                                                            );
+                                                        }
+                                                    } else if dial_cooldowns
+                                                        .get(&provider)
+                                                        .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                                                    {
+                                                        dial_cooldowns.insert(provider, now);
+                                                        let _ = swarm.dial(provider);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
-                                } else {
-                                    let _ = swarm.dial(provider);
+                                    if step.last {
+                                        dht_query_streams.remove(&query_id);
+                                    }
+                                }
+                                Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })
+                                | Err(_) => {
+                                    dht_query_streams.remove(&query_id);
                                 }
                             }
                         }
@@ -954,6 +1131,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &db_path_actor,
                                         &mut tracked,
                                         &mut kv_records,
+                                        &mut inflight_heads,
                                         peer,
                                         request,
                                         channel,
@@ -969,6 +1147,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &relay_hubs,
                                         &mut kv_records,
                                         &mut pending_get_records,
+                                        &mut inflight_heads,
+                                        &mut dial_cooldowns,
                                         peer,
                                         request_id,
                                         response,
@@ -977,6 +1157,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { request_id, .. })) => {
+                            inflight_heads.remove(&request_id);
                             for st in tracked.values_mut() {
                                 if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                                     for idx in indices {
@@ -1009,12 +1190,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_request(
     swarm: &mut Swarm<SubverseBehaviour>,
     store_actor: &Arc<Mutex<GraphStore>>,
     db_path: &PathBuf,
     tracked: &mut HashMap<String, TrackedStream>,
     kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
+    inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String)>,
     peer: PeerId,
     request: StreamWireRequest,
     channel: ResponseChannel<StreamWireResponse>,
@@ -1112,29 +1295,44 @@ fn handle_inbound_request(
                 return;
             }
 
-            let local_tree_size = if let Ok(mut guard) = store_actor.lock() {
-                let local_ts = guard
+            let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                let prev_ts = guard
                     .stream_info(&stream_id)
                     .map(|i| i.tree_size)
                     .unwrap_or(0);
-                if local_ts == 0 || consistency_proof.is_some() {
+                let local_head = guard.latest_head(&stream_id).ok().flatten();
+                let same_head = local_head.as_ref().is_some_and(|lh| {
+                    lh.tree_size == head.tree_size
+                        && lh.root_hash == head.root_hash
+                        && lh.signature == head.signature
+                });
+                if !same_head
+                    && (prev_ts == 0 || consistency_proof.is_some() || head.tree_size == prev_ts)
+                {
                     let _ = guard.verify_and_accept_head(&head, consistency_proof.as_deref());
-                    db::notify_local_stream(db_path, &stream_id);
                 }
-                local_ts
+                let new_ts = guard
+                    .stream_info(&stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
+                let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
+                (prev_ts, new_ts, miss)
             } else {
-                0
+                (0, 0, Vec::new())
             };
 
-            // Request full head + consistency proof + chunk bitfield from pushing peer.
-            swarm.behaviour_mut().stream_rr.send_request(
-                &peer,
-                StreamWireRequest::GetHead {
-                    stream_id,
-                    known_tree_size: local_tree_size,
-                    subscribe: true,
-                },
-            );
+            if let Some(st) = tracked.get_mut(&stream_id) {
+                st.has_local_head = new_ts > 0;
+                st.has_missing_chunks = !missing.is_empty();
+            }
+            if new_ts != prev_ts {
+                db::notify_local_stream(db_path, &stream_id);
+            }
+
+            // Request full head + consistency proof + chunk bitfield from pushing peer only if behind or missing chunks.
+            if head.tree_size > new_ts || !missing.is_empty() {
+                send_get_head_dedup(swarm, inflight_heads, peer, stream_id, new_ts);
+            }
         }
         StreamWireRequest::GetPeers => {
             let peers: Vec<String> = swarm
@@ -1174,6 +1372,8 @@ fn handle_inbound_response(
     relay_hubs: &HashMap<PeerId, Multiaddr>,
     kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
     pending_get_records: &mut HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>>,
+    inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String)>,
+    dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
     peer: PeerId,
     request_id: OutboundRequestId,
     response: StreamWireResponse,
@@ -1185,21 +1385,44 @@ fn handle_inbound_response(
             have_chunks,
             consistency_proof,
         } => {
+            inflight_heads.remove(&request_id);
             let st = tracked.entry(stream_id.clone()).or_default();
+            st.synced_peers.insert(peer);
             let have_set: HashSet<u64> = have_chunks.into_iter().collect();
             st.peer_chunks.insert(peer, have_set.clone());
 
-            let missing = if let Ok(mut guard) = store_actor.lock() {
+            let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                let prev_ts = guard
+                    .stream_info(&stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
                 if let Some(ref remote_head) = head {
-                    let _ =
-                        guard.verify_and_accept_head(remote_head, consistency_proof.as_deref());
+                    let local_head = guard.latest_head(&stream_id).ok().flatten();
+                    let same_head = local_head.as_ref().is_some_and(|lh| {
+                        lh.tree_size == remote_head.tree_size
+                            && lh.root_hash == remote_head.root_hash
+                            && lh.signature == remote_head.signature
+                    });
+                    if !same_head {
+                        let _ =
+                            guard.verify_and_accept_head(remote_head, consistency_proof.as_deref());
+                    }
                 }
-                guard.missing_chunk_indices(&stream_id).unwrap_or_default()
+                let new_ts = guard
+                    .stream_info(&stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
+                let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
+                (prev_ts, new_ts, miss)
             } else {
-                Vec::new()
+                (0, 0, Vec::new())
             };
 
-            db::notify_local_stream(db_path, &stream_id);
+            st.has_local_head = new_ts > 0;
+            st.has_missing_chunks = !missing.is_empty();
+            if new_ts != prev_ts {
+                db::notify_local_stream(db_path, &stream_id);
+            }
 
             let batch: Vec<u64> = missing
                 .into_iter()
@@ -1217,7 +1440,12 @@ fn handle_inbound_response(
                         chunk_indices: batch.clone(),
                     },
                 );
-                st.inflight_chunks.insert(req_id, (stream_id, batch));
+                st.inflight_chunks.insert(req_id, (stream_id.clone(), batch));
+            }
+            if let Some(ref remote_head) = head {
+                if consistency_proof.is_none() && new_ts > 0 && remote_head.tree_size > new_ts {
+                    send_get_head_dedup(swarm, inflight_heads, peer, stream_id, new_ts);
+                }
             }
         }
         StreamWireResponse::Chunks {
@@ -1233,23 +1461,32 @@ fn handle_inbound_response(
                 }
             }
 
-            let mut latest_head_to_forward = None;
-            let remaining_missing = if let Ok(mut guard) = store_actor.lock() {
-                for h in &historical_heads {
-                    let _ = guard.verify_and_accept_head(h, None);
-                }
-                for chunk in &chunks {
-                    let _ = guard.ingest_verified_chunk(chunk, None);
-                }
-                latest_head_to_forward = guard.latest_head(&stream_id).ok().flatten();
-                guard.missing_chunk_indices(&stream_id).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let (new_ts, latest_head_to_forward, remaining_missing) =
+                if let Ok(mut guard) = store_actor.lock() {
+                    for h in &historical_heads {
+                        let _ = guard.verify_and_accept_head(h, None);
+                    }
+                    for chunk in &chunks {
+                        let _ = guard.ingest_verified_chunk(chunk, None);
+                    }
+                    let new_ts = guard
+                        .stream_info(&stream_id)
+                        .map(|i| i.tree_size)
+                        .unwrap_or(0);
+                    let latest = guard.latest_head(&stream_id).ok().flatten();
+                    let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
+                    (new_ts, latest, miss)
+                } else {
+                    (0, None, Vec::new())
+                };
 
-            db::notify_local_stream(db_path, &stream_id);
+            if !chunks.is_empty() {
+                db::notify_local_stream(db_path, &stream_id);
+            }
 
             if let Some(st) = tracked.get_mut(&stream_id) {
+                st.has_local_head = new_ts > 0;
+                st.has_missing_chunks = !remaining_missing.is_empty();
                 if st.shared && st.provide_dht && !st.providing_started {
                     let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                     if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
@@ -1297,6 +1534,7 @@ fn handle_inbound_response(
             }
         }
         StreamWireResponse::Peers { peers } => {
+            let now = tokio::time::Instant::now();
             if let Some(hub_base) = relay_hubs.get(&peer) {
                 for p_str in peers {
                     let Ok(other_pid) = p_str.parse::<PeerId>() else {
@@ -1305,7 +1543,12 @@ fn handle_inbound_response(
                     if other_pid == local_peer_id || other_pid == peer {
                         continue;
                     }
-                    if !swarm.is_connected(&other_pid) {
+                    if !swarm.is_connected(&other_pid)
+                        && dial_cooldowns
+                            .get(&other_pid)
+                            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                    {
+                        dial_cooldowns.insert(other_pid, now);
                         let mut circuit = hub_base.clone();
                         circuit.push(Protocol::P2p(peer));
                         circuit.push(Protocol::P2pCircuit);
@@ -1329,7 +1572,20 @@ fn handle_inbound_response(
                 }
             }
         }
-        StreamWireResponse::Ack | StreamWireResponse::Error(_) => {
+        StreamWireResponse::Ack => {
+            inflight_heads.remove(&request_id);
+            for st in tracked.values_mut() {
+                if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        st.inflight_indices.remove(&idx);
+                    }
+                }
+            }
+        }
+        StreamWireResponse::Error(_) => {
+            if let Some((req_peer, sid)) = inflight_heads.remove(&request_id) {
+                tracked.entry(sid).or_default().synced_peers.insert(req_peer);
+            }
             for st in tracked.values_mut() {
                 if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                     for idx in indices {
@@ -2080,6 +2336,7 @@ pub fn stream_open(
             };
             peer.share_stream(stream_id.clone(), true).await?;
             if let Some(h) = tail_head {
+                db::notify_local_stream(&peer.db_path, &stream_id);
                 peer.notify_local_head(stream_id.clone(), h);
             }
             let pipe = Arc::new(StreamIn {
@@ -2259,6 +2516,7 @@ pub fn stream_open(
                         .await?;
                 }
                 if let Some(h) = tail_head {
+                    db::notify_local_stream(&peer.db_path, existing_id);
                     peer.notify_local_head(existing_id.clone(), h);
                 }
                 return Ok(Item::StreamIn(Arc::new(StreamIn {
@@ -2591,7 +2849,9 @@ pub fn stream_watch(
                 if tx.is_disconnected() {
                     return;
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(300), watch_rx.changed()).await;
+                if watch_rx.changed().await.is_err() {
+                    return;
+                }
             }
         });
 
@@ -3024,6 +3284,7 @@ pub fn root_create(
         };
         peer.share_stream(stream_id.clone(), true).await?;
         if let Some(h) = tail_head {
+            db::notify_local_stream(&peer.db_path, &stream_id);
             peer.notify_local_head(stream_id.clone(), h);
         }
         let root_meta = peer
