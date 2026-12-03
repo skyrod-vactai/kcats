@@ -133,6 +133,8 @@ impl TopicChannel {
 pub struct PlatformStateHub {
     network: Mutex<TopicChannel>,
     power: Mutex<TopicChannel>,
+    latest_net: Mutex<NetworkSnapshot>,
+    latest_pow: Mutex<PowerSnapshot>,
 }
 
 impl std::fmt::Debug for PlatformStateHub {
@@ -152,7 +154,17 @@ impl PlatformStateHub {
         Self {
             network: Mutex::new(TopicChannel::new(initial_net.to_item())),
             power: Mutex::new(TopicChannel::new(initial_power.to_item())),
+            latest_net: Mutex::new(initial_net),
+            latest_pow: Mutex::new(initial_power),
         }
+    }
+
+    pub fn latest_network(&self) -> NetworkSnapshot {
+        self.latest_net.lock().unwrap().clone()
+    }
+
+    pub fn latest_power(&self) -> PowerSnapshot {
+        self.latest_pow.lock().unwrap().clone()
     }
 
     pub fn watch_network(&self) -> Arc<WatchPipe> {
@@ -164,10 +176,12 @@ impl PlatformStateHub {
     }
 
     pub fn update_network(&self, snapshot: NetworkSnapshot) {
+        *self.latest_net.lock().unwrap() = snapshot.clone();
         self.network.lock().unwrap().publish(snapshot.to_item());
     }
 
     pub fn update_power(&self, snapshot: PowerSnapshot) {
+        *self.latest_pow.lock().unwrap() = snapshot.clone();
         self.power.lock().unwrap().publish(snapshot.to_item());
     }
 

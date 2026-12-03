@@ -14307,7 +14307,9 @@ Implement the =handoff= type
   use crate::{fit, list};
 
   use super::db;
+  use super::platform::{NetworkSnapshot, PowerSnapshot};
   use super::FutureTake;
+  use crate::config::PlatformConfig;
 
   use futures::StreamExt;
   use graph_store::crypto::{
@@ -14319,6 +14321,7 @@ Implement the =handoff= type
   use graph_store::store::VerifiedChunk;
   use graph_store::GraphStore;
 
+  use libp2p::core::transport::ListenerId;
   use libp2p::kad::store::MemoryStore;
   use libp2p::kad::{self, Mode as KadMode, RecordKey};
   use libp2p::multiaddr::Protocol;
@@ -14329,15 +14332,268 @@ Implement the =handoff= type
   use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm};
 
   use once_cell::sync::Lazy;
+  use rand::seq::SliceRandom;
   use serde::{Deserialize, Serialize};
+  use sha2::{Digest, Sha256};
   use std::collections::{HashMap, HashSet};
-  use std::path::PathBuf;
+  use std::net::IpAddr;
+  use std::path::{Path, PathBuf};
   use std::pin::Pin;
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
   use tokio::sync::{mpsc, oneshot};
   use tokio::task::JoinHandle;
+
+  const RELAY_RENDEZVOUS_KEY: &[u8] = b"/subverse/relay/v2";
+  const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
+  const MAX_GET_PEERS_SAMPLE: usize = 16;
+  const MAX_PEER_BOOK_ENTRIES: usize = 512;
+
+  fn relay_rendezvous_record_key() -> RecordKey {
+      let digest: [u8; 32] = Sha256::digest(RELAY_RENDEZVOUS_KEY).into();
+      RecordKey::new(&digest)
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum RelayServerMode {
+      Always,
+      Never,
+      Auto,
+  }
+
+  #[derive(Debug, Clone)]
+  pub struct PeerRuntimeInfo {
+      pub peer_id: String,
+      pub listen_addrs: Vec<String>,
+      pub external_addrs: Vec<String>,
+      pub connected_peers: Vec<String>,
+      pub nat_status: String,
+      pub relay_role: String,
+      pub known_peer_count: usize,
+  }
+
+  #[derive(Debug, Clone)]
+  struct PeerBookEntry {
+      addrs: Vec<Multiaddr>,
+      is_relay: bool,
+      last_seen: tokio::time::Instant,
+      last_dial_attempt: Option<tokio::time::Instant>,
+      fail_count: u32,
+      net_group: Option<String>,
+  }
+
+  #[derive(Debug, Clone, Serialize, Deserialize)]
+  struct PersistedPeerEntry {
+      peer_id: String,
+      addrs: Vec<String>,
+      is_relay: bool,
+  }
+
+  fn multiaddr_ip(ma: &Multiaddr) -> Option<IpAddr> {
+      ma.iter().find_map(|p| match p {
+          Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+          Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+          _ => None,
+      })
+  }
+
+  fn is_global_ipv6_multiaddr(ma: &Multiaddr) -> bool {
+      match multiaddr_ip(ma) {
+          Some(IpAddr::V6(ip)) => {
+              !ip.is_loopback()
+                  && !ip.is_unspecified()
+                  && !ip.is_multicast()
+                  && (ip.segments()[0] & 0xe000) == 0x2000
+          }
+          _ => false,
+      }
+  }
+
+  fn multiaddr_net_group(ma: &Multiaddr) -> Option<String> {
+      match multiaddr_ip(ma) {
+          Some(IpAddr::V4(ip)) => {
+              let o = ip.octets();
+              Some(format!("v4:{}.{}", o[0], o[1]))
+          }
+          Some(IpAddr::V6(ip)) => {
+              let s = ip.segments();
+              Some(format!("v6:{:x}:{:x}:{:x}", s[0], s[1], s[2]))
+          }
+          None => None,
+      }
+  }
+
+  fn evaluate_volunteer_relay(
+      mode: RelayServerMode,
+      nat_status: &autonat::NatStatus,
+      listen_addrs: &[Multiaddr],
+      net: &NetworkSnapshot,
+      pow: &PowerSnapshot,
+  ) -> bool {
+      match mode {
+          RelayServerMode::Always => true,
+          RelayServerMode::Never => false,
+          RelayServerMode::Auto => {
+              let reachable = matches!(nat_status, autonat::NatStatus::Public(_))
+                  || (!matches!(nat_status, autonat::NatStatus::Private)
+                      && listen_addrs.iter().any(is_global_ipv6_multiaddr));
+              let unmetered = net.online && !net.metered && !net.saver;
+              let ac_power =
+                  !pow.saver && (pow.charging || pow.level.is_none() || pow.source == "ac");
+              reachable && unmetered && ac_power
+          }
+      }
+  }
+
+  fn compute_peer_budgets(
+      net: &NetworkSnapshot,
+      pow: &PowerSnapshot,
+      relay_active: bool,
+  ) -> (usize, usize) {
+      if net.metered || net.saver || pow.saver {
+          (3, 12)
+      } else if relay_active {
+          (8, 64)
+      } else {
+          (8, 32)
+      }
+  }
+
+  fn build_relay_server_behaviour(peer_id: PeerId, dedicated: bool) -> relay::Behaviour {
+      let mut rcfg = relay::Config::default();
+      if dedicated {
+          rcfg.max_reservations = 128;
+          rcfg.max_circuits = 256;
+          rcfg.max_circuit_bytes = 64 * 1024 * 1024;
+          rcfg.max_circuit_duration = Duration::from_secs(3600);
+      } else {
+          rcfg.max_reservations = 16;
+          rcfg.max_circuits = 32;
+          rcfg.max_circuit_bytes = 16 * 1024 * 1024;
+          rcfg.max_circuit_duration = Duration::from_secs(900);
+      }
+      relay::Behaviour::new(peer_id, rcfg)
+  }
+
+  fn peer_cache_path(db_path: &Path) -> Option<PathBuf> {
+      let s = db_path.to_string_lossy();
+      if s.is_empty() || s == ":memory:" || s.starts_with('{') {
+          return None;
+      }
+      Some(PathBuf::from(format!("{s}.peers.json")))
+  }
+
+  fn load_persisted_peer_book(db_path: &Path) -> Vec<PersistedPeerEntry> {
+      let Some(path) = peer_cache_path(db_path) else {
+          return Vec::new();
+      };
+      let Ok(raw) = std::fs::read_to_string(path) else {
+          return Vec::new();
+      };
+      serde_json::from_str(&raw).unwrap_or_default()
+  }
+
+  fn save_persisted_peer_book(db_path: &Path, book: &HashMap<PeerId, PeerBookEntry>) {
+      let Some(path) = peer_cache_path(db_path) else {
+          return;
+      };
+      let mut entries: Vec<(&PeerId, &PeerBookEntry)> = book.iter().collect();
+      entries.sort_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen));
+      let persisted: Vec<PersistedPeerEntry> = entries
+          .into_iter()
+          .take(64)
+          .filter_map(|(pid, e)| {
+              let addrs: Vec<String> = e
+                  .addrs
+                  .iter()
+                  .filter(|a| {
+                      !matches!(
+                          multiaddr_ip(a),
+                          Some(IpAddr::V4(ip)) if ip.is_loopback()
+                      ) && !matches!(
+                          multiaddr_ip(a),
+                          Some(IpAddr::V6(ip)) if ip.is_loopback()
+                      )
+                  })
+                  .take(4)
+                  .map(|a| a.to_string())
+                  .collect();
+              if addrs.is_empty() {
+                  None
+              } else {
+                  Some(PersistedPeerEntry {
+                      peer_id: pid.to_string(),
+                      addrs,
+                      is_relay: e.is_relay,
+                  })
+              }
+          })
+          .collect();
+      if let Ok(json) = serde_json::to_string(&persisted) {
+          let _ = std::fs::write(path, json);
+      }
+  }
+
+  fn upsert_peer_book(
+      book: &mut HashMap<PeerId, PeerBookEntry>,
+      peer_id: PeerId,
+      addrs: impl IntoIterator<Item = Multiaddr>,
+      is_relay: Option<bool>,
+      now: tokio::time::Instant,
+  ) {
+      if book.len() >= MAX_PEER_BOOK_ENTRIES && !book.contains_key(&peer_id) {
+          if let Some(oldest) = book
+              .iter()
+              .filter(|(_, e)| !e.is_relay)
+              .min_by_key(|(_, e)| e.last_seen)
+              .map(|(p, _)| *p)
+          {
+              book.remove(&oldest);
+          }
+      }
+      let entry = book.entry(peer_id).or_insert_with(|| PeerBookEntry {
+          addrs: Vec::new(),
+          is_relay: false,
+          last_seen: now,
+          last_dial_attempt: None,
+          fail_count: 0,
+          net_group: None,
+      });
+      entry.last_seen = now;
+      if let Some(r) = is_relay {
+          entry.is_relay = r;
+      }
+      for a in addrs {
+          if entry.net_group.is_none() {
+              entry.net_group = multiaddr_net_group(&a);
+          }
+          if !entry.addrs.contains(&a) && entry.addrs.len() < 8 {
+              entry.addrs.push(a);
+          }
+      }
+  }
+
+  fn current_platform_snapshots() -> (NetworkSnapshot, PowerSnapshot) {
+      if let Ok(cfg) = PlatformConfig::get() {
+          (cfg.state_hub.latest_network(), cfg.state_hub.latest_power())
+      } else {
+          (
+              NetworkSnapshot {
+                  online: true,
+                  metered: false,
+                  saver: false,
+                  kind: Some("wired".to_string()),
+              },
+              PowerSnapshot {
+                  source: "ac".to_string(),
+                  level: None,
+                  charging: true,
+                  saver: false,
+              },
+          )
+      }
+  }
 
   fn p2p_err(msg: impl AsRef<str>) -> Error {
       Error::create(list!("p2p"), msg.as_ref(), Option::<Item>::None)
@@ -14412,7 +14668,9 @@ Implement the =handoff= type
 
   enum PeerCommand {
       GetStatus(oneshot::Sender<(PeerId, Vec<String>)>),
+      GetRuntimeInfo(oneshot::Sender<PeerRuntimeInfo>),
       GetPeers(oneshot::Sender<Vec<String>>),
+      RefreshNetwork(oneshot::Sender<Result<(), String>>),
       Connect {
           addr: Multiaddr,
           reply: oneshot::Sender<Result<(), String>>,
@@ -14609,35 +14867,58 @@ Implement the =handoff= type
           .ok_or_else(|| p2p_err(format!("peer handle {hid} is no longer active")))
   }
 
-  #[derive(Default)]
   struct PeerStartConfig {
       listen_addrs: Vec<Multiaddr>,
+      listen_explicit: bool,
       bootstrap_addrs: Vec<Multiaddr>,
       relay_addrs: Vec<Multiaddr>,
       enable_mdns: bool,
-      enable_relay_server: bool,
+      relay_server_mode: RelayServerMode,
       ephemeral: bool,
       db_path: Option<PathBuf>,
       schemas: Vec<PathBuf>,
   }
 
+  impl Default for PeerStartConfig {
+      fn default() -> Self {
+          Self {
+              listen_addrs: Vec::new(),
+              listen_explicit: false,
+              bootstrap_addrs: Vec::new(),
+              relay_addrs: Vec::new(),
+              enable_mdns: false,
+              relay_server_mode: RelayServerMode::Never,
+              ephemeral: false,
+              db_path: None,
+              schemas: Vec::new(),
+          }
+      }
+  }
+
+  fn default_dual_stack_listen_addrs() -> Vec<Multiaddr> {
+      vec![
+          "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+          "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
+          "/ip6/::/tcp/0".parse().unwrap(),
+          "/ip6/::/udp/0/quic-v1".parse().unwrap(),
+      ]
+  }
+
   fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
       let mut cfg = PeerStartConfig {
           listen_addrs: Vec::new(),
+          listen_explicit: false,
           bootstrap_addrs: Vec::new(),
           relay_addrs: Vec::new(),
           enable_mdns: true,
-          enable_relay_server: false,
+          relay_server_mode: RelayServerMode::Auto,
           ephemeral: false,
           db_path: None,
           schemas: Vec::new(),
       };
 
       if !axiom::is_truthy(&item) {
-          cfg.listen_addrs = vec![
-              "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
-              "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
-          ];
+          cfg.listen_addrs = default_dual_stack_listen_addrs();
           return Ok(cfg);
       }
 
@@ -14647,12 +14928,30 @@ Implement the =handoff= type
       }
       if cfg.ephemeral {
           cfg.enable_mdns = false;
+          cfg.relay_server_mode = RelayServerMode::Never;
       }
       if let Some(mdns_val) = a.get(&fit!("mdns")) {
           cfg.enable_mdns = axiom::is_truthy(&mdns_val);
       }
       if let Some(rs_val) = a.get(&fit!("relay-server")) {
-          cfg.enable_relay_server = axiom::is_truthy(&rs_val);
+          if let Ok(s) = String::try_derive(rs_val.clone()) {
+              cfg.relay_server_mode = match s.as_str() {
+                  "auto" => RelayServerMode::Auto,
+                  "always" | "true" | "on" | "✅" => RelayServerMode::Always,
+                  "never" | "false" | "off" | "🔳" => RelayServerMode::Never,
+                  _ => {
+                      if axiom::is_truthy(&rs_val) {
+                          RelayServerMode::Always
+                      } else {
+                          RelayServerMode::Never
+                      }
+                  }
+              };
+          } else if axiom::is_truthy(&rs_val) {
+              cfg.relay_server_mode = RelayServerMode::Always;
+          } else {
+              cfg.relay_server_mode = RelayServerMode::Never;
+          }
       }
       if let Some(db_val) = a.get(&fit!("db")) {
           if axiom::is_truthy(&db_val) {
@@ -14662,6 +14961,7 @@ Implement the =handoff= type
       }
       if let Some(listen_val) = a.get(&fit!("listen")) {
           if axiom::is_truthy(&listen_val) {
+              cfg.listen_explicit = true;
               let list = coll::List::try_derive(listen_val)?;
               for elem in list {
                   let s: String = elem.try_fit()?;
@@ -14672,10 +14972,7 @@ Implement the =handoff= type
               }
           }
       } else if !cfg.ephemeral {
-          cfg.listen_addrs = vec![
-              "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
-              "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
-          ];
+          cfg.listen_addrs = default_dual_stack_listen_addrs();
       } else {
           cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
       }
@@ -14819,7 +15116,8 @@ Implement the =handoff= type
       let id_keys = identity::Keypair::generate_ed25519();
       let local_peer_id = id_keys.public().to_peer_id();
       let enable_mdns = cfg.enable_mdns;
-      let enable_relay_server = cfg.enable_relay_server;
+      let relay_server_mode = cfg.relay_server_mode;
+      let initial_relay_active = relay_server_mode == RelayServerMode::Always;
       let ephemeral = cfg.ephemeral;
 
       let mut swarm: Swarm<SubverseBehaviour> = libp2p::SwarmBuilder::with_existing_identity(id_keys)
@@ -14850,11 +15148,8 @@ Implement the =handoff= type
                   None
               };
 
-              let relay_server_opt = if enable_relay_server {
-                  let mut rcfg = relay::Config::default();
-                  rcfg.max_circuit_bytes = 64 * 1024 * 1024;
-                  rcfg.max_circuit_duration = Duration::from_secs(3600);
-                  Some(relay::Behaviour::new(peer_id, rcfg))
+              let relay_server_opt = if initial_relay_active {
+                  Some(build_relay_server_behaviour(peer_id, true))
               } else {
                   None
               };
@@ -14887,12 +15182,22 @@ Implement the =handoff= type
           .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
           .build();
 
-      let expected_listeners = cfg.listen_addrs.len();
-      for addr in &cfg.listen_addrs {
-          swarm
-              .listen_on(addr.clone())
-              .map_err(|e| p2p_err(format!("listen_on({addr}) failed: {e}")))?;
+      let base_listen_addrs = cfg.listen_addrs.clone();
+      let mut active_base_listeners: Vec<ListenerId> = Vec::new();
+      for addr in &base_listen_addrs {
+          match swarm.listen_on(addr.clone()) {
+              Ok(lid) => active_base_listeners.push(lid),
+              Err(e) => {
+                  if cfg.listen_explicit {
+                      return Err(p2p_err(format!("listen_on({addr}) failed: {e}")));
+                  }
+              }
+          }
       }
+      if active_base_listeners.is_empty() && !base_listen_addrs.is_empty() {
+          return Err(p2p_err("failed to bind any default listen address"));
+      }
+      let expected_listeners = active_base_listeners.len();
 
       for boot_raw in &cfg.bootstrap_addrs {
           let boot = match resolve_dns_multiaddr(boot_raw.clone()).await {
@@ -14947,9 +15252,43 @@ Implement the =handoff= type
           let mut relay_connected_at: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
           let mut last_relay_poll: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
           let mut known_listen_addrs: Vec<Multiaddr> = Vec::new();
+          let mut confirmed_external_addrs: Vec<Multiaddr> = Vec::new();
+          let mut peer_book: HashMap<PeerId, PeerBookEntry> = HashMap::new();
+          let mut last_activity: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
+          let mut current_nat_status = autonat::NatStatus::Unknown;
+          let mut relay_active = initial_relay_active;
+          let mut kad_bootstrapped = false;
+          let relay_key = relay_rendezvous_record_key();
+          let mut last_relay_announce: Option<tokio::time::Instant> = None;
+          let mut last_relay_discovery: Option<tokio::time::Instant> = None;
+          let mut last_kad_walk: Option<tokio::time::Instant> = None;
+          let mut last_peer_sample: Option<tokio::time::Instant> = None;
+          let mut last_policy_eval: Option<tokio::time::Instant> = None;
+          let mut last_book_save: Option<tokio::time::Instant> = None;
           let mut ready_tx_opt = Some(ready_tx);
           let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
           sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+          // Seed PeerBook from persisted cache (if non-ephemeral)
+          if !ephemeral {
+              let boot_now = tokio::time::Instant::now();
+              for entry in load_persisted_peer_book(&db_path_actor) {
+                  if let Ok(pid) = entry.peer_id.parse::<PeerId>() {
+                      if pid == local_peer_id {
+                          continue;
+                      }
+                      let parsed: Vec<Multiaddr> = entry
+                          .addrs
+                          .iter()
+                          .filter_map(|s| s.parse::<Multiaddr>().ok())
+                          .collect();
+                      for a in &parsed {
+                          swarm.behaviour_mut().kad.add_address(&pid, a.clone());
+                      }
+                      upsert_peer_book(&mut peer_book, pid, parsed, Some(entry.is_relay), boot_now);
+                  }
+              }
+          }
 
           let format_addrs = |addrs: &[Multiaddr], pid: PeerId| -> Vec<String> {
               addrs
@@ -14975,11 +15314,151 @@ Implement the =handoff= type
                       }
                   }
                   _ = sync_tick.tick() => {
+                      let now = tokio::time::Instant::now();
                       let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+
+                      // Periodic volunteer relay policy + peer budget evaluation (every 5s)
+                      let (net_snap, pow_snap) = current_platform_snapshots();
+                      if last_policy_eval.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
+                          last_policy_eval = Some(now);
+                          let desired_relay = evaluate_volunteer_relay(
+                              relay_server_mode,
+                              &current_nat_status,
+                              &known_listen_addrs,
+                              &net_snap,
+                              &pow_snap,
+                          );
+                          if desired_relay != relay_active {
+                              relay_active = desired_relay;
+                              if relay_active {
+                                  let dedicated = relay_server_mode == RelayServerMode::Always;
+                                  swarm.behaviour_mut().relay_server = Toggle::from(Some(
+                                      build_relay_server_behaviour(local_peer_id, dedicated),
+                                  ));
+                                  for a in &known_listen_addrs {
+                                      if dedicated || is_global_ipv6_multiaddr(a) {
+                                          swarm.add_external_address(a.clone());
+                                      }
+                                  }
+                                  if !connected.is_empty() {
+                                      let _ = swarm.behaviour_mut().kad.start_providing(relay_key.clone());
+                                      last_relay_announce = Some(now);
+                                  }
+                              } else {
+                                  swarm.behaviour_mut().relay_server = Toggle::from(None);
+                                  swarm.behaviour_mut().kad.stop_providing(&relay_key);
+                                  last_relay_announce = None;
+                              }
+                          }
+                      }
+
+                      // Persist peer book every 60s when non-ephemeral
+                      if !ephemeral
+                          && !peer_book.is_empty()
+                          && last_book_save.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+                      {
+                          last_book_save = Some(now);
+                          save_persisted_peer_book(&db_path_actor, &peer_book);
+                      }
+
                       if connected.is_empty() {
                           continue;
                       }
-                      let now = tokio::time::Instant::now();
+
+                      // Periodic volunteer relay DHT announcement refresh (every 10m)
+                      if relay_active
+                          && last_relay_announce.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(600))
+                      {
+                          let _ = swarm.behaviour_mut().kad.start_providing(relay_key.clone());
+                          last_relay_announce = Some(now);
+                      }
+
+                      // Periodic Kademlia random walk to keep routing table populated at 1000+ nodes
+                      let walk_interval = if peer_book.len() < 12 {
+                          Duration::from_secs(30)
+                      } else {
+                          Duration::from_secs(300)
+                      };
+                      if last_kad_walk.is_none_or(|t| now.duration_since(t) >= walk_interval) {
+                          last_kad_walk = Some(now);
+                          swarm.behaviour_mut().kad.get_closest_peers(PeerId::random());
+                      }
+
+                      // Discover volunteer relays via DHT when we are not a relay and have < 2 hubs
+                      if !relay_active
+                          && relay_hubs.len() < 2
+                          && last_relay_discovery.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+                      {
+                          last_relay_discovery = Some(now);
+                          swarm.behaviour_mut().kad.get_providers(relay_key.clone());
+                      }
+
+                      // Adaptive Bitcoin-style random outbound sampling + graceful eviction (every 15s)
+                      let (target_outbound, max_peers) = compute_peer_budgets(&net_snap, &pow_snap, relay_active);
+                      if last_peer_sample.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15)) {
+                          last_peer_sample = Some(now);
+                          if connected.len() < target_outbound && !peer_book.is_empty() {
+                              let connected_set: HashSet<PeerId> = connected.iter().copied().collect();
+                              let active_groups: HashSet<String> = connected
+                                  .iter()
+                                  .filter_map(|p| peer_book.get(p).and_then(|e| e.net_group.clone()))
+                                  .collect();
+                              let mut diverse_cands: Vec<(PeerId, Multiaddr)> = Vec::new();
+                              let mut other_cands: Vec<(PeerId, Multiaddr)> = Vec::new();
+                              for (&pid, entry) in &peer_book {
+                                  if pid == local_peer_id || connected_set.contains(&pid) {
+                                      continue;
+                                  }
+                                  let backoff_secs = 10u64 << entry.fail_count.min(5);
+                                  if entry
+                                      .last_dial_attempt
+                                      .is_some_and(|t| now.duration_since(t) < Duration::from_secs(backoff_secs))
+                                  {
+                                      continue;
+                                  }
+                                  if let Some(addr) = entry.addrs.first().cloned() {
+                                      let is_diverse = entry
+                                          .net_group
+                                          .as_ref()
+                                          .is_none_or(|g| !active_groups.contains(g));
+                                      if is_diverse {
+                                          diverse_cands.push((pid, addr));
+                                      } else {
+                                          other_cands.push((pid, addr));
+                                      }
+                                  }
+                              }
+                              let mut rng = rand::thread_rng();
+                              diverse_cands.shuffle(&mut rng);
+                              other_cands.shuffle(&mut rng);
+                              let need = target_outbound.saturating_sub(connected.len());
+                              for (pid, addr) in diverse_cands.into_iter().chain(other_cands).take(need) {
+                                  if let Some(e) = peer_book.get_mut(&pid) {
+                                      e.last_dial_attempt = Some(now);
+                                  }
+                                  dial_cooldowns.insert(pid, now);
+                                  let _ = swarm.dial(addr);
+                              }
+                          } else if connected.len() > max_peers {
+                              let protected: HashSet<PeerId> = relay_hubs
+                                  .keys()
+                                  .copied()
+                                  .chain(tracked.values().flat_map(|st| st.subscribers.iter().copied()))
+                                  .collect();
+                              let mut evictable: Vec<(PeerId, tokio::time::Instant)> = connected
+                                  .iter()
+                                  .copied()
+                                  .filter(|p| !protected.contains(p))
+                                  .map(|p| (p, last_activity.get(&p).copied().unwrap_or(now)))
+                                  .collect();
+                              evictable.sort_by_key(|(_, ts)| *ts);
+                              let excess = connected.len().saturating_sub(max_peers);
+                              for (pid, _) in evictable.into_iter().take(excess) {
+                                  let _ = swarm.disconnect_peer_id(pid);
+                              }
+                          }
+                      }
+
                       let mut queries_to_send: Vec<(PeerId, String, u64)> = Vec::new();
                       let mut dht_queries: Vec<(String, [u8; 32])> = Vec::new();
                       let mut chunk_batches: Vec<(PeerId, String, Vec<u64>)> = Vec::new();
@@ -15122,12 +15601,73 @@ Implement the =handoff= type
                           PeerCommand::GetStatus(reply) => {
                               let _ = reply.send((local_peer_id, format_addrs(&known_listen_addrs, local_peer_id)));
                           }
+                          PeerCommand::GetRuntimeInfo(reply) => {
+                              let nat_status = match &current_nat_status {
+                                  autonat::NatStatus::Public(_) => "public".to_string(),
+                                  autonat::NatStatus::Private => "private".to_string(),
+                                  autonat::NatStatus::Unknown => {
+                                      if known_listen_addrs.iter().any(is_global_ipv6_multiaddr) {
+                                          "ipv6".to_string()
+                                      } else {
+                                          "unknown".to_string()
+                                      }
+                                  }
+                              };
+                              let relay_role = if relay_active {
+                                  if relay_server_mode == RelayServerMode::Always {
+                                      "dedicated".to_string()
+                                  } else {
+                                      "volunteering".to_string()
+                                  }
+                              } else {
+                                  "client".to_string()
+                              };
+                              let connected_peers: Vec<String> = swarm
+                                  .connected_peers()
+                                  .map(|p| p.to_string())
+                                  .collect();
+                              let _ = reply.send(PeerRuntimeInfo {
+                                  peer_id: local_peer_id.to_string(),
+                                  listen_addrs: format_addrs(&known_listen_addrs, local_peer_id),
+                                  external_addrs: format_addrs(&confirmed_external_addrs, local_peer_id),
+                                  connected_peers,
+                                  nat_status,
+                                  relay_role,
+                                  known_peer_count: peer_book.len(),
+                              });
+                          }
                           PeerCommand::GetPeers(reply) => {
                               let peers: Vec<String> = swarm
                                   .connected_peers()
                                   .map(|p| p.to_string())
                                   .collect();
                               let _ = reply.send(peers);
+                          }
+                          PeerCommand::RefreshNetwork(reply) => {
+                              // Drop old base listeners and re-bind so libp2p re-enumerates OS interfaces (Wi-Fi <-> cellular)
+                              for lid in active_base_listeners.drain(..) {
+                                  let _ = swarm.remove_listener(lid);
+                              }
+                              known_listen_addrs.retain(|a| a.iter().any(|p| matches!(p, Protocol::P2pCircuit)));
+                              for addr in &base_listen_addrs {
+                                  if let Ok(lid) = swarm.listen_on(addr.clone()) {
+                                      active_base_listeners.push(lid);
+                                  }
+                              }
+                              // Force re-evaluation of volunteer relay policy on next tick
+                              last_policy_eval = None;
+                              // Re-dial any disconnected relay hubs or pending relay addresses
+                              for (&hub_pid, base_addr) in &relay_hubs {
+                                  if !swarm.is_connected(&hub_pid) {
+                                      let mut full = base_addr.clone();
+                                      full.push(Protocol::P2p(hub_pid));
+                                      let _ = swarm.dial(full);
+                                  }
+                              }
+                              for pending in &pending_relay_addrs {
+                                  let _ = swarm.dial(pending.clone());
+                              }
+                              let _ = reply.send(Ok(()));
                           }
                           PeerCommand::Connect { addr, reply } => {
                               if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&addr) {
@@ -15322,7 +15862,10 @@ Implement the =handoff= type
                   event = swarm.select_next_some() => {
                       match event {
                           SwarmEvent::NewListenAddr { address, .. } => {
-                              if enable_relay_server {
+                              if relay_active
+                                  && (relay_server_mode == RelayServerMode::Always
+                                      || is_global_ipv6_multiaddr(&address))
+                              {
                                   swarm.add_external_address(address.clone());
                               }
                               if !known_listen_addrs.contains(&address) {
@@ -15334,21 +15877,63 @@ Implement the =handoff= type
                                   }
                               }
                           }
+                          SwarmEvent::ExpiredListenAddr { address, .. } => {
+                              known_listen_addrs.retain(|a| a != &address);
+                          }
+                          SwarmEvent::ExternalAddrConfirmed { address } => {
+                              if !confirmed_external_addrs.contains(&address) {
+                                  confirmed_external_addrs.push(address);
+                              }
+                          }
+                          SwarmEvent::ExternalAddrExpired { address } => {
+                              confirmed_external_addrs.retain(|a| a != &address);
+                          }
+                          SwarmEvent::OutgoingConnectionError { peer_id: Some(pid), .. } => {
+                              if let Some(e) = peer_book.get_mut(&pid) {
+                                  e.fail_count = e.fail_count.saturating_add(1);
+                                  e.last_dial_attempt = Some(tokio::time::Instant::now());
+                              }
+                          }
                           SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                               let now = tokio::time::Instant::now();
                               let remote_addr = endpoint.get_remote_address().clone();
                               swarm.behaviour_mut().kad.add_address(&peer_id, remote_addr.clone());
+                              last_activity.insert(peer_id, now);
 
                               let mut clean_remote = remote_addr.clone();
                               if matches!(clean_remote.iter().last(), Some(Protocol::P2p(_))) {
                                   clean_remote.pop();
                               }
-                              if pending_relay_addrs.remove(&clean_remote) {
+                              let is_known_hub = pending_relay_addrs.remove(&clean_remote);
+                              if is_known_hub {
                                   relay_hubs.insert(peer_id, clean_remote.clone());
                                   let mut circuit = clean_remote.clone();
                                   circuit.push(Protocol::P2p(peer_id));
                                   circuit.push(Protocol::P2pCircuit);
                                   let _ = swarm.listen_on(circuit);
+                              }
+                              upsert_peer_book(
+                                  &mut peer_book,
+                                  peer_id,
+                                  std::iter::once(clean_remote.clone()),
+                                  if is_known_hub || relay_hubs.contains_key(&peer_id) {
+                                      Some(true)
+                                  } else {
+                                      None
+                                  },
+                                  now,
+                              );
+                              if let Some(e) = peer_book.get_mut(&peer_id) {
+                                  e.fail_count = 0;
+                              }
+
+                              if !kad_bootstrapped {
+                                  let _ = swarm.behaviour_mut().kad.bootstrap();
+                                  kad_bootstrapped = true;
+                              }
+                              if relay_active && last_relay_announce.is_none() {
+                                  let _ = swarm.behaviour_mut().kad.start_providing(relay_key.clone());
+                                  last_relay_announce = Some(now);
                               }
 
                               // Replicate locally published KV records to newly connected peer so relays/peers stay synced!
@@ -15419,17 +16004,74 @@ Implement the =handoff= type
                               }
                           }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
+                              let now = tokio::time::Instant::now();
+                              let supports_relay_hop = info
+                                  .protocols
+                                  .iter()
+                                  .any(|p| p.as_ref() == RELAY_HOP_PROTOCOL);
+                              let mut addrs_for_book: Vec<Multiaddr> = Vec::new();
                               for addr in info.listen_addrs {
-                                  swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                                  swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                                  addrs_for_book.push(addr);
+                              }
+                              upsert_peer_book(
+                                  &mut peer_book,
+                                  peer_id,
+                                  addrs_for_book.clone(),
+                                  Some(supports_relay_hop),
+                                  now,
+                              );
+                              // If this peer volunteers as a relay and we need a relay hub, reserve a circuit!
+                              if supports_relay_hop
+                                  && !relay_active
+                                  && !relay_hubs.contains_key(&peer_id)
+                                  && relay_hubs.len() < 2
+                              {
+                                  if let Some(base) = addrs_for_book
+                                      .iter()
+                                      .find(|a| is_global_ipv6_multiaddr(a))
+                                      .or_else(|| addrs_for_book.first())
+                                      .cloned()
+                                  {
+                                      relay_hubs.insert(peer_id, base.clone());
+                                      let mut circuit = base;
+                                      if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
+                                          circuit.push(Protocol::P2p(peer_id));
+                                      }
+                                      circuit.push(Protocol::P2pCircuit);
+                                      let _ = swarm.listen_on(circuit);
+                                  }
                               }
                           }
+                          SwarmEvent::Behaviour(SubverseBehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
+                              current_nat_status = new;
+                              last_policy_eval = None;
+                          }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+                              let now = tokio::time::Instant::now();
                               for (peer_id, addr) in list {
                                   swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                                  upsert_peer_book(
+                                      &mut peer_book,
+                                      peer_id,
+                                      std::iter::once(addr.clone()),
+                                      None,
+                                      now,
+                                  );
                                   if !swarm.is_connected(&peer_id) {
                                       let _ = swarm.dial(addr);
                                   }
                               }
+                          }
+                          SwarmEvent::Behaviour(SubverseBehaviourEvent::Kad(kad::Event::RoutingUpdated { peer, addresses, .. })) => {
+                              let now = tokio::time::Instant::now();
+                              upsert_peer_book(
+                                  &mut peer_book,
+                                  peer,
+                                  addresses.iter().cloned(),
+                                  None,
+                                  now,
+                              );
                           }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                               id: query_id,
@@ -15440,6 +16082,31 @@ Implement the =handoff= type
                               let now = tokio::time::Instant::now();
                               match res {
                                   Ok(kad::GetProvidersOk::FoundProviders { key, providers }) => {
+                                      if key == relay_key {
+                                          for provider in providers {
+                                              if provider == local_peer_id {
+                                                  continue;
+                                              }
+                                              upsert_peer_book(
+                                                  &mut peer_book,
+                                                  provider,
+                                                  std::iter::empty(),
+                                                  Some(true),
+                                                  now,
+                                              );
+                                              if !relay_active
+                                                  && relay_hubs.len() < 2
+                                                  && !swarm.is_connected(&provider)
+                                                  && dial_cooldowns
+                                                      .get(&provider)
+                                                      .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                                              {
+                                                  dial_cooldowns.insert(provider, now);
+                                                  let _ = swarm.dial(provider);
+                                              }
+                                          }
+                                          continue;
+                                      }
                                       let target_sid = dht_query_streams.get(&query_id).cloned().or_else(|| {
                                           tracked
                                               .keys()
@@ -15711,11 +16378,16 @@ Implement the =handoff= type
               }
           }
           StreamWireRequest::GetPeers => {
-              let peers: Vec<String> = swarm
+              let mut peers: Vec<String> = swarm
                   .connected_peers()
                   .filter(|&&p| p != peer)
                   .map(|p| p.to_string())
                   .collect();
+              if peers.len() > MAX_GET_PEERS_SAMPLE {
+                  let mut rng = rand::thread_rng();
+                  peers.shuffle(&mut rng);
+                  peers.truncate(MAX_GET_PEERS_SAMPLE);
+              }
               let _ = swarm
                   .behaviour_mut()
                   .stream_rr
@@ -15911,28 +16583,37 @@ Implement the =handoff= type
           }
           StreamWireResponse::Peers { peers } => {
               let now = tokio::time::Instant::now();
+              let (net_snap, pow_snap) = current_platform_snapshots();
+              let (target_outbound, max_peers) = compute_peer_budgets(&net_snap, &pow_snap, false);
+              let current_connected = swarm.connected_peers().count();
+              let mut dial_budget = target_outbound.max(4).saturating_sub(current_connected).min(max_peers.saturating_sub(current_connected));
               if let Some(hub_base) = relay_hubs.get(&peer) {
-                  for p_str in peers {
+                  let mut shuffled = peers;
+                  let mut rng = rand::thread_rng();
+                  shuffled.shuffle(&mut rng);
+                  for p_str in shuffled {
                       let Ok(other_pid) = p_str.parse::<PeerId>() else {
                           continue;
                       };
                       if other_pid == local_peer_id || other_pid == peer {
                           continue;
                       }
-                      if !swarm.is_connected(&other_pid)
+                      let mut circuit = hub_base.clone();
+                      circuit.push(Protocol::P2p(peer));
+                      circuit.push(Protocol::P2pCircuit);
+                      circuit.push(Protocol::P2p(other_pid));
+                      swarm
+                          .behaviour_mut()
+                          .kad
+                          .add_address(&other_pid, circuit.clone());
+                      if dial_budget > 0
+                          && !swarm.is_connected(&other_pid)
                           && dial_cooldowns
                               .get(&other_pid)
                               .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
                       {
                           dial_cooldowns.insert(other_pid, now);
-                          let mut circuit = hub_base.clone();
-                          circuit.push(Protocol::P2p(peer));
-                          circuit.push(Protocol::P2pCircuit);
-                          circuit.push(Protocol::P2p(other_pid));
-                          swarm
-                              .behaviour_mut()
-                              .kad
-                              .add_address(&other_pid, circuit.clone());
+                          dial_budget -= 1;
                           let _ = swarm.dial(circuit);
                       }
                   }
@@ -16483,14 +17164,12 @@ Implement the =handoff= type
               return Ok(existing.to_assoc());
           }
           let cfg = PeerStartConfig {
-              listen_addrs: vec![
-                  "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
-                  "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
-              ],
+              listen_addrs: default_dual_stack_listen_addrs(),
+              listen_explicit: false,
               bootstrap_addrs: Vec::new(),
               relay_addrs: Vec::new(),
               enable_mdns: true,
-              enable_relay_server: false,
+              relay_server_mode: RelayServerMode::Auto,
               ephemeral: false,
               db_path: Some(db_path),
               schemas: Vec::new(),
@@ -16585,6 +17264,42 @@ Implement the =handoff= type
               .map_err(|_| p2p_err("peer actor dropped reply"))?;
           let out: coll::List = peers.into_iter().map(Item::derive).collect();
           Ok(out.fit())
+      }))
+  }
+
+  /// Query live runtime networking status (listen addrs, external addrs, connected peers, NAT, relay role, known peers).
+  pub fn peer_runtime_info(peer_item: Item) -> types::Sometime<'static, Result<PeerRuntimeInfo, Error>> {
+      let handle = match lookup_peer_handle(&peer_item) {
+          Ok(h) => h,
+          Err(e) => return types::Sometime::Now(Err(e)),
+      };
+      types::Sometime::Future(Box::pin(async move {
+          let (tx, rx) = oneshot::channel();
+          handle
+              .cmd_tx
+              .send(PeerCommand::GetRuntimeInfo(tx))
+              .map_err(|_| p2p_err("peer actor stopped"))?;
+          rx.await
+              .map_err(|_| p2p_err("peer actor dropped reply"))
+      }))
+  }
+
+  /// Notify the peer actor that the OS network changed (e.g., Wi-Fi <-> cellular) so it re-binds listeners and re-dials relays.
+  pub fn peer_refresh_network(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult> {
+      let handle = match lookup_peer_handle(&peer_item) {
+          Ok(h) => h,
+          Err(e) => return types::Sometime::Now(Err(e)),
+      };
+      types::Sometime::Future(Box::pin(async move {
+          let (tx, rx) = oneshot::channel();
+          handle
+              .cmd_tx
+              .send(PeerCommand::RefreshNetwork(tx))
+              .map_err(|_| p2p_err("peer actor stopped"))?;
+          rx.await
+              .map_err(|_| p2p_err("peer actor dropped reply"))?
+              .map_err(p2p_err)?;
+          Ok(fit!("✅"))
       }))
   }
 
@@ -18117,6 +18832,199 @@ Implement the =handoff= type
           }
           Ok(fit!("✅"))
       }))
+  }
+
+  #[cfg(test)]
+  mod p2p_mesh_tests {
+      use super::*;
+      use std::future::IntoFuture;
+
+      #[test]
+      fn volunteer_relay_policy_enforces_ac_unmetered_and_reachability() {
+          let public_v6: Vec<Multiaddr> = vec!["/ip6/2804:14c:87d0:51b5::100/tcp/41017".parse().unwrap()];
+          let local_v6: Vec<Multiaddr> = vec![
+              "/ip6/::1/tcp/41017".parse().unwrap(),
+              "/ip6/fe80::1/tcp/41017".parse().unwrap(),
+              "/ip6/fd00::1/tcp/41017".parse().unwrap(),
+          ];
+          let unmetered = NetworkSnapshot {
+              online: true,
+              metered: false,
+              saver: false,
+              kind: Some("wifi".to_string()),
+          };
+          let metered = NetworkSnapshot {
+              online: true,
+              metered: true,
+              saver: false,
+              kind: Some("cellular".to_string()),
+          };
+          let ac_desktop = PowerSnapshot {
+              source: "ac".to_string(),
+              level: None,
+              charging: false,
+              saver: false,
+          };
+          let phone_charging = PowerSnapshot {
+              source: "ac".to_string(),
+              level: Some(45),
+              charging: true,
+              saver: false,
+          };
+          let phone_battery = PowerSnapshot {
+              source: "battery".to_string(),
+              level: Some(95),
+              charging: false,
+              saver: false,
+          };
+
+          // Eligible: global IPv6 + unmetered + AC/charging
+          assert!(evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Unknown,
+              &public_v6,
+              &unmetered,
+              &ac_desktop
+          ));
+          assert!(evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Unknown,
+              &public_v6,
+              &unmetered,
+              &phone_charging
+          ));
+          // Not eligible on battery (even at 95%)
+          assert!(!evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Unknown,
+              &public_v6,
+              &unmetered,
+              &phone_battery
+          ));
+          // Not eligible on metered cellular
+          assert!(!evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Unknown,
+              &public_v6,
+              &metered,
+              &phone_charging
+          ));
+          // Not eligible if only link-local / ULA / loopback IPv6 and AutoNAT Unknown
+          assert!(!evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Unknown,
+              &local_v6,
+              &unmetered,
+              &ac_desktop
+          ));
+          // Eligible if AutoNAT confirms Public even without global IPv6
+          assert!(evaluate_volunteer_relay(
+              RelayServerMode::Auto,
+              &autonat::NatStatus::Public("/ip4/1.2.3.4/tcp/41017".parse().unwrap()),
+              &local_v6,
+              &unmetered,
+              &ac_desktop
+          ));
+          // Explicit Always / Never overrides
+          assert!(evaluate_volunteer_relay(
+              RelayServerMode::Always,
+              &autonat::NatStatus::Private,
+              &local_v6,
+              &metered,
+              &phone_battery
+          ));
+          assert!(!evaluate_volunteer_relay(
+              RelayServerMode::Never,
+              &autonat::NatStatus::Public("/ip4/1.2.3.4/tcp/41017".parse().unwrap()),
+              &public_v6,
+              &unmetered,
+              &ac_desktop
+          ));
+      }
+
+      #[test]
+      fn peer_refresh_network_rebinds_and_updates_runtime_info() {
+          let rt = tokio::runtime::Runtime::new().unwrap();
+          rt.block_on(async {
+              let listen_list: coll::List =
+                  vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()].into_iter().collect();
+              let cfg = assoc::Association::derive_iter([
+                  (fit!("listen"), listen_list.fit()),
+                  (fit!("mdns"), false.fit()),
+                  (fit!("db"), ":memory:".to_string().fit()),
+              ])
+              .fit();
+              let peer = peer_start(cfg).into_future().await.expect("peer_start");
+              let info1 = peer_runtime_info(peer.clone())
+                  .into_future()
+                  .await
+                  .expect("info1");
+              assert!(!info1.listen_addrs.is_empty());
+              assert_eq!(info1.relay_role, "client");
+
+              let _ = peer_refresh_network(peer.clone())
+                  .into_future()
+                  .await
+                  .expect("refresh");
+              tokio::time::sleep(Duration::from_millis(250)).await;
+
+              let info2 = peer_runtime_info(peer.clone())
+                  .into_future()
+                  .await
+                  .expect("info2");
+              assert!(!info2.listen_addrs.is_empty());
+              assert_ne!(
+                  info1.listen_addrs, info2.listen_addrs,
+                  "ephemeral port should rebind after RefreshNetwork"
+              );
+          });
+      }
+
+      #[test]
+      fn sparse_mesh_discovers_peers_and_relay_role() {
+          let rt = tokio::runtime::Runtime::new().unwrap();
+          rt.block_on(async {
+              let mk_peer = |relay_always: bool| {
+                  let listen_list: coll::List =
+                      vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()].into_iter().collect();
+                  assoc::Association::derive_iter([
+                      (fit!("listen"), listen_list.fit()),
+                      (fit!("mdns"), false.fit()),
+                      (fit!("relay-server"), relay_always.fit()),
+                      (fit!("db"), ":memory:".to_string().fit()),
+                  ])
+                  .fit()
+              };
+
+              let hub = peer_start(mk_peer(true)).into_future().await.expect("hub");
+              let hub_info = peer_runtime_info(hub.clone()).into_future().await.expect("hub_info");
+              assert_eq!(hub_info.relay_role, "dedicated");
+              let hub_addr = hub_info.listen_addrs[0].clone();
+
+              let mut clients = Vec::new();
+              for _ in 0..4 {
+                  let c = peer_start(mk_peer(false)).into_future().await.expect("client");
+                  let _ = peer_relay(c.clone(), hub_addr.clone().fit()).into_future().await.expect("relay");
+                  clients.push(c);
+              }
+
+              tokio::time::sleep(Duration::from_millis(1500)).await;
+
+              let c0_info = peer_runtime_info(clients[0].clone())
+                  .into_future()
+                  .await
+                  .expect("c0_info");
+              assert!(
+                  c0_info.known_peer_count >= 1,
+                  "peer_book should track discovered peers, got {}",
+                  c0_info.known_peer_count
+              );
+              assert!(
+                  !c0_info.connected_peers.is_empty(),
+                  "client should be connected to hub/peers"
+              );
+          });
+      }
   }
 
 #+end_src
