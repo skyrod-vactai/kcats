@@ -433,6 +433,76 @@ fn extract_peer_id_from_multiaddr(addr: &Multiaddr) -> Option<(PeerId, Multiaddr
     }
 }
 
+async fn resolve_dns_multiaddr(addr: Multiaddr) -> Result<Multiaddr, Error> {
+    let has_dns = addr.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)
+        )
+    });
+    if !has_dns {
+        return Ok(addr);
+    }
+
+    let port = addr
+        .iter()
+        .find_map(|p| match p {
+            Protocol::Tcp(p) | Protocol::Udp(p) => Some(p),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let mut resolved = Multiaddr::empty();
+    for proto in addr.into_iter() {
+        match proto {
+            Protocol::Dns6(host) => {
+                let addrs = tokio::net::lookup_host((host.as_ref(), port))
+                    .await
+                    .map_err(|e| p2p_err(format!("dns6 lookup failed for '{host}': {e}")))?;
+                let ip6 = addrs
+                    .filter_map(|sa| match sa {
+                        std::net::SocketAddr::V6(v6) => Some(*v6.ip()),
+                        _ => None,
+                    })
+                    .next()
+                    .ok_or_else(|| {
+                        p2p_err(format!("dns6 lookup for '{host}' returned no IPv6 addresses"))
+                    })?;
+                resolved.push(Protocol::Ip6(ip6));
+            }
+            Protocol::Dns4(host) => {
+                let addrs = tokio::net::lookup_host((host.as_ref(), port))
+                    .await
+                    .map_err(|e| p2p_err(format!("dns4 lookup failed for '{host}': {e}")))?;
+                let ip4 = addrs
+                    .filter_map(|sa| match sa {
+                        std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+                        _ => None,
+                    })
+                    .next()
+                    .ok_or_else(|| {
+                        p2p_err(format!("dns4 lookup for '{host}' returned no IPv4 addresses"))
+                    })?;
+                resolved.push(Protocol::Ip4(ip4));
+            }
+            Protocol::Dns(host) => {
+                let addrs = tokio::net::lookup_host((host.as_ref(), port))
+                    .await
+                    .map_err(|e| p2p_err(format!("dns lookup failed for '{host}': {e}")))?;
+                let sa = addrs.into_iter().next().ok_or_else(|| {
+                    p2p_err(format!("dns lookup for '{host}' returned no addresses"))
+                })?;
+                match sa {
+                    std::net::SocketAddr::V4(v4) => resolved.push(Protocol::Ip4(*v4.ip())),
+                    std::net::SocketAddr::V6(v6) => resolved.push(Protocol::Ip6(*v6.ip())),
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
+}
+
 async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error> {
     let db_path = match cfg.db_path {
         Some(p) => p,
@@ -526,19 +596,27 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
             .map_err(|e| p2p_err(format!("listen_on({addr}) failed: {e}")))?;
     }
 
-    for boot in &cfg.bootstrap_addrs {
-        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(boot) {
+    for boot_raw in &cfg.bootstrap_addrs {
+        let boot = match resolve_dns_multiaddr(boot_raw.clone()).await {
+            Ok(ma) => ma,
+            Err(_) => continue,
+        };
+        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&boot) {
             if !base_addr.is_empty() {
                 swarm.behaviour_mut().kad.add_address(&pid, base_addr);
             }
         }
-        let _ = swarm.dial(boot.clone());
+        let _ = swarm.dial(boot);
     }
 
     let mut initial_relay_hubs: HashMap<PeerId, Multiaddr> = HashMap::new();
     let mut initial_pending_relays: HashSet<Multiaddr> = HashSet::new();
-    for relay_ma in &cfg.relay_addrs {
-        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(relay_ma) {
+    for relay_raw in &cfg.relay_addrs {
+        let relay_ma = match resolve_dns_multiaddr(relay_raw.clone()).await {
+            Ok(ma) => ma,
+            Err(_) => continue,
+        };
+        if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&relay_ma) {
             if !base_addr.is_empty() {
                 swarm.behaviour_mut().kad.add_address(&pid, base_addr.clone());
                 initial_relay_hubs.insert(pid, base_addr);
@@ -548,7 +626,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
             let _ = swarm.listen_on(circuit);
         } else {
             initial_pending_relays.insert(relay_ma.clone());
-            let _ = swarm.dial(relay_ma.clone());
+            let _ = swarm.dial(relay_ma);
         }
     }
 
@@ -2144,6 +2222,7 @@ pub fn peer_connect(peer_item: Item, addr_item: Item) -> types::Sometime<'static
     };
 
     types::Sometime::Future(Box::pin(async move {
+        let addr = resolve_dns_multiaddr(addr).await?;
         let (tx, rx) = oneshot::channel();
         handle
             .cmd_tx
@@ -2177,6 +2256,7 @@ pub fn peer_relay(
     };
 
     types::Sometime::Future(Box::pin(async move {
+        let addr = resolve_dns_multiaddr(addr).await?;
         let (tx, rx) = oneshot::channel();
         handle
             .cmd_tx
