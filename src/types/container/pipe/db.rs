@@ -656,6 +656,7 @@ pub fn graph_query(constraints_item: Item, returns_item: Item) -> axiom::ItemRes
         trust_scope: scope_spec.map(|s| TrustScope {
             self_root_address: s.self_root_address,
             contacts_stream_id: s.contacts_stream_id,
+            extra_contacts_streams: s.extra_contacts_streams,
             extra_trusted_streams: s.extra_trusted_streams,
             max_hops: s.max_hops,
         }),

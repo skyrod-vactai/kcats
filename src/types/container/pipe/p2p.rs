@@ -427,6 +427,37 @@ struct TrackedStream {
     inflight_indices: HashSet<u64>,
 }
 
+struct PendingKvGet {
+    reply: oneshot::Sender<Option<Vec<u8>>>,
+    pending_reqs: HashSet<OutboundRequestId>,
+    fallback: Option<Vec<u8>>,
+}
+
+fn finish_failed_kv_req(
+    pending_get_records: &mut HashMap<Vec<u8>, Vec<PendingKvGet>>,
+    key_filter: Option<&[u8]>,
+    req_id: OutboundRequestId,
+) {
+    pending_get_records.retain(|k, waiters| {
+        if let Some(target) = key_filter {
+            if k.as_slice() != target {
+                return true;
+            }
+        }
+        let mut idx = 0;
+        while idx < waiters.len() {
+            waiters[idx].pending_reqs.remove(&req_id);
+            if waiters[idx].pending_reqs.is_empty() {
+                let done = waiters.swap_remove(idx);
+                let _ = done.reply.send(done.fallback);
+            } else {
+                idx += 1;
+            }
+        }
+        !waiters.is_empty()
+    });
+}
+
 fn send_get_head_dedup(
     swarm: &mut Swarm<SubverseBehaviour>,
     inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String)>,
@@ -946,8 +977,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
         let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
         let mut kv_records: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        let mut pending_get_records: HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>> =
-            HashMap::new();
+        let mut pending_get_records: HashMap<Vec<u8>, Vec<PendingKvGet>> = HashMap::new();
         let mut inflight_heads: HashMap<OutboundRequestId, (PeerId, String)> = HashMap::new();
         let mut dht_query_streams: HashMap<kad::QueryId, String> = HashMap::new();
         let mut dial_cooldowns: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
@@ -1413,21 +1443,24 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let _ = reply.send(());
                         }
                         PeerCommand::GetRecord { key, reply } => {
-                            if let Some(local_val) = kv_records.get(&key) {
-                                let _ = reply.send(Some(local_val.clone()));
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            let local_val = kv_records.get(&key).cloned();
+                            if connected.is_empty() {
+                                let _ = reply.send(local_val);
                             } else {
-                                let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
-                                if connected.is_empty() {
-                                    let _ = reply.send(None);
-                                } else {
-                                    pending_get_records.entry(key.clone()).or_default().push(reply);
-                                    for pid in connected {
-                                        swarm.behaviour_mut().stream_rr.send_request(
-                                            &pid,
-                                            StreamWireRequest::GetRecord { key: key.clone() },
-                                        );
-                                    }
+                                let mut pending_reqs = HashSet::with_capacity(connected.len());
+                                for pid in connected {
+                                    let rid = swarm.behaviour_mut().stream_rr.send_request(
+                                        &pid,
+                                        StreamWireRequest::GetRecord { key: key.clone() },
+                                    );
+                                    pending_reqs.insert(rid);
                                 }
+                                pending_get_records.entry(key).or_default().push(PendingKvGet {
+                                    reply,
+                                    pending_reqs,
+                                    fallback: local_val,
+                                });
                             }
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
@@ -1638,16 +1671,6 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 last_relay_announce = Some(now);
                             }
 
-                            // Replicate locally published KV records to newly connected peer so relays/peers stay synced!
-                            for (k, v) in &kv_records {
-                                swarm.behaviour_mut().stream_rr.send_request(
-                                    &peer_id,
-                                    StreamWireRequest::PutRecord {
-                                        key: k.clone(),
-                                        value: v.clone(),
-                                    },
-                                );
-                            }
                             if relay_hubs.contains_key(&peer_id) {
                                 relay_connected_at.insert(peer_id, now);
                                 last_relay_poll.insert(peer_id, now);
@@ -1903,6 +1926,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { request_id, .. })) => {
                             inflight_heads.remove(&request_id);
+                            finish_failed_kv_req(&mut pending_get_records, None, request_id);
                             for st in tracked.values_mut() {
                                 if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                                     for idx in indices {
@@ -2121,7 +2145,7 @@ fn handle_inbound_response(
     local_peer_id: PeerId,
     relay_hubs: &HashMap<PeerId, Multiaddr>,
     kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
-    pending_get_records: &mut HashMap<Vec<u8>, Vec<oneshot::Sender<Option<Vec<u8>>>>>,
+    pending_get_records: &mut HashMap<Vec<u8>, Vec<PendingKvGet>>,
     inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String)>,
     dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
     peer: PeerId,
@@ -2325,10 +2349,12 @@ fn handle_inbound_response(
             if let Some(val) = value {
                 kv_records.insert(key.clone(), val.clone());
                 if let Some(waiters) = pending_get_records.remove(&key) {
-                    for tx in waiters {
-                        let _ = tx.send(Some(val.clone()));
+                    for w in waiters {
+                        let _ = w.reply.send(Some(val.clone()));
                     }
                 }
+            } else {
+                finish_failed_kv_req(pending_get_records, Some(&key), request_id);
             }
         }
         StreamWireResponse::Ack => {
@@ -3676,9 +3702,11 @@ struct ChildRef {
     label: String,
     is_dh: bool,
     child_lock_edn: Option<String>,
+    child_inner_lock: Option<([u8; 32], String)>,
     inner_root_lock: Option<([u8; 32], String)>,
     top_lock: Option<([u8; 32], String)>,
     del_proof_edn: Option<String>,
+    parent_hash: Option<[u8; 32]>,
 }
 
 fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
@@ -3693,9 +3721,11 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                 label: String::new(),
                 is_dh: false,
                 child_lock_edn: None,
+                child_inner_lock: None,
                 inner_root_lock: None,
                 top_lock: None,
                 del_proof_edn: None,
+                parent_hash: None,
             })
         }
         Item::String(s) => {
@@ -3706,9 +3736,11 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                 label: String::new(),
                 is_dh: false,
                 child_lock_edn: None,
+                child_inner_lock: None,
                 inner_root_lock: None,
                 top_lock: None,
                 del_proof_edn: None,
+                parent_hash: None,
             })
         }
         other => {
@@ -3783,7 +3815,33 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                 _ => None,
             };
 
+            let child_inner_lock =
+                match (a.get(&fit!("child-inner-hash")), a.get(&fit!("child-inner-lock"))) {
+                    (Some(hv), Some(lv)) if axiom::is_truthy(&hv) && axiom::is_truthy(&lv) => {
+                        Bytes::try_derive(hv)
+                            .ok()
+                            .and_then(|b| (*b).try_into().ok())
+                            .map(|arr| (arr, lv.emit()))
+                    }
+                    _ => None,
+                };
+
             let del_proof_edn = a.get(&fit!("del-proof")).map(|v| v.emit());
+
+            let parent_hash: Option<[u8; 32]> = match a.get(&fit!("parent-hash")) {
+                Some(v) if axiom::is_truthy(&v) => match v {
+                    Item::Bytes(b) => Some(
+                        (*b).clone()
+                            .try_into()
+                            .map_err(|_| p2p_err("parent-hash must be 32 bytes"))?,
+                    ),
+                    Item::String(s) => {
+                        Some(graph_store::decode_digest_32(s.as_str()).map_err(db::store_err)?)
+                    }
+                    _ => return Err(p2p_err("parent-hash must be 32-byte bytes or base64 string")),
+                },
+                _ => None,
+            };
 
             let h: [u8; 32] = if let Some(v) = a.get(&fit!("child-hash")) {
                 let b: Bytes = v.try_fit()?;
@@ -3817,9 +3875,11 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                 label,
                 is_dh,
                 child_lock_edn,
+                child_inner_lock,
                 inner_root_lock,
                 top_lock,
                 del_proof_edn,
+                parent_hash,
             })
         }
     }
@@ -3982,6 +4042,15 @@ pub fn root_create(
                     if let Ok(b) = Bytes::try_derive(ch) {
                         if let Ok(arr) = (*b).try_into() {
                             preimages.push((arr, cl.emit()));
+                        }
+                    }
+                }
+                if let (Some(cih), Some(cil)) =
+                    (a.get(&fit!("child-inner-hash")), a.get(&fit!("child-inner-lock")))
+                {
+                    if let Ok(b) = Bytes::try_derive(cih) {
+                        if let Ok(arr) = (*b).try_into() {
+                            preimages.push((arr, cil.emit()));
                         }
                     }
                 }
@@ -4208,6 +4277,12 @@ pub fn root_assign(
                         serde_json::Value::String(dp.clone()),
                     );
                 }
+                if let Some(ref ph) = cref.parent_hash {
+                    props.insert(
+                        "parent_hash".into(),
+                        serde_json::Value::String(graph_store::encode_b64(ph)),
+                    );
+                }
                 store
                     .append_node_upsert(
                         &s.stream_id,
@@ -4238,6 +4313,17 @@ pub fn root_assign(
                         &cref.hash,
                         child_edn,
                         "delegate",
+                        now,
+                    )?;
+                }
+                if let Some((ref inner_h, ref inner_edn)) = cref.child_inner_lock {
+                    ensure_lock_script_node(
+                        &mut store,
+                        &s.stream_id,
+                        &dkey_id,
+                        inner_h,
+                        inner_edn,
+                        "delegate-inner",
                         now,
                     )?;
                 }

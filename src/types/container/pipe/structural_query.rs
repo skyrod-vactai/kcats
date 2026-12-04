@@ -128,6 +128,7 @@ fn make_word(s: &str) -> Item {
 pub struct TrustScopeSpec {
     pub self_root_address: String,
     pub contacts_stream_id: String,
+    pub extra_contacts_streams: Vec<String>,
     pub extra_trusted_streams: Vec<String>,
     pub max_hops: usize,
 }
@@ -1600,7 +1601,24 @@ pub fn compile_structural_with_scope(
                         ));
                     }
                     let self_root_address = item_as_plain_str(&items[1])?;
-                    let contacts_stream_id = item_as_plain_str(&items[2])?;
+                    let (contacts_stream_id, extra_contacts_streams) = match &items[2] {
+                        Item::List(cs_list) => {
+                            let mut all = Vec::new();
+                            for el in cs_list.iter() {
+                                let s = item_as_plain_str(el)?;
+                                if !s.is_empty() && !all.contains(&s) {
+                                    all.push(s);
+                                }
+                            }
+                            if all.is_empty() {
+                                (String::new(), Vec::new())
+                            } else {
+                                let primary = all.remove(0);
+                                (primary, all)
+                            }
+                        }
+                        other => (item_as_plain_str(other)?, Vec::new()),
+                    };
                     let mut extra_trusted_streams = Vec::new();
                     if items.len() >= 4 && !matches!(&items[3], Item::Nothing) {
                         let extra_list: coll::List = items[3].clone().try_fit()?;
@@ -1620,6 +1638,7 @@ pub fn compile_structural_with_scope(
                     trust_scope = Some(TrustScopeSpec {
                         self_root_address,
                         contacts_stream_id,
+                        extra_contacts_streams,
                         extra_trusted_streams,
                         max_hops,
                     });
@@ -2039,6 +2058,7 @@ mod tests {
             Some(TrustScopeSpec {
                 self_root_address: "alice_root_b64".to_string(),
                 contacts_stream_id: "contacts_sid".to_string(),
+                extra_contacts_streams: vec![],
                 extra_trusted_streams: vec!["vault_sid".to_string(), "media_sid".to_string()],
                 max_hops: 5,
             })

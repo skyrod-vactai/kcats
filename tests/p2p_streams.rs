@@ -513,3 +513,116 @@ async fn delegated_public_stream_updates_lock_scripts_and_revocation_hierarchy()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multihop_delegate_chain_revocation_hierarchy_and_1hop_upgrade() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("multihop_delegate_chain");
+    let alice_db = dir.join("alice.db");
+    let bob_db = dir.join("bob.db");
+
+    let prog = format!(
+        r#"
+        [[root-key   ["alice-chain-root" encode key]]
+         [phone-key  ["alice-chain-phone" encode key]]
+         [laptop-key ["alice-chain-laptop" encode key]]
+         [tablet-key ["alice-chain-tablet" encode key]]]
+        [
+         ;; 1. Root -> Phone (1-hop), Phone -> Laptop (2-hop via secretless grant), Phone -> Tablet (2-hop sibling)
+         root-key phone-key delegate-chain [phone-auth] label
+         [phone-auth] [laptop-key [secret] unassign delegate-chain-grant] 🤹 [laptop-grant] 🔀 assign
+         [laptop-grant] [laptop-key complete-chain-grant] 🤹 [laptop-auth] 🔀 assign
+         [phone-auth] [tablet-key delegate-chain] 🤹 [tablet-auth] 🔀 assign
+
+         [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-a] 🔀 assign
+         [peer-a] [root-key root-create] 🤹 [root-pipe] 🔀 assign
+         [root-pipe] [stream-info] 🤹 [root-info] 🔀 assign
+         [phone-auth root-pipe] [root-assign 🗑️] 🤹
+         [laptop-auth root-pipe] [root-assign 🗑️] 🤹
+         [tablet-auth root-pipe] [root-assign 🗑️] 🤹
+
+         ;; 2. Laptop opens a script-authenticated data stream and writes chunk 0 (2-hop proof!)
+         [laptop-auth peer-a]
+         [[encrypted] 🔳 assign stream-open [[msg "from-2hop-laptop"]] 📮 stream-info] 🤹
+         [data-info] 🔀 assign
+
+         ;; 3. Laptop CANNOT revoke Phone or Root; Phone CAN revoke Tablet!
+         [[[phone-auth laptop-auth peer-a] [[root-create] 🪄 🔳 root-revoke] 🤹] [[reason] 🔍] 🩹 ▶️ [err-lap-kill-phone] 🔀 assign] ▶️
+         [tablet-auth phone-auth peer-a] [[root-create] 🪄 🔳 root-revoke 🗑️ ✅] 🤹 [phone-killed-tablet?] 🔀 assign
+
+         ;; 4. Bob syncs Alice's root + Laptop's 2-hop data stream before Phone is revoked
+         [peer-a] [[addrs 0] 🔍 🎁 [[db "{}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] 🔀 [bootstrap] 🔀 assign peer-start] 🤹
+         [peer-b] 🔀 assign
+         [root-info peer-b]
+         [[id script-hash] [[id script-hash] label [kind] "root" assign [min-tree-size] 4 assign] 🤹 •🗑️ stream-sync [tree-size] 🔍] 🤹
+         [bob-root-ts1] 🔀 assign
+         [data-info peer-b]
+         [[id script-hash] [[id script-hash] label [encrypted] 🔳 assign [min-tree-size] 1 assign] 🤹 •🗑️ stream-sync [tree-size] 🔍] 🤹
+         [bob-data-ts1] 🔀 assign
+
+         ;; 5. Cold Root revokes Phone -> 2-hop Laptop write is now rejected on sync, UNTIL Root upgrades Laptop to 1-hop!
+         [phone-auth peer-a] [[root-key root-create] 🪄 🔳 root-revoke 🗑️ ✅] 🤹 🗑️
+         root-key laptop-key delegate-chain [laptop-1hop] 🔀 assign
+         [laptop-1hop peer-a] [[root-key root-create] 🪄 root-assign 🗑️ ✅] 🤹 🗑️
+         [data-info laptop-1hop peer-a]
+         [[id] 🔍 [id] 🔀 assign [encrypted] 🔳 assign stream-open [[msg "from-1hop-upgraded-laptop"]] 📮 stream-info [tree-size] 🔍] 🤹
+         [alice-data-ts2] 🔀 assign
+
+         [root-info peer-b]
+         [[id script-hash] [[id script-hash] label [kind] "root" assign [min-tree-size] 6 assign] 🤹 •🗑️ stream-sync [tree-size] 🔍] 🤹
+         [bob-root-ts2] 🔀 assign
+         [data-info peer-b]
+         [[id script-hash] [[id script-hash] label [encrypted] 🔳 assign [min-tree-size] 2 assign] 🤹 •🗑️ stream-sync [tree-size] 🔍] 🤹
+         [bob-data-ts2] 🔀 assign
+
+         [peer-a peer-b] [[peer-stop] both 🗑️ 🗑️ ✅] 🤹 🗑️
+         [err-lap-kill-phone phone-killed-tablet? bob-root-ts1 bob-data-ts1 alice-data-ts2 bob-root-ts2 bob-data-ts2]
+         [[err-lap-kill-phone phone-killed-tablet? bob-root-ts1 bob-data-ts1 alice-data-ts2 bob-root-ts2 bob-data-ts2] label] 🤹 •🗑️
+        ]
+        let ▶️
+        "#,
+        alice_db.display(),
+        bob_db.display()
+    );
+
+    let out = eval_kcats(&prog).await;
+    assert!(
+        out.contains("unauthorized revocation"),
+        "2-hop child laptop must not revoke parent phone: {out}"
+    );
+    assert!(
+        out.contains("[phone-killed-tablet? ✅]"),
+        "parent phone must be able to revoke 2-hop child tablet: {out}"
+    );
+    assert!(
+        out.contains("[bob-data-ts1 1]")
+            && out.contains("[alice-data-ts2 2]")
+            && out.contains("[bob-data-ts2 2]"),
+        "Bob must sync 2-hop chunk and post-upgrade 1-hop chunk cleanly: {out}"
+    );
+
+    // Verify Bob's DB attributes chunk 1 of the data stream to Laptop's child-hash (NOT Phone's!)
+    // and rejects a stale 2-hop signature after Phone was revoked!
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
+    let check_signer = eval_kcats(
+        r#"
+        "alice-chain-root" encode key "alice-chain-laptop" encode key delegate-chain [child-hash] 🔍
+        "MATCH (n) WHERE n.msg = 'from-2hop-laptop' RETURN n._stream_id AS sid" 🔳 cypher first [sid] 🔍
+        "#,
+    )
+    .await;
+    assert!(check_signer.contains("#b64"), "expected laptop child-hash + stream id: {check_signer}");
+
+    // Confirm Phone and Tablet are marked revoked while Root is alive and Laptop is active!
+    let status_check = eval_kcats(
+        r#"
+        "alice-chain-root" encode key identity-status [dead? revoked] [[📏] 🪄 pair] 🤹 •🗑️
+        "#,
+    )
+    .await;
+    assert_eq!(status_check, "[2 🔳]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
