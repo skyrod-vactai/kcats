@@ -19,7 +19,7 @@ use graph_store::ed25519_dalek as ed25519_dalek_v2_key;
 use graph_store::store::VerifiedChunk;
 use graph_store::{
     execute_cypher as gs_execute_cypher, spreading_activation as gs_spreading_activation,
-    ActivationConfig, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent,
+    ActivationConfig, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent, TrustScope,
 };
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
@@ -650,16 +650,19 @@ fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Er
 /// and executes it against the active `GraphStore` (expanding `DerivedRelation` macros and
 /// `RelationType` inverses automatically).
 pub fn graph_query(constraints_item: Item, returns_item: Item) -> axiom::ItemResult {
-    let cypher_str =
-        super::structural_query::compile_structural_to_cypher(constraints_item, returns_item)?;
+    let (cypher_str, scope_spec) =
+        super::structural_query::compile_structural_with_scope(constraints_item, returns_item)?;
+    let cfg = CompileConfig {
+        trust_scope: scope_spec.map(|s| TrustScope {
+            self_root_address: s.self_root_address,
+            contacts_stream_id: s.contacts_stream_id,
+            extra_trusted_streams: s.extra_trusted_streams,
+            max_hops: s.max_hops,
+        }),
+        ..CompileConfig::default()
+    };
     let res = with_store(|store| {
-        gs_execute_cypher(
-            store.connection(),
-            &cypher_str,
-            &HashMap::new(),
-            CompileConfig::default(),
-        )
-        .map_err(store_err)
+        gs_execute_cypher(store.connection(), &cypher_str, &HashMap::new(), cfg).map_err(store_err)
     })?;
 
     let mut out = coll::List::new();

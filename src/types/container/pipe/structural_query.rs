@@ -124,6 +124,22 @@ fn make_word(s: &str) -> Item {
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustScopeSpec {
+    pub self_root_address: String,
+    pub contacts_stream_id: String,
+    pub extra_trusted_streams: Vec<String>,
+    pub max_hops: usize,
+}
+
+fn item_as_plain_str(item: &Item) -> Result<String, Error> {
+    match item {
+        Item::String(s) => Ok(s.to_string()),
+        Item::Word(w) => Ok(w.data.to_string()),
+        other => other.clone().try_fit(),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct NodeInfo {
     label: Option<String>,
@@ -1416,7 +1432,7 @@ fn format_edge_cypher(
     if let Some(hops) = &edge.hops {
         bracket.push_str(hops);
     }
-    if !edge.props.is_empty() && edge.hops.is_none() {
+    if !edge.props.is_empty() {
         if !bracket.is_empty() {
             bracket.push(' ');
         }
@@ -1457,7 +1473,7 @@ fn ensure_edge_predicates(
     anon_counter: &mut usize,
     wheres_out: &mut Vec<String>,
 ) -> Result<(), Error> {
-    if edge.predicates.is_empty() && (edge.props.is_empty() || edge.hops.is_none()) {
+    if edge.predicates.is_empty() {
         return Ok(());
     }
     if edge.edge_var.is_none() {
@@ -1465,11 +1481,6 @@ fn ensure_edge_predicates(
         edge.edge_var = Some(format!("_eq{}", *anon_counter));
     }
     let ev = edge.edge_var.as_ref().unwrap().clone();
-    if edge.hops.is_some() {
-        for (pk, pv) in &edge.props {
-            wheres_out.push(format!("{ev}.{pk} = {pv}"));
-        }
-    }
     for (prop, steps) in &edge.predicates {
         let target = format!("{ev}.{prop}");
         wheres_out.push(compile_unary_predicate(&target, steps)?);
@@ -1482,6 +1493,14 @@ pub fn compile_structural_to_cypher(
     constraints_item: Item,
     returns_item: Item,
 ) -> Result<String, Error> {
+    Ok(compile_structural_with_scope(constraints_item, returns_item)?.0)
+}
+
+/// Compiles a structural `(constraints, returns)` pair into `(cypher_string, optional_trust_scope)`.
+pub fn compile_structural_with_scope(
+    constraints_item: Item,
+    returns_item: Item,
+) -> Result<(String, Option<TrustScopeSpec>), Error> {
     let constraints_list: coll::List = constraints_item.try_fit()?;
 
     let mut strict_nodes: HashMap<String, NodeInfo> = HashMap::new();
@@ -1495,6 +1514,7 @@ pub fn compile_structural_to_cypher(
     let mut order_by: Vec<String> = Vec::new();
     let mut limit: Option<i64> = None;
     let mut skip: Option<i64> = None;
+    let mut trust_scope: Option<TrustScopeSpec> = None;
     let mut anon_edge_counter: usize = 0;
 
     for clause_item in constraints_list.iter() {
@@ -1571,6 +1591,38 @@ pub fn compile_structural_to_cypher(
                 }
                 "order-by" if items.len() >= 2 => {
                     parse_order_by(&items[1..], &mut order_by)?;
+                    continue;
+                }
+                "trusted-scope" => {
+                    if items.len() < 3 || items.len() > 5 {
+                        return Err(query_err(
+                            "`trusted-scope` expects `[trusted-scope self_root contacts_stream [extra_streams...] max_hops?]`",
+                        ));
+                    }
+                    let self_root_address = item_as_plain_str(&items[1])?;
+                    let contacts_stream_id = item_as_plain_str(&items[2])?;
+                    let mut extra_trusted_streams = Vec::new();
+                    if items.len() >= 4 && !matches!(&items[3], Item::Nothing) {
+                        let extra_list: coll::List = items[3].clone().try_fit()?;
+                        for el in extra_list.iter() {
+                            extra_trusted_streams.push(item_as_plain_str(el)?);
+                        }
+                    }
+                    let max_hops = if items.len() == 5 {
+                        let h: i64 = items[4].clone().try_fit()?;
+                        if h < 1 {
+                            return Err(query_err("`trusted-scope` max_hops must be >= 1"));
+                        }
+                        h as usize
+                    } else {
+                        6
+                    };
+                    trust_scope = Some(TrustScopeSpec {
+                        self_root_address,
+                        contacts_stream_id,
+                        extra_trusted_streams,
+                        max_hops,
+                    });
                     continue;
                 }
                 _ => {}
@@ -1743,7 +1795,7 @@ pub fn compile_structural_to_cypher(
         cypher_lines.push(format!("SKIP {sk}"));
     }
 
-    Ok(cypher_lines.join("\n"))
+    Ok((cypher_lines.join("\n"), trust_scope))
 }
 
 fn parse_order_by(items: &[Item], out: &mut Vec<String>) -> Result<(), Error> {
@@ -1961,5 +2013,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{:?}", err4.reason()).contains("book?.year"));
+    }
+
+    #[test]
+    fn trusted_scope_and_var_length_edge_props() {
+        let c_parsed = serialize::parse(
+            r#"[[trusted-scope "alice_root_b64" "contacts_sid" ["vault_sid" "media_sid"] 5]
+                [me? SubverseIdentity [[address "alice_root_b64"]]]
+                [peer? SubverseIdentity]
+                [me? r? introduced [1 5] [[can_introduce ✅]] peer?]]"#
+                .to_string(),
+        )
+        .unwrap();
+        let r_parsed =
+            serialize::parse(r#"[[addr peer?.address] [asserter peer?._asserter]]"#.to_string())
+                .unwrap();
+        let (cypher, scope) =
+            compile_structural_with_scope(c_parsed[0].clone(), r_parsed[0].clone()).unwrap();
+        assert_eq!(
+            cypher,
+            "MATCH (me:SubverseIdentity {address: 'alice_root_b64'})-[r:introduced*1..5 {can_introduce: true}]->(peer:SubverseIdentity)\nRETURN peer.address AS addr, peer._asserter AS asserter"
+        );
+        assert_eq!(
+            scope,
+            Some(TrustScopeSpec {
+                self_root_address: "alice_root_b64".to_string(),
+                contacts_stream_id: "contacts_sid".to_string(),
+                extra_trusted_streams: vec!["vault_sid".to_string(), "media_sid".to_string()],
+                max_hops: 5,
+            })
+        );
     }
 }
