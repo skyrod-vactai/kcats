@@ -31,13 +31,14 @@ use libp2p::kad::{self, Mode as KadMode, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::behaviour::toggle::Toggle;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::handler::{
     ConnectionEvent, FullyNegotiatedInbound, InboundUpgradeSend, ListenUpgradeError,
 };
 use libp2p::swarm::{
-    ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent, ConnectionId, FromSwarm,
-    NetworkBehaviour, Stream, SubstreamProtocol, SwarmEvent, THandler, THandlerInEvent,
-    THandlerOutEvent, ToSwarm,
+    ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent, ConnectionId, DialError,
+    FromSwarm, NetworkBehaviour, Stream, SubstreamProtocol, SwarmEvent, THandler,
+    THandlerInEvent, THandlerOutEvent, ToSwarm,
 };
 use libp2p::{autonat, dcutr, identify, identity, mdns, noise, ping, relay, tcp, yamux};
 use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm};
@@ -48,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -197,14 +199,92 @@ fn is_routable_multiaddr(ma: &Multiaddr, allow_loopback: bool) -> bool {
     })
 }
 
-fn addr_priority_tier(ma: &Multiaddr) -> u8 {
-    if is_circuit_multiaddr(ma) {
-        return 2;
+fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 64
+}
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_cgnat_ipv4(ip)
+}
+
+fn is_public_ipv4_multiaddr(ma: &Multiaddr) -> bool {
+    matches!(multiaddr_ip(ma), Some(IpAddr::V4(ip)) if is_public_ipv4(ip))
+}
+
+fn is_same_ipv4_subnet(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr) -> bool {
+    let is_lan = |ip: std::net::Ipv4Addr| ip.is_private() && !ip.is_loopback() && !is_cgnat_ipv4(ip);
+    is_lan(a) && is_lan(b) && a.octets()[..3] == b.octets()[..3]
+}
+
+fn is_circuit_via_peer(ma: &Multiaddr, hub_pid: PeerId) -> bool {
+    let mut saw_hub = false;
+    for proto in ma.iter() {
+        match proto {
+            Protocol::P2p(p) if p == hub_pid => saw_hub = true,
+            Protocol::P2pCircuit if saw_hub => return true,
+            _ => {}
+        }
     }
-    match multiaddr_ip(ma) {
-        Some(IpAddr::V6(_)) if is_global_ipv6_multiaddr(ma) => 0,
-        Some(IpAddr::V4(ip)) if !ip.is_private() && !ip.is_loopback() => 0,
-        _ => 1,
+    false
+}
+
+fn select_preferred_socket_addr(addrs: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
+    let rank = |sa: &std::net::SocketAddr| -> u8 {
+        match sa {
+            std::net::SocketAddr::V6(v6) => {
+                let ip = *v6.ip();
+                let seg0 = ip.segments()[0];
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && (seg0 & 0xe000) == 0x2000
+                {
+                    0
+                } else if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && (seg0 & 0xffc0) != 0xfe80
+                {
+                    1
+                } else {
+                    3
+                }
+            }
+            std::net::SocketAddr::V4(v4) => {
+                if is_public_ipv4(*v4.ip()) {
+                    2
+                } else {
+                    4
+                }
+            }
+        }
+    };
+    addrs.iter().copied().min_by_key(rank)
+}
+
+fn addr_priority_tier(ma: &Multiaddr) -> u8 {
+    let base = if is_global_ipv6_multiaddr(ma)
+        || ma.iter().any(|p| matches!(p, Protocol::Dns6(_)))
+    {
+        0
+    } else if is_public_ipv4_multiaddr(ma)
+        || ma.iter().any(|p| matches!(p, Protocol::Dns(_) | Protocol::Dns4(_)))
+    {
+        1
+    } else {
+        2
+    };
+    if is_circuit_multiaddr(ma) {
+        base + 3
+    } else {
+        base
     }
 }
 
@@ -213,7 +293,7 @@ fn prioritize_and_cap_addrs(
     allow_loopback: bool,
     cap: usize,
 ) -> Vec<Multiaddr> {
-    let mut tiered: [Vec<Multiaddr>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut tiered: [Vec<Multiaddr>; 6] = std::array::from_fn(|_| Vec::new());
     let mut seen: HashSet<Multiaddr> = HashSet::new();
     for ma in addrs {
         if !is_routable_multiaddr(&ma, allow_loopback) {
@@ -224,11 +304,97 @@ fn prioritize_and_cap_addrs(
             tiered[tier].push(ma);
         }
     }
-    tiered
-        .into_iter()
-        .flatten()
-        .take(cap)
-        .collect()
+    tiered.into_iter().flatten().take(cap).collect()
+}
+
+/// Build an ordered dial candidate list for `peer_id`:
+/// 0: Direct Global IPv6, 1: Direct Same-Subnet LAN IPv4 (or loopback),
+/// 2: Direct Public IPv4, 3: Global IPv6 `/p2p-circuit`, 4: Public IPv4 `/p2p-circuit`,
+/// 5: Other direct/circuit (off-subnet private/CGNAT IPv4, ULA, private circuit).
+fn build_dial_addrs_for_peer(
+    peer_id: PeerId,
+    peer_addrs: &[Multiaddr],
+    extra_addr: Option<&Multiaddr>,
+    local_listen_addrs: &[Multiaddr],
+    allow_loopback: bool,
+) -> Vec<Multiaddr> {
+    let local_lan_v4: Vec<std::net::Ipv4Addr> = local_listen_addrs
+        .iter()
+        .filter(|a| !is_circuit_multiaddr(a))
+        .filter_map(|a| match multiaddr_ip(a) {
+            Some(IpAddr::V4(ip)) if ip.is_private() && !ip.is_loopback() && !is_cgnat_ipv4(ip) => {
+                Some(ip)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut buckets: [Vec<Multiaddr>; 6] = std::array::from_fn(|_| Vec::new());
+    let mut seen: HashSet<Multiaddr> = HashSet::new();
+
+    for raw in peer_addrs.iter().chain(extra_addr.into_iter()) {
+        if !is_routable_multiaddr(raw, allow_loopback) {
+            continue;
+        }
+        let Ok(norm) = raw.clone().with_p2p(peer_id) else {
+            continue;
+        };
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        let circuit = is_circuit_multiaddr(&norm);
+        let has_dns6 = norm.iter().any(|p| matches!(p, Protocol::Dns6(_)));
+        let has_dns4 = norm
+            .iter()
+            .any(|p| matches!(p, Protocol::Dns(_) | Protocol::Dns4(_)));
+        let bucket = if !circuit {
+            if is_global_ipv6_multiaddr(&norm) || has_dns6 {
+                0
+            } else if is_loopback_multiaddr(&norm)
+                || matches!(
+                    multiaddr_ip(&norm),
+                    Some(IpAddr::V4(ip)) if local_lan_v4.iter().any(|&loc| is_same_ipv4_subnet(ip, loc))
+                )
+            {
+                1
+            } else if is_public_ipv4_multiaddr(&norm) || has_dns4 {
+                2
+            } else {
+                5
+            }
+        } else if is_global_ipv6_multiaddr(&norm) || has_dns6 {
+            3
+        } else if is_public_ipv4_multiaddr(&norm) || has_dns4 {
+            4
+        } else {
+            5
+        };
+        buckets[bucket].push(norm);
+    }
+
+    buckets.into_iter().flatten().collect()
+}
+
+fn dial_peer_ipv6_first(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    peer_id: PeerId,
+    addrs: Vec<Multiaddr>,
+    force: bool,
+) -> Result<(), DialError> {
+    if addrs.is_empty() {
+        return Err(DialError::NoAddresses);
+    }
+    let cond = if force {
+        PeerCondition::Always
+    } else {
+        PeerCondition::DisconnectedAndNotDialing
+    };
+    let opts = DialOpts::peer_id(peer_id)
+        .condition(cond)
+        .addresses(addrs)
+        .override_dial_concurrency_factor(NonZeroU8::new(2).unwrap())
+        .build();
+    swarm.dial(opts)
 }
 
 fn replace_kad_peer_addrs(
@@ -272,16 +438,29 @@ fn add_kad_peer_addr_bounded(
     let Ok(norm) = addr.with_p2p(peer_id) else {
         return;
     };
-    let list = kad_addrs.entry(peer_id).or_default();
-    if list.contains(&norm) {
+    let prev = kad_addrs.get(&peer_id).cloned().unwrap_or_default();
+    if prev.contains(&norm) {
         return;
     }
-    if list.len() >= MAX_KAD_ADDRS_PER_PEER {
-        let oldest = list.remove(0);
-        swarm.behaviour_mut().kad.remove_address(&peer_id, &oldest);
+    let fresh = prioritize_and_cap_addrs(
+        std::iter::once(norm).chain(prev.iter().cloned()),
+        allow_loopback,
+        MAX_KAD_ADDRS_PER_PEER,
+    );
+    if fresh == prev {
+        return;
     }
-    swarm.behaviour_mut().kad.add_address(&peer_id, norm.clone());
-    list.push(norm);
+    for addr in &fresh {
+        if !prev.contains(addr) {
+            swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+        }
+    }
+    for old in &prev {
+        if !fresh.contains(old) {
+            swarm.behaviour_mut().kad.remove_address(&peer_id, old);
+        }
+    }
+    kad_addrs.insert(peer_id, fresh);
 }
 
 fn evaluate_volunteer_relay(
@@ -427,7 +606,7 @@ fn save_persisted_peer_book(db_path: &Path, book: &HashMap<PeerId, PeerBookEntry
                         Some(IpAddr::V6(ip)) if ip.is_loopback()
                     )
                 })
-                .take(4)
+                .take(MAX_BOOK_ADDRS_PER_PEER)
                 .map(|a| a.to_string())
                 .collect();
             if addrs.is_empty() {
@@ -497,18 +676,16 @@ fn upsert_peer_book(
             entry.net_group = entry.addrs.iter().find_map(multiaddr_net_group);
             changed = true;
         }
-    } else {
-        for a in filtered {
-            if entry.net_group.is_none() {
-                entry.net_group = multiaddr_net_group(&a);
-            }
-            if !entry.addrs.contains(&a) {
-                if entry.addrs.len() >= MAX_BOOK_ADDRS_PER_PEER {
-                    entry.addrs.remove(0);
-                }
-                entry.addrs.push(a);
-                changed = true;
-            }
+    } else if !filtered.is_empty() {
+        let merged = prioritize_and_cap_addrs(
+            filtered.into_iter().chain(entry.addrs.iter().cloned()),
+            allow_loopback,
+            MAX_BOOK_ADDRS_PER_PEER,
+        );
+        if entry.addrs != merged {
+            entry.addrs = merged;
+            entry.net_group = entry.addrs.iter().find_map(multiaddr_net_group);
+            changed = true;
         }
     }
     changed
@@ -1178,10 +1355,10 @@ impl Default for PeerStartConfig {
 
 fn default_dual_stack_listen_addrs() -> Vec<Multiaddr> {
     vec![
-        "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
-        "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
         "/ip6/::/tcp/0".parse().unwrap(),
         "/ip6/::/udp/0/quic-v1".parse().unwrap(),
+        "/ip4/0.0.0.0/tcp/0".parse().unwrap(),
+        "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
     ]
 }
 
@@ -1335,16 +1512,15 @@ async fn resolve_dns_multiaddr(addr: Multiaddr) -> Result<Multiaddr, Error> {
                 let addrs = tokio::net::lookup_host((host.as_ref(), port))
                     .await
                     .map_err(|e| p2p_err(format!("dns6 lookup failed for '{host}': {e}")))?;
-                let ip6 = addrs
-                    .filter_map(|sa| match sa {
-                        std::net::SocketAddr::V6(v6) => Some(*v6.ip()),
-                        _ => None,
-                    })
-                    .next()
-                    .ok_or_else(|| {
-                        p2p_err(format!("dns6 lookup for '{host}' returned no IPv6 addresses"))
-                    })?;
-                resolved.push(Protocol::Ip6(ip6));
+                let v6_addrs: Vec<std::net::SocketAddr> = addrs
+                    .filter(|sa| matches!(sa, std::net::SocketAddr::V6(_)))
+                    .collect();
+                let sa = select_preferred_socket_addr(&v6_addrs).ok_or_else(|| {
+                    p2p_err(format!("dns6 lookup for '{host}' returned no IPv6 addresses"))
+                })?;
+                if let std::net::SocketAddr::V6(v6) = sa {
+                    resolved.push(Protocol::Ip6(*v6.ip()));
+                }
             }
             Protocol::Dns4(host) => {
                 let addrs = tokio::net::lookup_host((host.as_ref(), port))
@@ -1362,10 +1538,11 @@ async fn resolve_dns_multiaddr(addr: Multiaddr) -> Result<Multiaddr, Error> {
                 resolved.push(Protocol::Ip4(ip4));
             }
             Protocol::Dns(host) => {
-                let addrs = tokio::net::lookup_host((host.as_ref(), port))
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_ref(), port))
                     .await
-                    .map_err(|e| p2p_err(format!("dns lookup failed for '{host}': {e}")))?;
-                let sa = addrs.into_iter().next().ok_or_else(|| {
+                    .map_err(|e| p2p_err(format!("dns lookup failed for '{host}': {e}")))?
+                    .collect();
+                let sa = select_preferred_socket_addr(&addrs).ok_or_else(|| {
                     p2p_err(format!("dns lookup for '{host}' returned no addresses"))
                 })?;
                 match sa {
@@ -1561,6 +1738,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
     let mut initial_relay_hubs: HashMap<PeerId, Multiaddr> = HashMap::new();
     let mut initial_pending_relays: HashSet<Multiaddr> = HashSet::new();
+    let mut initial_circuit_listeners: HashMap<PeerId, ListenerId> = HashMap::new();
     for relay_raw in &cfg.relay_addrs {
         let relay_ma = match resolve_dns_multiaddr(relay_raw.clone()).await {
             Ok(ma) => ma,
@@ -1579,7 +1757,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
             }
             let _ = swarm.dial(relay_ma.clone());
             let circuit = relay_ma.clone().with(Protocol::P2pCircuit);
-            let _ = swarm.listen_on(circuit);
+            if let Ok(lid) = swarm.listen_on(circuit) {
+                initial_circuit_listeners.insert(pid, lid);
+            }
         } else {
             initial_pending_relays.insert(relay_ma.clone());
             let _ = swarm.dial(relay_ma);
@@ -1597,6 +1777,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
         let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
         let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
+        let mut active_circuit_listeners: HashMap<PeerId, ListenerId> = initial_circuit_listeners;
+        let mut connected_endpoints: HashMap<PeerId, Multiaddr> = HashMap::new();
         let mut pending_relay_cooldowns: HashMap<Multiaddr, (u32, tokio::time::Instant)> =
             HashMap::new();
         let mut kv_records: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
@@ -1773,16 +1955,28 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
                     if connected.is_empty() {
                         if net_snap.online
-                            && (!relay_hubs.is_empty() || !pending_relay_addrs.is_empty())
+                            && (!relay_hubs.is_empty()
+                                || !pending_relay_addrs.is_empty()
+                                || !peer_book.is_empty())
                             && last_low_power_relay_dial.is_none_or(|t| {
                                 now.duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
                             })
                         {
                             last_low_power_relay_dial = Some(now);
                             for (&hub_pid, base_addr) in &relay_hubs {
-                                let mut full = base_addr.clone();
-                                full.push(Protocol::P2p(hub_pid));
-                                let _ = swarm.dial(full);
+                                let known = peer_book
+                                    .get(&hub_pid)
+                                    .map(|e| e.addrs.as_slice())
+                                    .unwrap_or(&[]);
+                                let dial_addrs = build_dial_addrs_for_peer(
+                                    hub_pid,
+                                    known,
+                                    Some(base_addr),
+                                    &known_listen_addrs,
+                                    allow_loopback,
+                                );
+                                dial_cooldowns.insert(hub_pid, now);
+                                let _ = dial_peer_ipv6_first(&mut swarm, hub_pid, dial_addrs, false);
                             }
                             for pending in &pending_relay_addrs {
                                 let should_dial = match pending_relay_cooldowns.get(pending).copied() {
@@ -1800,6 +1994,53 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     pending_relay_cooldowns
                                         .insert(pending.clone(), (prev_fails.saturating_add(1), now));
                                     let _ = swarm.dial(pending.clone());
+                                }
+                            }
+                            if !peer_book.is_empty() {
+                                let (target_outbound, _) = compute_peer_budgets(
+                                    &net_snap,
+                                    &pow_snap,
+                                    relay_active,
+                                    app_foreground,
+                                );
+                                let direct_budget = target_outbound.clamp(1, 4);
+                                let mut cands: Vec<(PeerId, bool, bool, Vec<Multiaddr>)> = peer_book
+                                    .iter()
+                                    .filter_map(|(&pid, entry)| {
+                                        if pid == local_peer_id || relay_hubs.contains_key(&pid) {
+                                            return None;
+                                        }
+                                        let backoff_secs = 10u64 << entry.fail_count.min(5);
+                                        if entry.last_dial_attempt.is_some_and(|t| {
+                                            now.duration_since(t) < Duration::from_secs(backoff_secs)
+                                        }) {
+                                            return None;
+                                        }
+                                        let dial_addrs = build_dial_addrs_for_peer(
+                                            pid,
+                                            &entry.addrs,
+                                            None,
+                                            &known_listen_addrs,
+                                            allow_loopback,
+                                        );
+                                        if dial_addrs.is_empty() {
+                                            return None;
+                                        }
+                                        let has_v6 = entry.addrs.iter().any(|a| {
+                                            !is_circuit_multiaddr(a) && is_global_ipv6_multiaddr(a)
+                                        });
+                                        Some((pid, has_v6, entry.is_relay, dial_addrs))
+                                    })
+                                    .collect();
+                                let mut rng = rand::thread_rng();
+                                cands.shuffle(&mut rng);
+                                cands.sort_by_key(|&(_, has_v6, is_relay, _)| (!has_v6, !is_relay));
+                                for (pid, _, _, dial_addrs) in cands.into_iter().take(direct_budget) {
+                                    if let Some(e) = peer_book.get_mut(&pid) {
+                                        e.last_dial_attempt = Some(now);
+                                    }
+                                    dial_cooldowns.insert(pid, now);
+                                    let _ = dial_peer_ipv6_first(&mut swarm, pid, dial_addrs, false);
                                 }
                             }
                             low_power_relay_backoff_secs =
@@ -1884,8 +2125,10 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         peer_book.get(p).and_then(|e| e.net_group.clone())
                                     })
                                     .collect();
-                                let mut diverse_cands: Vec<(PeerId, Multiaddr)> = Vec::new();
-                                let mut other_cands: Vec<(PeerId, Multiaddr)> = Vec::new();
+                                let mut diverse_v6: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+                                let mut other_v6: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+                                let mut diverse_other: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+                                let mut other_cands: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
                                 for (&pid, entry) in &peer_book {
                                     if pid == local_peer_id || connected_set.contains(&pid) {
                                         continue;
@@ -1896,32 +2139,50 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     }) {
                                         continue;
                                     }
-                                    if let Some(addr) = entry.addrs.first().cloned() {
-                                        let is_diverse = entry
-                                            .net_group
-                                            .as_ref()
-                                            .is_none_or(|g| !active_groups.contains(g));
-                                        if is_diverse {
-                                            diverse_cands.push((pid, addr));
-                                        } else {
-                                            other_cands.push((pid, addr));
-                                        }
+                                    let dial_addrs = build_dial_addrs_for_peer(
+                                        pid,
+                                        &entry.addrs,
+                                        None,
+                                        &known_listen_addrs,
+                                        allow_loopback,
+                                    );
+                                    if dial_addrs.is_empty() {
+                                        continue;
+                                    }
+                                    let has_v6 = entry.addrs.iter().any(|a| {
+                                        !is_circuit_multiaddr(a) && is_global_ipv6_multiaddr(a)
+                                    });
+                                    let is_diverse = entry
+                                        .net_group
+                                        .as_ref()
+                                        .is_none_or(|g| !active_groups.contains(g));
+                                    match (has_v6, is_diverse) {
+                                        (true, true) => diverse_v6.push((pid, dial_addrs)),
+                                        (true, false) => other_v6.push((pid, dial_addrs)),
+                                        (false, true) => diverse_other.push((pid, dial_addrs)),
+                                        (false, false) => other_cands.push((pid, dial_addrs)),
                                     }
                                 }
                                 let mut rng = rand::thread_rng();
-                                diverse_cands.shuffle(&mut rng);
+                                diverse_v6.shuffle(&mut rng);
+                                other_v6.shuffle(&mut rng);
+                                diverse_other.shuffle(&mut rng);
                                 other_cands.shuffle(&mut rng);
                                 let need = target_outbound
                                     .saturating_sub(non_hub_connected)
                                     .min(max_peers.saturating_sub(connected.len()));
-                                for (pid, addr) in
-                                    diverse_cands.into_iter().chain(other_cands).take(need)
+                                for (pid, dial_addrs) in diverse_v6
+                                    .into_iter()
+                                    .chain(other_v6)
+                                    .chain(diverse_other)
+                                    .chain(other_cands)
+                                    .take(need)
                                 {
                                     if let Some(e) = peer_book.get_mut(&pid) {
                                         e.last_dial_attempt = Some(now);
                                     }
                                     dial_cooldowns.insert(pid, now);
-                                    let _ = swarm.dial(addr);
+                                    let _ = dial_peer_ipv6_first(&mut swarm, pid, dial_addrs, false);
                                 }
                             }
                         }
@@ -2052,8 +2313,34 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         }
 
                         // Relay GetPeers polling: bounded 5-probe exponential burst on connect, 0 in low_power_idle steady state, 60s/300s otherwise
-                        for (&hub_pid, _) in &relay_hubs {
+                        for (&hub_pid, base_addr) in &relay_hubs {
                             if !connected.contains(&hub_pid) {
+                                if !relay_active
+                                    && net_snap.online
+                                    && !low_power_idle
+                                    && dial_cooldowns.get(&hub_pid).is_none_or(|t| {
+                                        now.duration_since(*t) >= Duration::from_secs(30)
+                                    })
+                                {
+                                    let known = peer_book
+                                        .get(&hub_pid)
+                                        .map(|e| e.addrs.as_slice())
+                                        .unwrap_or(&[]);
+                                    let dial_addrs = build_dial_addrs_for_peer(
+                                        hub_pid,
+                                        known,
+                                        Some(base_addr),
+                                        &known_listen_addrs,
+                                        allow_loopback,
+                                    );
+                                    dial_cooldowns.insert(hub_pid, now);
+                                    let _ = dial_peer_ipv6_first(
+                                        &mut swarm,
+                                        hub_pid,
+                                        dial_addrs,
+                                        false,
+                                    );
+                                }
                                 continue;
                             }
                             if non_hub_connected < target_outbound {
@@ -2144,7 +2431,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         has_fast_dht_retry,
                         connected.is_empty(),
                         net_snap.online,
-                        !relay_hubs.is_empty() || !pending_relay_addrs.is_empty(),
+                        !relay_hubs.is_empty()
+                            || !pending_relay_addrs.is_empty()
+                            || !peer_book.is_empty(),
                         low_power_relay_backoff_secs,
                     );
                     let next_delay = match fast_relay_wait {
@@ -2202,49 +2491,112 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let _ = reply.send(peers);
                         }
                         PeerCommand::RefreshNetwork(reply) => {
-                            // Drop old base listeners and re-bind so libp2p re-enumerates OS interfaces (Wi-Fi <-> cellular)
+                            // Drop old base & circuit listeners and stale non-loopback connections so libp2p
+                            // re-enumerates OS interfaces cleanly on Wi-Fi <-> cellular transitions.
                             for lid in active_base_listeners.drain(..) {
                                 let _ = swarm.remove_listener(lid);
                             }
-                            known_listen_addrs.retain(|a| a.iter().any(|p| matches!(p, Protocol::P2pCircuit)));
+                            for (_, lid) in active_circuit_listeners.drain() {
+                                let _ = swarm.remove_listener(lid);
+                            }
+                            known_listen_addrs.clear();
+                            let stale_peers: Vec<PeerId> = swarm
+                                .connected_peers()
+                                .copied()
+                                .filter(|pid| {
+                                    connected_endpoints
+                                        .get(pid)
+                                        .is_none_or(|ep| !is_loopback_multiaddr(ep))
+                                })
+                                .collect();
+                            for pid in stale_peers {
+                                let _ = swarm.disconnect_peer_id(pid);
+                            }
                             for addr in &base_listen_addrs {
                                 if let Ok(lid) = swarm.listen_on(addr.clone()) {
                                     active_base_listeners.push(lid);
                                 }
                             }
-                            // Force re-evaluation of volunteer relay / kad / autonat policy immediately
+                            // Force immediate policy, relay, circuit, and IPv6 peer recovery
                             last_policy_eval = None;
                             low_power_relay_backoff_secs = 15;
                             last_low_power_relay_dial = None;
-                            let has_connected_hub = relay_hubs.keys().any(|pid| swarm.is_connected(pid));
-                            for (&hub_pid, base_addr) in &relay_hubs {
-                                if !swarm.is_connected(&hub_pid) {
-                                    let mut full = base_addr.clone();
-                                    full.push(Protocol::P2p(hub_pid));
-                                    let _ = swarm.dial(full);
-                                }
+                            pending_relay_cooldowns.clear();
+                            dial_cooldowns.clear();
+                            for e in peer_book.values_mut() {
+                                e.last_dial_attempt = None;
+                                e.fail_count = 0;
                             }
-                            if !has_connected_hub {
+                            let (net_snap, _) = current_platform_snapshots();
+                            if net_snap.online {
                                 let now = tokio::time::Instant::now();
+                                for (&hub_pid, base_addr) in &relay_hubs {
+                                    let known = peer_book
+                                        .get(&hub_pid)
+                                        .map(|e| e.addrs.as_slice())
+                                        .unwrap_or(&[]);
+                                    let dial_addrs = build_dial_addrs_for_peer(
+                                        hub_pid,
+                                        known,
+                                        Some(base_addr),
+                                        &known_listen_addrs,
+                                        allow_loopback,
+                                    );
+                                    dial_cooldowns.insert(hub_pid, now);
+                                    let _ = dial_peer_ipv6_first(
+                                        &mut swarm,
+                                        hub_pid,
+                                        dial_addrs,
+                                        true,
+                                    );
+                                }
                                 for pending in &pending_relay_addrs {
-                                    let should_dial = match pending_relay_cooldowns.get(pending).copied() {
-                                        None => true,
-                                        Some((fails, last_try)) => {
-                                            let backoff_secs = 15u64 << fails.min(5);
-                                            now.duration_since(last_try) >= Duration::from_secs(backoff_secs)
+                                    pending_relay_cooldowns.insert(pending.clone(), (1, now));
+                                    let _ = swarm.dial(pending.clone());
+                                }
+                                let mut v6_peers: Vec<(
+                                    PeerId,
+                                    tokio::time::Instant,
+                                    Vec<Multiaddr>,
+                                )> = peer_book
+                                    .iter()
+                                    .filter_map(|(&pid, entry)| {
+                                        if pid == local_peer_id || relay_hubs.contains_key(&pid) {
+                                            return None;
                                         }
-                                    };
-                                    if should_dial {
-                                        let prev_fails = pending_relay_cooldowns
-                                            .get(pending)
-                                            .map(|(f, _)| *f)
-                                            .unwrap_or(0);
-                                        pending_relay_cooldowns.insert(
-                                            pending.clone(),
-                                            (prev_fails.saturating_add(1), now),
+                                        let has_v6 = entry.addrs.iter().any(|a| {
+                                            !is_circuit_multiaddr(a)
+                                                && is_global_ipv6_multiaddr(a)
+                                        });
+                                        if !has_v6 {
+                                            return None;
+                                        }
+                                        let dial_addrs = build_dial_addrs_for_peer(
+                                            pid,
+                                            &entry.addrs,
+                                            None,
+                                            &known_listen_addrs,
+                                            allow_loopback,
                                         );
-                                        let _ = swarm.dial(pending.clone());
+                                        if dial_addrs.is_empty() {
+                                            None
+                                        } else {
+                                            Some((pid, entry.last_seen, dial_addrs))
+                                        }
+                                    })
+                                    .collect();
+                                v6_peers.sort_by(|a, b| b.1.cmp(&a.1));
+                                for (pid, _, dial_addrs) in v6_peers.into_iter().take(2) {
+                                    if let Some(e) = peer_book.get_mut(&pid) {
+                                        e.last_dial_attempt = Some(now);
                                     }
+                                    dial_cooldowns.insert(pid, now);
+                                    let _ = dial_peer_ipv6_first(
+                                        &mut swarm,
+                                        pid,
+                                        dial_addrs,
+                                        true,
+                                    );
                                 }
                             }
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::ZERO);
@@ -2289,9 +2641,28 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     relay_hubs.insert(pid, base_addr);
                                 }
                                 let res = swarm.dial(addr.clone()).map_err(|e| e.to_string());
-                                let circuit = addr.with(Protocol::P2pCircuit);
-                                let _ = swarm.listen_on(circuit);
+                                if !active_circuit_listeners.contains_key(&pid) {
+                                    let circuit = addr.with(Protocol::P2pCircuit);
+                                    if let Ok(lid) = swarm.listen_on(circuit) {
+                                        active_circuit_listeners.insert(pid, lid);
+                                    }
+                                }
                                 let _ = reply.send(res);
+                            } else if let Some((&hub_pid, base)) = relay_hubs
+                                .iter()
+                                .find(|(hub_pid, base)| **base == addr && swarm.is_connected(hub_pid))
+                            {
+                                if !active_circuit_listeners.contains_key(&hub_pid) {
+                                    let mut circuit = base.clone();
+                                    if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
+                                        circuit.push(Protocol::P2p(hub_pid));
+                                    }
+                                    circuit.push(Protocol::P2pCircuit);
+                                    if let Ok(lid) = swarm.listen_on(circuit) {
+                                        active_circuit_listeners.insert(hub_pid, lid);
+                                    }
+                                }
+                                let _ = reply.send(Ok(()));
                             } else {
                                 pending_relay_addrs.insert(addr.clone());
                                 pending_relay_cooldowns.remove(&addr);
@@ -2483,6 +2854,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                             if !known_listen_addrs.contains(&address) {
                                 known_listen_addrs.push(address);
+                                known_listen_addrs.sort_by_key(addr_priority_tier);
                             }
                             if known_listen_addrs.len() >= expected_listeners.max(1) {
                                 if let Some(tx) = ready_tx_opt.take() {
@@ -2493,6 +2865,10 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         SwarmEvent::ExpiredListenAddr { address, .. } => {
                             known_listen_addrs.retain(|a| a != &address);
                         }
+                        SwarmEvent::ListenerClosed { listener_id, .. } => {
+                            active_base_listeners.retain(|lid| *lid != listener_id);
+                            active_circuit_listeners.retain(|_, lid| *lid != listener_id);
+                        }
                         SwarmEvent::ExternalAddrConfirmed { address } => {
                             if !confirmed_external_addrs.contains(&address) {
                                 confirmed_external_addrs.push(address);
@@ -2501,22 +2877,27 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         SwarmEvent::ExternalAddrExpired { address } => {
                             confirmed_external_addrs.retain(|a| a != &address);
                         }
-                        SwarmEvent::OutgoingConnectionError { peer_id: Some(pid), .. } => {
-                            let remove_dead = if let Some(e) = peer_book.get_mut(&pid) {
-                                e.fail_count = e.fail_count.saturating_add(1);
-                                e.last_dial_attempt = Some(tokio::time::Instant::now());
-                                !e.is_relay && e.fail_count >= 4
-                            } else {
-                                false
-                            };
-                            if remove_dead {
-                                peer_book.remove(&pid);
-                                peer_book_dirty = true;
+                        SwarmEvent::OutgoingConnectionError { peer_id: Some(pid), error, .. } => {
+                            if !matches!(error, DialError::DialPeerConditionFalse(_))
+                                && !swarm.is_connected(&pid)
+                            {
+                                let remove_dead = if let Some(e) = peer_book.get_mut(&pid) {
+                                    e.fail_count = e.fail_count.saturating_add(1);
+                                    e.last_dial_attempt = Some(tokio::time::Instant::now());
+                                    !e.is_relay && e.fail_count >= 6
+                                } else {
+                                    false
+                                };
+                                if remove_dead {
+                                    peer_book.remove(&pid);
+                                    peer_book_dirty = true;
+                                }
                             }
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                             let now = tokio::time::Instant::now();
                             let remote_addr = endpoint.get_remote_address().clone();
+                            connected_endpoints.insert(peer_id, remote_addr.clone());
                             last_activity.insert(peer_id, now);
                             low_power_relay_backoff_secs = 15;
                             last_low_power_relay_dial = None;
@@ -2529,10 +2910,28 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             if is_known_hub {
                                 pending_relay_cooldowns.remove(&clean_remote);
                                 relay_hubs.insert(peer_id, clean_remote.clone());
-                                let mut circuit = clean_remote.clone();
-                                circuit.push(Protocol::P2p(peer_id));
+                            } else if let Some(existing) = relay_hubs.get(&peer_id) {
+                                if !is_circuit_multiaddr(&clean_remote)
+                                    && addr_priority_tier(&clean_remote)
+                                        < addr_priority_tier(existing)
+                                {
+                                    relay_hubs.insert(peer_id, clean_remote.clone());
+                                }
+                            }
+                            if (is_known_hub || relay_hubs.contains_key(&peer_id))
+                                && !active_circuit_listeners.contains_key(&peer_id)
+                            {
+                                let mut circuit = relay_hubs
+                                    .get(&peer_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| clean_remote.clone());
+                                if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
+                                    circuit.push(Protocol::P2p(peer_id));
+                                }
                                 circuit.push(Protocol::P2pCircuit);
-                                let _ = swarm.listen_on(circuit);
+                                if let Ok(lid) = swarm.listen_on(circuit) {
+                                    active_circuit_listeners.insert(peer_id, lid);
+                                }
                             }
                             if endpoint.is_dialer() {
                                 add_kad_peer_addr_bounded(
@@ -2650,6 +3049,11 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
                         }
                         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                            connected_endpoints.remove(&peer_id);
+                            if let Some(lid) = active_circuit_listeners.remove(&peer_id) {
+                                let _ = swarm.remove_listener(lid);
+                            }
+                            known_listen_addrs.retain(|a| !is_circuit_via_peer(a, peer_id));
                             relay_fast_polls.remove(&peer_id);
                             last_relay_poll.remove(&peer_id);
                             for st in tracked.values_mut() {
@@ -2666,6 +3070,13 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     false
                                 }
                             });
+                            if count == 0 {
+                                low_power_relay_backoff_secs = 15;
+                                last_low_power_relay_dial = None;
+                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(1));
+                            } else if relay_hubs.contains_key(&peer_id) {
+                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(2));
+                            }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
                             let now = tokio::time::Instant::now();
@@ -2696,24 +3107,44 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             );
                             peer_book_dirty |= changed;
                             // If this peer volunteers as a relay and we need a relay hub, reserve a circuit!
+                            // Prefer global IPv6 or public IPv4 relays; avoid letting private-only LAN relays
+                            // crowd out global IPv6 relays.
                             if supports_relay_hop
                                 && !relay_active
                                 && !relay_hubs.contains_key(&peer_id)
                                 && relay_hubs.len() < 2
                             {
-                                if let Some(base) = addrs_for_book
+                                let chosen = addrs_for_book
                                     .iter()
                                     .find(|a| !is_circuit_multiaddr(a) && is_global_ipv6_multiaddr(a))
-                                    .or_else(|| addrs_for_book.iter().find(|a| !is_circuit_multiaddr(a)))
-                                    .cloned()
-                                {
-                                    relay_hubs.insert(peer_id, base.clone());
-                                    let mut circuit = base;
-                                    if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
-                                        circuit.push(Protocol::P2p(peer_id));
+                                    .or_else(|| {
+                                        addrs_for_book.iter().find(|a| {
+                                            !is_circuit_multiaddr(a) && is_public_ipv4_multiaddr(a)
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        if allow_loopback || relay_hubs.is_empty() {
+                                            addrs_for_book
+                                                .iter()
+                                                .find(|a| !is_circuit_multiaddr(a))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .cloned();
+                                if let Some(mut base) = chosen {
+                                    if matches!(base.iter().last(), Some(Protocol::P2p(_))) {
+                                        base.pop();
                                     }
-                                    circuit.push(Protocol::P2pCircuit);
-                                    let _ = swarm.listen_on(circuit);
+                                    relay_hubs.insert(peer_id, base.clone());
+                                    if !active_circuit_listeners.contains_key(&peer_id) {
+                                        let mut circuit = base;
+                                        circuit.push(Protocol::P2p(peer_id));
+                                        circuit.push(Protocol::P2pCircuit);
+                                        if let Ok(lid) = swarm.listen_on(circuit) {
+                                            active_circuit_listeners.insert(peer_id, lid);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2884,6 +3315,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &mut tracked,
                                         local_peer_id,
                                         &relay_hubs,
+                                        &peer_book,
+                                        &known_listen_addrs,
                                         &mut kad_addrs,
                                         app_foreground,
                                         allow_loopback,
@@ -3135,6 +3568,8 @@ fn handle_inbound_response(
     tracked: &mut HashMap<String, TrackedStream>,
     local_peer_id: PeerId,
     relay_hubs: &HashMap<PeerId, Multiaddr>,
+    peer_book: &HashMap<PeerId, PeerBookEntry>,
+    known_listen_addrs: &[Multiaddr],
     kad_addrs: &mut HashMap<PeerId, Vec<Multiaddr>>,
     app_foreground: bool,
     allow_loopback: bool,
@@ -3347,7 +3782,18 @@ fn handle_inbound_response(
                     {
                         dial_cooldowns.insert(other_pid, now);
                         dial_budget -= 1;
-                        let _ = swarm.dial(circuit);
+                        let known_addrs = peer_book
+                            .get(&other_pid)
+                            .map(|e| e.addrs.as_slice())
+                            .unwrap_or(&[]);
+                        let dial_addrs = build_dial_addrs_for_peer(
+                            other_pid,
+                            known_addrs,
+                            Some(&circuit),
+                            known_listen_addrs,
+                            allow_loopback,
+                        );
+                        let _ = dial_peer_ipv6_first(swarm, other_pid, dial_addrs, false);
                     }
                 }
             }
@@ -6150,6 +6596,212 @@ mod p2p_mesh_tests {
             .await
             .expect("enabled autonat should promptly produce probe event");
             assert!(got_ready);
+        });
+    }
+
+    #[test]
+    fn ipv6_first_priority_peer_book_merge_and_dial_ordering() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pid = PeerId::random();
+            let hub = PeerId::random();
+            let now = tokio::time::Instant::now();
+
+            let global_v6: Multiaddr = "/ip6/2804:389:c2a1:c52d::1/udp/46121/quic-v1".parse().unwrap();
+            let pub_v4: Multiaddr = "/ip4/8.8.8.8/tcp/41017".parse().unwrap();
+            let cgnat_v4: Multiaddr = "/ip4/100.64.10.5/udp/38471/quic-v1".parse().unwrap();
+            let off_lan_v4: Multiaddr = "/ip4/10.47.55.84/udp/38471/quic-v1".parse().unwrap();
+            let same_lan_v4: Multiaddr = "/ip4/192.168.15.200/tcp/41017".parse().unwrap();
+            let v6_circuit: Multiaddr = format!("/ip6/2804:14c:87d0:51b5::100/tcp/41017/p2p/{hub}/p2p-circuit")
+                .parse()
+                .unwrap();
+            let pub_v4_circuit: Multiaddr = format!("/ip4/1.1.1.1/tcp/41017/p2p/{hub}/p2p-circuit")
+                .parse()
+                .unwrap();
+            let lan_circuit: Multiaddr = format!("/ip4/192.168.15.147/tcp/41017/p2p/{hub}/p2p-circuit")
+                .parse()
+                .unwrap();
+
+            assert_eq!(addr_priority_tier(&global_v6), 0);
+            assert_eq!(addr_priority_tier(&pub_v4), 1);
+            assert_eq!(addr_priority_tier(&cgnat_v4), 2);
+            assert_eq!(addr_priority_tier(&off_lan_v4), 2);
+            assert_eq!(addr_priority_tier(&same_lan_v4), 2);
+            assert_eq!(addr_priority_tier(&v6_circuit), 3);
+            assert_eq!(addr_priority_tier(&pub_v4_circuit), 4);
+            assert_eq!(addr_priority_tier(&lan_circuit), 5);
+
+            // CGNAT/private arrives first, then lower-tier slots fill, then global_v6 arrives later:
+            // merge must never evict global_v6 and must sort global_v6 to addrs[0].
+            let mut book: HashMap<PeerId, PeerBookEntry> = HashMap::new();
+            assert!(upsert_peer_book(
+                &mut book,
+                pid,
+                [cgnat_v4.clone(), off_lan_v4.clone()],
+                None,
+                now,
+                false,
+                false,
+            ));
+            for port in 40001u16..40008u16 {
+                let extra: Multiaddr = format!("/ip4/10.47.55.84/tcp/{port}").parse().unwrap();
+                upsert_peer_book(&mut book, pid, [extra], None, now, false, false);
+            }
+            assert!(upsert_peer_book(
+                &mut book,
+                pid,
+                [global_v6.clone(), v6_circuit.clone()],
+                None,
+                now,
+                false,
+                false,
+            ));
+            let stored = &book[&pid].addrs;
+            assert_eq!(stored.len(), MAX_BOOK_ADDRS_PER_PEER);
+            assert_eq!(stored[0], global_v6);
+            assert!(stored.contains(&v6_circuit) || stored.iter().filter(|a| !is_circuit_multiaddr(a)).count() == MAX_BOOK_ADDRS_PER_PEER);
+
+            // Dial ordering: Direct Global IPv6 -> Same-subnet LAN -> Direct Public IPv4 -> Global IPv6 Circuit -> Public IPv4 Circuit -> Off-subnet Private / CGNAT / Private Circuit
+            let local_listen: Vec<Multiaddr> = vec![
+                "/ip6/2804:7f4:32c1:6d58::1/tcp/37227".parse().unwrap(),
+                "/ip4/192.168.15.147/tcp/37227".parse().unwrap(),
+            ];
+            let dial_list = build_dial_addrs_for_peer(
+                pid,
+                &[
+                    off_lan_v4.clone(),
+                    cgnat_v4.clone(),
+                    lan_circuit.clone(),
+                    pub_v4_circuit.clone(),
+                    v6_circuit.clone(),
+                    pub_v4.clone(),
+                    same_lan_v4.clone(),
+                    global_v6.clone(),
+                ],
+                None,
+                &local_listen,
+                false,
+            );
+            let p2p_suffixed = |ma: &Multiaddr| ma.clone().with_p2p(pid).unwrap();
+            assert_eq!(
+                dial_list,
+                vec![
+                    p2p_suffixed(&global_v6),
+                    p2p_suffixed(&same_lan_v4),
+                    p2p_suffixed(&pub_v4),
+                    p2p_suffixed(&v6_circuit),
+                    p2p_suffixed(&pub_v4_circuit),
+                    p2p_suffixed(&off_lan_v4),
+                    p2p_suffixed(&cgnat_v4),
+                    p2p_suffixed(&lan_circuit),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn dns_selection_prefers_global_ipv6_over_ipv4() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let pub_v4 = SocketAddr::from((Ipv4Addr::new(177, 10, 20, 30), 41017));
+        let priv_v4 = SocketAddr::from((Ipv4Addr::new(192, 168, 15, 10), 41017));
+        let cgnat_v4 = SocketAddr::from((Ipv4Addr::new(100, 64, 1, 2), 41017));
+        let global_v6 = SocketAddr::from((Ipv6Addr::new(0x2804, 0x14c, 0x87d0, 0x51b5, 0, 0, 0, 0x100), 41017));
+        let ula_v6 = SocketAddr::from((Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 41017));
+        let lo_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 41017));
+
+        assert_eq!(
+            select_preferred_socket_addr(&[priv_v4, pub_v4, ula_v6, global_v6]),
+            Some(global_v6)
+        );
+        assert_eq!(
+            select_preferred_socket_addr(&[cgnat_v4, priv_v4, pub_v4]),
+            Some(pub_v4)
+        );
+        assert_eq!(
+            select_preferred_socket_addr(&[lo_v6, ula_v6, pub_v4]),
+            Some(ula_v6)
+        );
+        assert_eq!(select_preferred_socket_addr(&[priv_v4]), Some(priv_v4));
+        assert_eq!(select_preferred_socket_addr(&[]), None);
+    }
+
+    #[test]
+    fn relay_circuit_re_reserved_after_refresh_network_and_reconnect() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let relay_listen: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()].into_iter().collect();
+            let relay_cfg = assoc::Association::derive_iter([
+                (fit!("listen"), relay_listen.fit()),
+                (fit!("relay-server"), "always".to_string().fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("db"), ":memory:".to_string().fit()),
+            ])
+            .fit();
+            let relay = peer_start(relay_cfg).into_future().await.expect("relay start");
+            let relay_info = peer_runtime_info(relay.clone())
+                .into_future()
+                .await
+                .expect("relay info");
+            let relay_full: Multiaddr = relay_info.listen_addrs[0].parse().expect("relay ma");
+            let (_, relay_base) = extract_peer_id_from_multiaddr(&relay_full).expect("relay base");
+
+            let client_listen: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()].into_iter().collect();
+            let client_cfg = assoc::Association::derive_iter([
+                (fit!("listen"), client_listen.fit()),
+                (fit!("relay-server"), "never".to_string().fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("db"), ":memory:".to_string().fit()),
+            ])
+            .fit();
+            let client = peer_start(client_cfg).into_future().await.expect("client start");
+
+            let _ = peer_relay(client.clone(), relay_base.to_string().fit())
+                .into_future()
+                .await
+                .expect("peer_relay");
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let info = peer_runtime_info(client.clone())
+                        .into_future()
+                        .await
+                        .expect("client info");
+                    if info.listen_addrs.iter().any(|a| a.contains("/p2p-circuit")) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("client should reserve initial relay circuit");
+
+            // RefreshNetwork clears active_circuit_listeners & known_listen_addrs and dials
+            // relay_hubs with PeerCondition::Always even after pending_relay_addrs is empty.
+            let _ = peer_refresh_network(client.clone())
+                .into_future()
+                .await
+                .expect("peer_refresh_network");
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let info = peer_runtime_info(client.clone())
+                        .into_future()
+                        .await
+                        .expect("client info after refresh");
+                    if info.listen_addrs.iter().any(|a| a.contains("/p2p-circuit")) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("client should re-reserve relay circuit after RefreshNetwork");
+
+            let _ = peer_stop(client).into_future().await;
+            let _ = peer_stop(relay).into_future().await;
         });
     }
 }
