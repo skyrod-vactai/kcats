@@ -4,7 +4,7 @@
 
 # Other Documentation
 * [Lexicon](https://skyrod-vactai.github.io/kcats/lexicon.html)
-* [The Implementation](https://skyrod-vactai.github.io/kcats/production.html)
+* [The Implementation](https://skyrod-vactai.github.io/kcats/kcats.html)
 
 # Contributing
 
@@ -15,7 +15,7 @@ Use github issues https://github.com/skyrod-vactai/kcats/issues if that's easies
 Recommended: Instead of opening a github issue, create a fork and add a TODO subheading to the Issues heading in the respective `.org` file. You can edit org files right on github, in your own fork.
 
 
-* For bugs add issues here under Issues heading in production.org
+* For bugs add issues here under Issues heading in kcats.org
 * For documentation problems add issues here under Issues heading in book-of-kcats.org
 
 Then submit it as a pull request. 
