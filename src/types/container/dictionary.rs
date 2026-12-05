@@ -28,6 +28,7 @@ pub struct Entry {
     pub definition: Executable,
     pub namespace: Namespace,
     pub doc: Option<String>,
+    pub names: Vec<String>,
 }
 
 impl Eq for Entry {}
@@ -148,6 +149,15 @@ impl Entry {
                 }),
                 "namespace" => Some(self.namespace.fit()),
                 "doc" => self.doc.clone().map(|x| x.fit()),
+                "names" => {
+                    if self.names.is_empty() {
+                        None
+                    } else {
+                        Some(Item::List(Box::new(
+                            self.names.iter().cloned().map(|s| s.fit()).collect(),
+                        )))
+                    }
+                }
                 _ => None,
             },
             _ => None,
@@ -156,7 +166,7 @@ impl Entry {
 
     pub fn contains_key(&self, key: &assoc::KeyItem) -> bool {
         types::Word::try_derive(key.clone())
-            .is_ok_and(|ref w| matches!(w.fit(), "examples" | "spec" | "definition" | "doc"))
+            .is_ok_and(|ref w| matches!(w.fit(), "examples" | "spec" | "definition" | "doc" | "names"))
     }
 }
 
@@ -383,6 +393,9 @@ fn merge_entries(orig: &mut Entry, new: Entry) {
     orig.examples = new.examples;
     orig.spec = new.spec;
     orig.doc = new.doc;
+    if !new.names.is_empty() {
+        orig.names = new.names;
+    }
     // Don't overwrite namespace, should be the same anyway.  Don't
     // blindly overwrite the definition, this could be an axiom word
     // where we've left the definition out, and we're merging with the
@@ -469,7 +482,8 @@ impl Dict for Words {
             let mut word: WordData = Word::try_derive(k).unwrap().as_ref().clone();
             word.namespace = Some(namespace);
             let iter: Box<dyn Iterator<Item = Item>> = def.try_fit().unwrap();
-            let new_entry: Entry = iter.try_fit().unwrap();
+            let mut new_entry: Entry = iter.try_fit().unwrap();
+            new_entry.namespace = namespace;
             let new_entry2 = new_entry.clone();
 
             dict.entry(word.fit())
@@ -477,6 +491,9 @@ impl Dict for Words {
                     e.examples = new_entry.examples;
                     e.spec = new_entry.spec;
                     e.doc = new_entry.doc;
+                    if !new_entry.names.is_empty() {
+                        e.names = new_entry.names;
+                    }
                     e.namespace = namespace;
                     // Don't overwrite the definition, this should be
                     // an axiom word where we've left the
@@ -519,6 +536,7 @@ impl Dict for Words {
 
                 namespace: *ns,
                 doc: None,
+                names: Vec::new(),
             };
             let mut bw = bw.as_ref().clone();
             bw.namespace = Some(*ns);
@@ -684,6 +702,14 @@ impl IntoIterator for Entry {
         if let Some(d) = self.doc {
             v.push((fit!("doc"), d.fit()))
         }
+        if !self.names.is_empty() {
+            v.push((
+                fit!("names"),
+                Item::List(Box::new(
+                    self.names.into_iter().map(|s| s.fit()).collect(),
+                )),
+            ));
+        }
         v.push((fit!("namespace"), self.namespace.as_ref().clone().fit()));
         Box::new(v.into_iter())
     }
@@ -718,6 +744,7 @@ impl TryDerive<Box<dyn Iterator<Item = Item>>> for Entry {
         let mut spec: Option<Spec> = None;
         let mut namespace: Namespace = Default::default();
         let mut doc: Option<String> = None;
+        let mut names: Vec<String> = Vec::new();
         for i in iter {
             let (k, v): (assoc::KeyItem, Item) = i.try_fit()?;
             //println!("k: {:?}, v: {:?}", k, v);
@@ -731,6 +758,17 @@ impl TryDerive<Box<dyn Iterator<Item = Item>>> for Entry {
                 namespace = v.try_fit().unwrap_or_default();
             } else if k == fit!("doc") {
                 doc = v.try_fit().ok();
+            } else if k == fit!("names") {
+                if let Ok(l) = coll::List::try_derive(v) {
+                    names = l
+                        .iter()
+                        .filter_map(|item| match item {
+                            Item::String(s) => Some((**s).clone()),
+                            Item::Word(w) => Some(w.data.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                }
             } else {
                 continue;
             }
@@ -741,6 +779,7 @@ impl TryDerive<Box<dyn Iterator<Item = Item>>> for Entry {
             spec,
             namespace,
             doc,
+            names,
         })
     }
 }
@@ -802,6 +841,12 @@ impl Derive<Entry> for assoc::Associative {
         d.examples.and_then(|l| a.insert(fit!("examples"), l.fit()));
         d.spec.and_then(|l| a.insert(fit!("spec"), l.fit()));
         d.doc.and_then(|l| a.insert(fit!("doc"), l.fit()));
+        if !d.names.is_empty() {
+            a.insert(
+                fit!("names"),
+                Item::List(Box::new(d.names.into_iter().map(|s| s.fit()).collect())),
+            );
+        }
         a.insert(fit!("namespace"), d.namespace.as_ref().clone().fit());
 
         if let Executable::Derived(d) = d.definition {
