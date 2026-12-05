@@ -162,10 +162,6 @@ impl TryDerive<Item> for Stack {
 }
 
 impl StackData {
-    pub fn replace1(&mut self, item: Item) {
-        self.tos = Some(item);
-    }
-
     pub fn replace2(&mut self, item: Item) {
         self.tos = Some(item);
         self.nos = self.nnd.take();

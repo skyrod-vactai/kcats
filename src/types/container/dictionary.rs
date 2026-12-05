@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::hash::Hash;
-use std::mem;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -127,11 +126,6 @@ impl Derive<Namespace> for Item {
     }
 }
 
-impl IntoList for Vec<Namespace> {}
-impl IntoList for Vec<SpecElement> {}
-
-//impl Derive<Intern<Vec<u8>>> for
-
 impl Entry {
     pub fn len(&self) -> usize {
         3 // 3 fields
@@ -210,8 +204,6 @@ pub struct Dictionary {
     pub modules: Vec<Namespace>,
 }
 
-/// A namespace for the core functions
-pub static CORE: OnceLock<Namespace> = OnceLock::new();
 pub static CORE_NAMESPACES: OnceLock<HashMap<&'static str, Namespace>> = OnceLock::new();
 
 /// A custom impl for Dictionary that doesn't dump a massive data
@@ -337,30 +329,7 @@ impl Dictionary {
             mcache.extend(by_ns.get(module).cloned().unwrap_or_default())
         }
 
-        // println!(
-        //     "Cache now selected {} words. modules: {:?}",
-        //     cache.len(),
-        //     by_ns.keys()
-        // );
-        // println!(
-        //     "resolve: contains? {:?}",
-        //     cache.get(Word::try_derive("contains?").unwrap().as_ref())
-        // );
-        //println!("Example key {:?}", cache.keys().find(|_| true));
         self.lingo = cache;
-        //println!("After resolve: {:?}", self);
-    }
-
-    pub fn using(&mut self, mut namespaces: Vec<Namespace>) {
-        // Swap so that we're putting the new namespaces as higher priority
-        // by making them first in the vec
-        mem::swap(&mut self.modules, &mut namespaces);
-        self.modules.extend(namespaces);
-        self.resolve();
-    }
-
-    pub fn loaded_namespaces(&self) -> HashSet<Namespace> {
-        self.words.iter().map(|(_, w)| w.namespace).collect()
     }
 }
 
@@ -901,16 +870,3 @@ impl TryDerive<Item> for (Word, Entry) {
         }
     }
 }
-
-// impl ToIterator for Words {
-//     type Item = assoc::Entry;
-//     type IntoIter = Box<dyn Iterator<Item = assoc::Entry>>;
-
-//     fn to_iter<'a>(self) -> Self::IntoIter {
-//         let items: Vec<_> = self
-//             .iter()
-//             .map(|(k, v)| (assoc::KeyItem::Word(k.clone().fit()), v.clone().fit()))
-//             .collect();
-//         Box::new(items.into_iter())
-//     }
-// }

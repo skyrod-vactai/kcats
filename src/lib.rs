@@ -1,6 +1,5 @@
 pub mod axiom;
 mod crypto;
-//mod enumtest;
 pub mod derivation;
 pub mod serialize;
 pub mod stdlib_hashes;
@@ -117,20 +116,6 @@ mod tests {
     use crate::list;
 
     use test_case::test_case;
-
-    //use std::{panic, sync::Once};
-
-    // static INIT: Once = Once::new();
-
-    // fn init_panic_hook() {
-    //     //println!("Installing panic hook");
-    //     INIT.call_once(|| {
-    //         panic::set_hook(Box::new(|info| {
-    //             eprintln!("panic in test: {info}");
-    //             eprintln!("{}", std::backtrace::Backtrace::capture());
-    //         }));
-    //     });
-    // }
 
     pub fn get_item(i: &coll::List, index: usize) -> Option<Item> {
         i.get(index).cloned()
@@ -416,7 +401,6 @@ mod tests {
     #[test_case("quot")]
     #[test_case("range")]
     #[test_case("read")]
-    //#[test_case("rem")]
     #[test_case("remove")]
     #[test_case("resolve")]
     #[test_case("reverse")]
@@ -461,7 +445,6 @@ mod tests {
     #[test_case(">" ; "gt")]
     #[test_case(">=" ; "gte")]
     #[test_case("addmethod")]
-    //#[test_case("assemble")]
     #[test_case("assocify")]
     #[test_case("bail")]
     #[test_case("bailer")]

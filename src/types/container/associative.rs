@@ -3,7 +3,6 @@
 //! Dictionaries, Environments, as well as generic maps (which are
 //! called "associations" in kcats)
 use super::{dictionary as dict, environment as env};
-use crate::derivation::*;
 use crate::traits::*;
 use crate::types::container as coll;
 use crate::types::container::{Count, Join, Mutey};
@@ -164,15 +163,6 @@ impl coll::Join<Association> for Association {
         Ok(self)
     }
 }
-
-// impl coll::Join<Association> for Associative {
-//     type Output = Associative;
-//     type Error = Infallible;
-//     fn join(self, other: Association) -> Result<Self::Output, Error> {
-//         let la = Association::try_from_iter(other.iter().cloned())?;
-//         self.join(Associative::Assoc(la))
-//     }
-// }
 
 impl coll::Join<Associative> for Association {
     type Output = Association;
@@ -502,16 +492,6 @@ impl Associative {
         }
     }
 }
-
-// impl ToIterator for Association {
-//     type Item = Entry;
-//     type IntoIter = Box<dyn Iterator<Item = Entry>>;
-
-//     fn to_iter<'a>(self) -> Self::IntoIter {
-//         let items: Vec<_> = self.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-//         Box::new(items.into_iter())
-//     }
-// }
 
 impl IntoIterator for Associative {
     type Item = Entry;

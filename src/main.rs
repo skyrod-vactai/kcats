@@ -1,5 +1,4 @@
 //! The main kcats module, that executes the kcats interpreter. See [main]
-//mod default;
 
 use kcats::axiom;
 use kcats::config::configure_platform;

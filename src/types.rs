@@ -67,25 +67,6 @@ impl TryDerive<String> for Word {
     }
 }
 
-impl TryCast<String> for Word {
-    fn try_cast(s: String) -> Result<Self, String> {
-        // Fast conversion: if it fails, return the original string
-        match serialize::parse(s.clone()) {
-            Ok(mut l) => {
-                if l.len() == 1 {
-                    match l.pop_front().unwrap() {
-                        Item::Word(w) => Ok(w),
-                        _ => Err(s),
-                    }
-                } else {
-                    Err(s)
-                }
-            }
-            Err(_) => Err(s),
-        }
-    }
-}
-
 /// A macro for creating Word Items from literal strings in code,
 /// panics if the strings are not valid Words. But that should happen
 /// at compile time because it can only be used on literals.
@@ -101,61 +82,9 @@ macro_rules! fit {
     }};
 }
 
-/// A macro to convert from one enum type to another (assuming variant names match.)
-/// enum Foo {
-///     Var(i32),
-///     Other(String),
-///     Another(bool),
-/// }
-///
-/// enum Bar {
-///     Var(i32),
-///     Other(String),
-///     Another(bool),
-/// }
-///
-/// fn main() {
-///     let foo = Foo::Var(42);
-///     let bar = convert_enum!(foo, Foo, Bar, [Var, Other, Another]);
-/// }
-#[macro_export]
-macro_rules! convert_enum {
-    ($value:expr, $from:ident, $to:ident, [$($variant:ident),* $(,)?] $(, $pattern:pat => $result:expr)* $(,)?) => {{
-        use $from::*;
-        match $value {
-            $(
-                $variant(inner) => $to::$variant(inner),
-            )*
-            $(
-                $pattern => $result,
-            )*
-        }
-    }};
-}
-
-/// Fallible: source → subset target (some variants may not exist)
-#[macro_export]
-macro_rules! try_convert_enum {
-    ($value:expr, $from:ident => $to:ident, [$($variant:ident),* $(,)?], $err:expr) => {{
-        use $from::*;
-        match $value {
-            $(
-                $variant(inner) => Ok($to::$variant(inner)),
-            )*
-            other => Err($err(other)),
-        }
-    }};
-}
-
 impl TryDerive<&str> for Word {
     fn try_derive(s: &str) -> Result<Self, Error> {
         Word::try_derive(s.to_string())
-    }
-}
-
-impl TryCast<&str> for Word {
-    fn try_cast(s: &str) -> Result<Self, &str> {
-        Word::try_cast(s.to_string()).map_err(|_| s)
     }
 }
 
@@ -194,7 +123,6 @@ pub type Char = char;
 // Some static values for commonly used words
 lazy_static! {
     pub static ref S_ASSOC: Word = fit!("association");
-    pub static ref S_BOOLEAN: Word = fit!("boolean");
     pub static ref S_BYTES: Word = fit!("bytes");
     pub static ref S_CHAR: Word = fit!("character");
     pub static ref S_DICTIONARY: Word = fit!("dictionary");
@@ -213,33 +141,6 @@ lazy_static! {
     pub static ref S_SIZED: Word = fit!("sized");
     pub static ref S_STRING: Word = fit!("string");
     pub static ref S_WORD: Word = fit!("word");
-    pub static ref S_SET: Word = fit!("set");
-}
-
-use std::any::TypeId;
-
-/// A function to give the name of a type, useful for specs and errors
-pub fn get_name<T: 'static>() -> &'static Word {
-    match TypeId::of::<T>() {
-        t if t == TypeId::of::<Vec<u8>>() => &S_BYTES,
-        t if t == TypeId::of::<String>() || t == TypeId::of::<&str>() => &S_STRING,
-        t if t == TypeId::of::<Word>() => &S_WORD,
-        t if t == TypeId::of::<coll::List>() => &S_LIST,
-        t if t == TypeId::of::<Item>() => &S_ITEM,
-        t if t == TypeId::of::<coll::Set>() => &S_SET,
-        t if t == TypeId::of::<coll::Dispenser>() => &S_DISPENSER,
-        t if t == TypeId::of::<coll::Receptacle>() => &S_RECEPTACLE,
-        t if t == TypeId::of::<coll::Sized>() => &S_SIZED,
-        t if t == TypeId::of::<assoc::Associative>() || t == TypeId::of::<assoc::Association>() => {
-            &S_ASSOC
-        }
-        t if t == TypeId::of::<Error>() => &S_ERROR,
-        t if t == TypeId::of::<env::Environment>() => &S_ENVIRONMENT,
-        t if t == TypeId::of::<dict::Dictionary>() => &S_DICTIONARY,
-        t if t == TypeId::of::<number::Number>() => &S_NUMBER,
-        t if t == TypeId::of::<Char>() => &S_CHAR,
-        _ => &S_ITEM,
-    }
 }
 
 /// A kcats data value.
@@ -377,7 +278,6 @@ impl Item {
             Item::Program(p) => p.is_empty(),
             Item::Nothing => true,
             _ => false,
-            //try_convert_enum!(item, Item => Sized, [Bytes, String, List, Associative, Set, Program], |i| Self::DeriveError::expected(fit!("sized"), i) )
         }
     }
 }
@@ -506,15 +406,6 @@ impl TryDerive<Item> for String {
     }
 }
 
-impl TryCast<Item> for String {
-    fn try_cast(value: Item) -> Result<Self, Item> {
-        match value {
-            Item::String(s) => Ok(*s),
-            i => Err(i),
-        }
-    }
-}
-
 /// Converts Item to Word but also considers a quoted word as a word,
 /// eg \[foo\] -> foo.
 impl TryDerive<Item> for Word {
@@ -566,15 +457,6 @@ impl TryDerive<Item> for char {
                 None => Err(Error::expected(fit!("character-encoding"), Item::Int(i))),
             },
             b => Err(Error::expected(fit!("character"), b)),
-        }
-    }
-}
-
-impl TryCast<Item> for char {
-    fn try_cast(value: Item) -> Result<Self, Item> {
-        match value {
-            Item::Char(c) => Ok(c),
-            i => Err(i),
         }
     }
 }
@@ -703,23 +585,6 @@ impl<T: TryDerive<Item>> TryDerive<Item> for Vec<T> {
         // First try to convert the Item to an IntoIterator<Item>
         let it: Box<dyn Iterator<Item = Item>> = value.try_fit()?;
         it.map(T::try_derive).collect()
-    }
-}
-
-impl<T: TryCast<Item>> TryCast<Item> for Vec<T> {
-    fn try_cast(value: Item) -> Result<Self, Item> {
-        let original = value.clone();
-        let it: Result<Box<dyn Iterator<Item = Item>>, _> = TryFit::try_fit(value);
-        if let Ok(it) = it {
-            let res: Result<Vec<T>, Item> = it
-                .map(|item| {
-                    T::try_cast(item).map_err(|_| Item::Word(Word::default())) // Placeholder failure
-                })
-                .collect();
-            res.map_err(|_| original)
-        } else {
-            Err(original)
-        }
     }
 }
 

@@ -17,18 +17,11 @@ use std::convert::Infallible;
 pub struct Error {
     pub data: assoc::Association,
     pub is_handled: bool,
-    pub cause: Option<Box<Error>>,
 }
 
 impl Identity for Error {}
 
 impl Error {
-    /// Nests another error as the cause of this error.
-    pub fn nest(mut self, cause: Error) -> Self {
-        self.cause = Some(Box::new(cause));
-        self
-    }
-
     /// Creates a new error.
     pub fn create<T: Fit<Item>>(asked: coll::List, reason: &str, actual: Option<T>) -> Error {
         // let bt = backtrace::Backtrace::new();
@@ -44,7 +37,6 @@ impl Error {
         Error {
             is_handled: false,
             data: std::sync::Arc::new(data.rewrap::<assoc::AssociationContent, assoc::Entry>()),
-            cause: None,
         }
     }
 
@@ -94,16 +86,8 @@ impl Error {
         )
     }
 
-    pub fn negative(actual: Int) -> Error {
-        Error::too_small(actual, 0)
-    }
-
     pub fn too_small(actual: Int, expected: Int) -> Error {
         Error::create(list!(expected, ">="), "number too small", Some(actual))
-    }
-
-    pub fn too_large(actual: Int, expected: Int) -> Error {
-        Error::create(list!(expected, "<="), "number too large", Some(actual))
     }
 
     pub fn out_of_range(actual: Int, min: Int, max: Int) -> Error {
@@ -128,14 +112,6 @@ impl Error {
         let d = e.data.mutate();
         d.insert(fit!("expected-program"), expected_prog.fit());
         e
-    }
-
-    pub fn test_assertion(
-        program: coll::List,
-        expected_prog: coll::List,
-        actual_stack: coll::List,
-    ) -> Error {
-        Self::test_assertion_with_reason(program, expected_prog, actual_stack, "assertion failed")
     }
 
     pub fn reason(&self) -> Option<&Item> {
@@ -232,7 +208,6 @@ impl TryDerive<Box<dyn Iterator<Item = Item>>> for Error {
         Ok(Error {
             data,
             is_handled: false,
-            cause: None,
         })
     }
 }
@@ -248,7 +223,6 @@ impl TryDerive<assoc::Associative> for Error {
                     Ok(Error {
                         data: a.clone(),
                         is_handled: true,
-                        cause: None,
                     })
                 }
             }

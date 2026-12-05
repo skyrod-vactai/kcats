@@ -1,19 +1,5 @@
 use crate::derivation::*;
 
-/// a trait that marks iterable types that can return arbitrary
-/// numbers of items. For example lists, maps, etc. But not things
-/// like Result or Option.
-pub trait IntoList {}
-
-// impl<T> ToIterator for Vec<T> {
-//     type Item = T;
-//     type IntoIter = std::vec::IntoIter<T>;
-
-//     fn to_iter(self) -> Self::IntoIter {
-//         self.into_iter()
-//     }
-// }
-
 pub trait Fresh {
     fn fresh() -> Self;
 }

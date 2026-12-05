@@ -10,12 +10,9 @@ use std::sync::Arc;
 pub enum Op {
     Push(Item),
     Call(Word),
-    Execute(Arc<Chunk>),
     Dip(Arc<Chunk>),
     Shield(Arc<Chunk>),
     Jump(isize),
-    JumpIfTrue(isize),
-    JumpIfFalse(isize),
     JumpIfFalseKeepIfTrue(isize),
     
     // Loop counters

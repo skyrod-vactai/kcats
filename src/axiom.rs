@@ -28,8 +28,6 @@ use std::default::Default;
 use std::mem;
 use std::str::Utf8Error;
 use std::sync::Arc;
-//#[cfg(feature = "httpclient")]
-//use surf;
 
 pub type ItemResult = Result<Item, Error>;
 
@@ -201,14 +199,12 @@ fn f_stack2_async(
         let y = env.pop();
         match f(x, y) {
             Sometime::Now(r) => {
-                if r.is_ok() {}
                 env.push(r);
                 StepResult::Done
             }
             Sometime::Future(r) => {
                 let mut env_owned = std::mem::replace(env, Environment::empty());
                 StepResult::Async(Box::pin(r.map(move |r| {
-                    if r.is_ok() {}
                     env_owned.push(r);
                     env_owned
                 })))
@@ -428,11 +424,7 @@ lazy_static! {
         ("sort-indexed", Box::leak(Box::new(f_stack1(sort_by_key)))),
         ("-", Box::leak(Box::new(f_stack2(ok2(minus))))),
         ("/", Box::leak(Box::new(f_stack2(div)))),
-        //("<", Box::leak(Box::new(f_stack2(lt)))),
-        //("<=", Box::leak(Box::new(f_stack2(lte)))),
         ("=", Box::leak(Box::new(eq))),
-        //(">", Box::leak(Box::new(f_stack2(gt)))),
-        //(">=", Box::leak(Box::new(f_stack2(gte)))),
         ("abs", Box::leak(Box::new(f_stack1(ok1(abs))))),
         ("and", Box::leak(Box::new(f_stack2(ok2(and))))),
         ("animate", Box::leak(Box::new(animate))),
@@ -466,7 +458,6 @@ lazy_static! {
         ("dec", Box::leak(Box::new(f_stack1(ok1(dec))))),
         ("decache", Box::leak(Box::new(f_result(read_blob)))),
         ("disassemble", Box::leak(Box::new(f_result(disassemble)))),
-       // ("decide", Box::leak(Box::new(decide))),
         ("decodejson", Box::leak(Box::new(f_stack1(decode_json)))),
         ("dictmerge", Box::leak(Box::new(f_result(dictmerge)))),
         ("difference", Box::leak(Box::new(f_stack2(difference)))),
@@ -506,7 +497,6 @@ lazy_static! {
             Box::leak(Box::new(f_stack1(crate::types::container::pipe::fs::file_out))),
         ),
         ("finished?", Box::leak(Box::new(f_stack1(ok1(is_finished))))),
-        //("first", Box::leak(Box::new(f_stack1(first)))),
         ("🛟", Box::leak(Box::new(float))),
         ("floor", Box::leak(Box::new(f_stack1(ok1(floor))))),
         ("format", Box::leak(Box::new(f_stack2(format)))),
@@ -535,7 +525,6 @@ lazy_static! {
         ("lingo", Box::leak(Box::new(f_stack1(ok1(lingo))))),
         ("list?", Box::leak(Box::new(f_stack1(ok1(is_list))))),
         ("log", Box::leak(Box::new(f_stack2(log)))),
-        //("🌀", Box::leak(Box::new(loop_))),
         ("mod", Box::leak(Box::new(f_stack2(mod_)))),
         ("☯️", Box::leak(Box::new(f_stack1(ok1(not))))),
         ("namespace", Box::leak(Box::new(f_stack2(ok2(namespace))))),
@@ -610,7 +599,6 @@ lazy_static! {
             "verify",
             Box::leak(Box::new(f_stack3(crate::crypto::verify))),
         ),
-        //("version", Box::leak(Box::new(f_stack2(version)))),
         ("word", Box::leak(Box::new(f_stack1(|i: crate::types::Item| Word::try_derive(i))))),
         ("word?", Box::leak(Box::new(f_stack1(ok1(is_word))))),
         ("🎁", Box::leak(Box::new(wrap))),
@@ -753,22 +741,6 @@ pub fn is_zero(i: Number) -> bool {
 
 pub fn is_empty(i: Item) -> bool {
     i.is_empty()
-}
-
-pub fn gt(i: Number, j: Number) -> bool {
-    Number::gt(i, j)
-}
-
-pub fn lt(i: Number, j: Number) -> bool {
-    Number::lt(i, j)
-}
-
-pub fn gte(i: Number, j: Number) -> bool {
-    Number::gte(i, j)
-}
-
-pub fn lte(i: Number, j: Number) -> bool {
-    Number::lte(i, j)
 }
 
 pub fn join(i: coll::Sized, j: coll::Sized) -> Result<coll::Sized, Error> {
@@ -916,11 +888,6 @@ pub fn is_list(i: Item) -> bool {
         .map(|s| matches!(s, coll::Sized::List(_)))
         .unwrap_or(false)
 }
-
-// pub fn first(c: coll::Sized) -> ItemResult {
-//     let (_, i) = c.take();
-//     Ok(i.fit())
-// }
 
 pub fn last(c: coll::Sized) -> Item {
     c.into_iter().last().unwrap_or_default()
@@ -1080,44 +1047,6 @@ pub fn branch(env: &mut Environment) -> StepResult {
         }
     }
     StepResult::Done
-}
-
-pub fn step(env: &mut Environment) -> StepResult {
-    fn finish(
-        env: &mut Environment,
-        r: Result<Option<Item>, Error>,
-        dispenser: coll::Dispenser,
-        p: coll::List,
-    ) {
-        if let Some(litem) = coll::result_to_option(r) {
-            // prepare the next iteration. First we execute p, then we
-            // push the remaining dispenser and a new copy of p. Do
-            // this even if the dispenser is currently empty. step is
-            // still the next instruction, so we don't pop it off.
-            env.program.prepend(list![dispenser, p.clone()]);
-            env.program.prepend(p);
-            env.push(litem);
-        } else {
-            // if the container is empty, just pop off 'step' and we're done
-        }
-    }
-    let p = coll::List::try_derive(env.pop()).expect("stack spec guarantees List");
-    let dispenser =
-        coll::Dispenser::try_derive(env.pop()).expect("stack spec guarantees Dispenser");
-    match dispenser.take() {
-        Sometime::Now((r, dispenser)) => {
-            finish(env, r, dispenser, p);
-            StepResult::Done
-        }
-        Sometime::Future(f) => {
-            let mut env_owned = std::mem::replace(env, Environment::empty());
-            StepResult::Async(Box::pin(async move {
-                let (r, dispenser) = f.await;
-                finish(&mut env_owned, r, dispenser, p);
-                env_owned
-            }))
-        }
-    }
 }
 
 pub fn range(from: Int, to: Int, stepby: Int) -> coll::List {
@@ -1504,17 +1433,6 @@ pub fn eval_step(env: &mut Environment) -> StepResult {
                 }
                 StepResult::Done
             }
-            crate::types::container::program::Op::Execute(chunk) => {
-                env.program
-                    .push_frame(crate::types::container::program::Frame {
-                        chunk,
-                        ip: 0,
-                        loop_counters: vec![],
-                        restore_items: vec![],
-                        restore_stack: None,
-                    });
-                StepResult::Done
-            }
             crate::types::container::program::Op::Dip(chunk) => {
                 let item = env.pop();
                 env.program
@@ -1544,28 +1462,12 @@ pub fn eval_step(env: &mut Environment) -> StepResult {
                 frame.ip = (frame.ip as isize + offset) as usize;
                 StepResult::Done
             }
-            crate::types::container::program::Op::JumpIfFalse(offset) => {
-                let item = env.pop();
-                if !is_truthy(&item) {
-                    let frame = env.program.0.last_mut().unwrap();
-                    frame.ip = (frame.ip as isize + offset) as usize;
-                }
-                StepResult::Done
-            }
             crate::types::container::program::Op::JumpIfFalseKeepIfTrue(offset) => {
                 let is_true = is_truthy(env.stack.front().unwrap_or(&crate::types::Item::List(
                     Box::new(crate::types::container::List::new()),
                 )));
                 if !is_true {
                     env.pop();
-                    let frame = env.program.0.last_mut().unwrap();
-                    frame.ip = (frame.ip as isize + offset) as usize;
-                }
-                StepResult::Done
-            }
-            crate::types::container::program::Op::JumpIfTrue(offset) => {
-                let item = env.pop();
-                if is_truthy(&item) {
                     let frame = env.program.0.last_mut().unwrap();
                     frame.ip = (frame.ip as isize + offset) as usize;
                 }
@@ -1994,12 +1896,9 @@ pub fn disassemble(env: &mut Environment) -> Result<(), Error> {
         match op {
             Op::Push(item) => list!(item.clone(), "push").fit(),
             Op::Call(w) => list!(Item::Word(*w), "call").fit(),
-            Op::Execute(chunk) => list!(chunk_to_item(chunk), "execute").fit(),
             Op::Dip(chunk) => list!(chunk_to_item(chunk), "dip").fit(),
             Op::Shield(chunk) => list!(chunk_to_item(chunk), "shield").fit(),
             Op::Jump(offset) => list!(*offset as Int, "jump").fit(),
-            Op::JumpIfTrue(offset) => list!(*offset as Int, "jump-if-true").fit(),
-            Op::JumpIfFalse(offset) => list!(*offset as Int, "jump-if-false").fit(),
             Op::JumpIfFalseKeepIfTrue(offset) => {
                 list!(*offset as Int, "jump-if-false-keep-if-true").fit()
             }
@@ -2542,15 +2441,6 @@ where
 
         self.values[idx] = Some(value);
         Ok(())
-    }
-
-    // Get a value at position (1-9)
-    #[allow(dead_code)]
-    fn get(&self, position: usize) -> Option<&T> {
-        if !(1..=9).contains(&position) {
-            return None;
-        }
-        self.values[position - 1].as_ref()
     }
 
     // Merge with another set of positional parameters

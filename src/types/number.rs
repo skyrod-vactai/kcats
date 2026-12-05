@@ -87,42 +87,6 @@ impl Number {
         }
     }
 
-    pub fn gt(i: Number, j: Number) -> bool {
-        match (i, j) {
-            (Number::Int(i), Number::Int(j)) => i > j,
-            (Number::Float(i), Number::Float(j)) => i > j,
-            (Number::Int(i), Number::Float(j)) => i as Float > j,
-            (Number::Float(i), Number::Int(j)) => i > j as Float,
-        }
-    }
-
-    pub fn lt(i: Number, j: Number) -> bool {
-        match (i, j) {
-            (Number::Int(i), Number::Int(j)) => i < j,
-            (Number::Float(i), Number::Float(j)) => i < j,
-            (Number::Int(i), Number::Float(j)) => (i as Float) < j,
-            (Number::Float(i), Number::Int(j)) => i < j as Float,
-        }
-    }
-
-    pub fn gte(i: Number, j: Number) -> bool {
-        match (i, j) {
-            (Number::Int(i), Number::Int(j)) => i >= j,
-            (Number::Float(i), Number::Float(j)) => i >= j,
-            (Number::Int(i), Number::Float(j)) => (i as Float) >= j,
-            (Number::Float(i), Number::Int(j)) => i >= j as Float,
-        }
-    }
-
-    pub fn lte(i: Number, j: Number) -> bool {
-        match (i, j) {
-            (Number::Int(i), Number::Int(j)) => i <= j,
-            (Number::Float(i), Number::Float(j)) => i <= j,
-            (Number::Int(i), Number::Float(j)) => (i as Float) <= j,
-            (Number::Float(i), Number::Int(j)) => i <= j as Float,
-        }
-    }
-
     pub fn abs(&self) -> Number {
         match self {
             Number::Int(i) => Number::Int(i.abs()),

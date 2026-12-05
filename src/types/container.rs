@@ -14,13 +14,11 @@ pub mod program;
 pub mod stack;
 
 use self::associative as assoc;
-use crate::derivation::*;
 use crate::traits::*;
 use crate::types::container::program::Program;
 use crate::types::container::{error::Error, pipe::FutureTake};
 use crate::types::number::Int;
 use crate::types::*;
-//use crate::{convert_enum, try_convert_enum};
 
 use core::fmt;
 use im;
@@ -51,15 +49,6 @@ impl Derive<List> for Item {
         Item::List(Box::new(l))
     }
 }
-
-// impl DeriveIterator<assoc::KeyItem> for Set {
-//     fn derive_iter<I>(iter: I) -> Self
-//     where
-//         I: IntoIterator<Item = assoc::KeyItem>,
-//     {
-//         sync::Arc::new(iter.into_iter().collect::<HashSet<assoc::KeyItem>>())
-//     }
-// }
 
 impl<T> Fresh for Arc<T>
 where
@@ -332,12 +321,6 @@ pub trait SimpleTake {
     fn take_simple(&mut self) -> Option<Self::Item>;
 }
 
-// pub trait DemotingTake {
-//     type Item;
-//     type Output;
-//     fn take_demoting(self) -> (Option<Self::Item>, Self::Output);
-// }
-
 pub trait Take {
     type Output;
     type Item;
@@ -481,17 +464,6 @@ impl Container<Item> for List {
         self.contains(i)
     }
 }
-
-// impl Take for List {
-//     type Item = Item;
-//     type Output = List;
-//     fn take(mut self) -> Future<(Self::Output, Result<Option<Item>, Error>)> {
-//         let v = self.mutate().pop_front();
-//         Box::pin(future::ready((self, Ok(v))))
-//     }
-// }
-
-//impl Take for
 
 impl Ordered for List {
     fn prepend(&mut self, mut items: List) {
@@ -662,42 +634,6 @@ pub fn result_to_option(r: Result<Option<Item>, Error>) -> Option<Item> {
         Ok(None) => None,
         Err(e) => Some(Item::derive(e)),
     }
-}
-
-impl Dispenser {
-    // /// Takes an item out of the [Dispenser], and returns a future
-    // /// that gives a new [Dispenser], and the [Item] that was removed
-    // /// (if there was one).
-    // pub fn take(self) -> Future<(Dispenser, Option<Item>)> {
-    //     match self {
-    //         Dispenser::Sized(mut s) => {
-    //             let v = s.take_simple();
-    //             //let (r, s) = s.take();
-    //             // i.map(|r| {
-    //             //     (Dispenser::SIzed(s), Self::result_to_option(r))
-    //             // })
-
-    //             Box::pin(future::ready((Dispenser::Sized(s), v)))
-    //         }
-    //         Dispenser::Out(mut o) => Box::pin({
-    //             let i = o.take();
-    //             i.map(|r| (Dispenser::Out(o), Self::result_to_option(r)))
-    //         }),
-    //         Dispenser::Tunnel(mut t) => Box::pin({
-    //             let i = t.take();
-    //             i.map(|r| {
-    //                 (
-    //                     Dispenser::Tunnel(t),
-    //                     match r {
-    //                         Ok(Some(i)) => Some(i),
-    //                         Ok(None) => None,
-    //                         Err(e) => Some(Item::derive(e)),
-    //                     },
-    //                 )
-    //             })
-    //         }),
-    //     }
-    // }
 }
 
 impl SimpleTake for List {
@@ -994,7 +930,6 @@ impl TryDerive<Item> for Sized {
             Item::Set(s) => Ok(Sized::Set(s)),
             Item::Program(p) => Ok(Sized::Program(*p)),
             i => Err(Error::expected(fit!("sized"), i)),
-            //try_convert_enum!(item, Item => Sized, [Bytes, String, List, Associative, Set, Program], |i| Self::NestedDeriveError::expected(fit!("sized"), i) )
         }
     }
 }
@@ -1188,8 +1123,6 @@ impl Default for Receptacle {
         Receptacle::Sized(Sized::default())
     }
 }
-
-impl IntoList for Vec<Item> {}
 
 mod serde {
     use super::{Dispenser, List, Receptacle, Sized};

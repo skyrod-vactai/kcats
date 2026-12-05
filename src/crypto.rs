@@ -24,11 +24,6 @@ pub fn hash(i: Item) -> ItemResult {
     Ok(Sha256::digest(&b).to_vec().fit())
 }
 
-#[allow(dead_code)]
-pub fn hash_bytes(contents: &[u8]) -> Vec<u8> {
-    Sha256::digest(contents).to_vec()
-}
-
 pub fn key(seed: Item) -> ItemResult {
     let sbs: Bytes = seed.try_fit().map_err(Error::derive)?;
     let secret_bytes: [u8; 32] = Sha256::digest(&sbs).into();

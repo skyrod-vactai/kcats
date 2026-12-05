@@ -1,11 +1,9 @@
 use cache::cache;
 use directories::ProjectDirs;
-//use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-//use std::path::PathBuf;
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -27,7 +25,6 @@ impl std::error::Error for MyError {}
 fn hash_and_cache(
     cache: &mut cache::Cache,
     path: &Path,
-    //mut core_module_file: Option<&mut File>,
     should_parse: bool,
     hashes: &mut HashMap<String, Vec<u8>>,
 ) -> Result<HashMap<String, (Vec<u8>, Vec<String>)>, Box<dyn Error>> {
@@ -81,15 +78,6 @@ fn hash_and_cache(
                                 }
                             })
                             .collect::<Result<Vec<String>, edn_format::ParserError>>()?;
-                        // for name in names {
-                        //     writeln!(
-                        //         f,
-                        //         "    m.insert(\"{}\", &{:?});",
-                        //         name,
-                        //         hash_string.as_slice()
-                        //     )
-                        //     .unwrap();
-                        // }
                         r.insert(module_name.clone(), (hash_string.clone(), names));
                     }
                 }

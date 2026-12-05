@@ -1,7 +1,6 @@
 //! Functionality of a kcats execution environment.
 use super::{associative as assoc, dictionary as dict};
 use crate::axiom;
-use crate::derivation::*;
 use crate::list;
 use crate::serialize;
 use crate::traits::*;
@@ -89,12 +88,6 @@ impl Environment {
     pub fn contains_key(&self, key: &assoc::KeyItem) -> bool {
         Word::try_derive(key.clone())
             .is_ok_and(|ref w| matches!(w.fit(), "stack" | "program" | "dictionary"))
-    }
-
-    /// Reads a stdlib module and updates the dictionary.
-    pub fn load_builtin_module(&mut self, module_alias: Word) -> Result<(), Error> {
-        self.push(module_alias);
-        axiom::read_blob(self)
     }
 
     /// Loads the core modules as part of preparing a standard
@@ -240,8 +233,6 @@ impl Default for Environment {
             //println!("Dict has {} words", env.dictionary.words.len());
             let mut env = [
                 fit!("errors"),
-                fit!("collections"),
-                fit!("encode"),
                 fit!("time"), // good candidate for lib
                 fit!("pipes"),
                 fit!("methods"),
@@ -249,8 +240,6 @@ impl Default for Environment {
                 fit!("debug"),
                 fit!("crypto-builtins"),
                 fit!("crypto"),
-                //fit!("more-generators"),
-                //fit!("database"),
             ]
             .into_iter()
             .fold(env, |e, item| e.load_module(item, true));
