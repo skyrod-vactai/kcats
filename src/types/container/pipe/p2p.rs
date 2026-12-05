@@ -24,12 +24,21 @@ use graph_store::store::VerifiedChunk;
 use graph_store::GraphStore;
 
 use libp2p::core::transport::ListenerId;
+use libp2p::core::upgrade::{InboundUpgrade, UpgradeInfo};
+use libp2p::core::Endpoint;
 use libp2p::kad::store::MemoryStore;
 use libp2p::kad::{self, Mode as KadMode, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
+use libp2p::swarm::handler::{
+    ConnectionEvent, FullyNegotiatedInbound, InboundUpgradeSend, ListenUpgradeError,
+};
+use libp2p::swarm::{
+    ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent, ConnectionId, FromSwarm,
+    NetworkBehaviour, Stream, SubstreamProtocol, SwarmEvent, THandler, THandlerInEvent,
+    THandlerOutEvent, ToSwarm,
+};
 use libp2p::{autonat, dcutr, identify, identity, mdns, noise, ping, relay, tcp, yamux};
 use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm};
 
@@ -43,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -581,12 +591,318 @@ pub enum StreamWireResponse {
     Error(String),
 }
 
+enum GatedInboundUpgrade<U> {
+    Enabled(U),
+    Disabled,
+}
+
+impl<U: InboundUpgradeSend> UpgradeInfo for GatedInboundUpgrade<U> {
+    type Info = U::Info;
+    type InfoIter = std::vec::IntoIter<U::Info>;
+
+    fn protocol_info(&self) -> Self::InfoIter {
+        match self {
+            GatedInboundUpgrade::Enabled(u) => u.protocol_info().collect::<Vec<_>>().into_iter(),
+            GatedInboundUpgrade::Disabled => Vec::new().into_iter(),
+        }
+    }
+}
+
+impl<U: InboundUpgradeSend> InboundUpgrade<Stream> for GatedInboundUpgrade<U> {
+    type Output = U::Output;
+    type Error = U::Error;
+    type Future = futures::future::Either<
+        U::Future,
+        futures::future::Pending<Result<U::Output, U::Error>>,
+    >;
+
+    fn upgrade_inbound(self, socket: Stream, info: Self::Info) -> Self::Future {
+        match self {
+            GatedInboundUpgrade::Enabled(u) => {
+                futures::future::Either::Left(u.upgrade_inbound(socket, info))
+            }
+            GatedInboundUpgrade::Disabled => {
+                futures::future::Either::Right(futures::future::pending())
+            }
+        }
+    }
+}
+
+/// Connection handler wrapper that gates inbound protocol advertisement/negotiation
+/// at runtime while preserving inner connection state across enable/disable cycles.
+struct GatedConnectionHandler<H> {
+    inner: H,
+    enabled: Arc<AtomicBool>,
+}
+
+impl<H: ConnectionHandler> ConnectionHandler for GatedConnectionHandler<H> {
+    type FromBehaviour = H::FromBehaviour;
+    type ToBehaviour = H::ToBehaviour;
+    type InboundProtocol = GatedInboundUpgrade<H::InboundProtocol>;
+    type OutboundProtocol = H::OutboundProtocol;
+    type InboundOpenInfo = Option<H::InboundOpenInfo>;
+    type OutboundOpenInfo = H::OutboundOpenInfo;
+
+    fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol, Self::InboundOpenInfo> {
+        if self.enabled.load(Ordering::Relaxed) {
+            self.inner
+                .listen_protocol()
+                .map_upgrade(GatedInboundUpgrade::Enabled)
+                .map_info(Some)
+        } else {
+            SubstreamProtocol::new(GatedInboundUpgrade::Disabled, None)
+        }
+    }
+
+    fn on_behaviour_event(&mut self, event: Self::FromBehaviour) {
+        self.inner.on_behaviour_event(event);
+    }
+
+    fn connection_keep_alive(&self) -> bool {
+        self.inner.connection_keep_alive()
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<
+        ConnectionHandlerEvent<Self::OutboundProtocol, Self::OutboundOpenInfo, Self::ToBehaviour>,
+    > {
+        self.inner.poll(cx)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::ToBehaviour>> {
+        self.inner.poll_close(cx)
+    }
+
+    fn on_connection_event(
+        &mut self,
+        event: ConnectionEvent<
+            Self::InboundProtocol,
+            Self::OutboundProtocol,
+            Self::InboundOpenInfo,
+            Self::OutboundOpenInfo,
+        >,
+    ) {
+        match event {
+            ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
+                protocol,
+                info,
+            }) => {
+                if let Some(inner_info) = info {
+                    if self.enabled.load(Ordering::Relaxed) {
+                        self.inner
+                            .on_connection_event(ConnectionEvent::FullyNegotiatedInbound(
+                                FullyNegotiatedInbound {
+                                    protocol,
+                                    info: inner_info,
+                                },
+                            ));
+                    }
+                }
+            }
+            ConnectionEvent::ListenUpgradeError(ListenUpgradeError { info, error }) => {
+                if let Some(inner_info) = info {
+                    self.inner
+                        .on_connection_event(ConnectionEvent::ListenUpgradeError(
+                            ListenUpgradeError {
+                                info: inner_info,
+                                error,
+                            },
+                        ));
+                }
+            }
+            ConnectionEvent::FullyNegotiatedOutbound(e) => {
+                self.inner
+                    .on_connection_event(ConnectionEvent::FullyNegotiatedOutbound(e));
+            }
+            ConnectionEvent::AddressChange(e) => {
+                self.inner
+                    .on_connection_event(ConnectionEvent::AddressChange(e));
+            }
+            ConnectionEvent::DialUpgradeError(e) => {
+                self.inner
+                    .on_connection_event(ConnectionEvent::DialUpgradeError(e));
+            }
+            ConnectionEvent::LocalProtocolsChange(e) => {
+                self.inner
+                    .on_connection_event(ConnectionEvent::LocalProtocolsChange(e));
+            }
+            ConnectionEvent::RemoteProtocolsChange(e) => {
+                self.inner
+                    .on_connection_event(ConnectionEvent::RemoteProtocolsChange(e));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// NetworkBehaviour wrapper that supports runtime enabling/disabling without
+/// replacing a `Toggle` instance (keeping inner connection maps synchronized
+/// with `Swarm` `FromSwarm::ConnectionEstablished` / `ConnectionClosed` events).
+struct GatedBehaviour<B> {
+    inner: B,
+    enabled: Arc<AtomicBool>,
+    gate_poll: bool,
+    need_drain: bool,
+    drain_until: Option<std::time::Instant>,
+    waker: Option<Waker>,
+}
+
+impl<B> GatedBehaviour<B> {
+    fn new(inner: B, enabled: bool, gate_poll: bool) -> Self {
+        Self {
+            inner,
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            gate_poll,
+            need_drain: false,
+            drain_until: None,
+            waker: None,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::Relaxed);
+        if prev == enabled {
+            return;
+        }
+        if enabled {
+            self.drain_until = None;
+            self.need_drain = false;
+            if let Some(w) = self.waker.take() {
+                w.wake();
+            }
+        } else if self.gate_poll {
+            self.need_drain = true;
+            self.drain_until = Some(std::time::Instant::now() + Duration::from_secs(35));
+            if let Some(w) = self.waker.take() {
+                w.wake();
+            }
+        }
+    }
+}
+
+impl<B: NetworkBehaviour> NetworkBehaviour for GatedBehaviour<B> {
+    type ConnectionHandler = GatedConnectionHandler<THandler<B>>;
+    type ToSwarm = B::ToSwarm;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        self.inner
+            .handle_pending_inbound_connection(connection_id, local_addr, remote_addr)
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let handler = self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )?;
+        Ok(GatedConnectionHandler {
+            inner: handler,
+            enabled: self.enabled.clone(),
+        })
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        maybe_peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        effective_role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        self.inner.handle_pending_outbound_connection(
+            connection_id,
+            maybe_peer,
+            addresses,
+            effective_role,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let handler = self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+        )?;
+        Ok(GatedConnectionHandler {
+            inner: handler,
+            enabled: self.enabled.clone(),
+        })
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        let should_drain = self.gate_poll
+            && !self.is_enabled()
+            && matches!(event, FromSwarm::ConnectionClosed(_) | FromSwarm::DialFailure(_))
+            && matches!(self.drain_until, Some(until) if std::time::Instant::now() < until);
+        self.inner.on_swarm_event(event);
+        if should_drain {
+            self.need_drain = true;
+        }
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+        if self.gate_poll && !self.is_enabled() {
+            self.need_drain = true;
+        }
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        if !self.gate_poll || self.is_enabled() {
+            return self.inner.poll(cx);
+        }
+        if self.need_drain {
+            self.need_drain = false;
+            let mut noop_cx = Context::from_waker(futures::task::noop_waker_ref());
+            if let Poll::Ready(ev) = self.inner.poll(&mut noop_cx) {
+                self.need_drain = true;
+                return Poll::Ready(ev);
+            }
+        }
+        self.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 #[derive(NetworkBehaviour)]
 struct SubverseBehaviour {
     relay_client: relay::client::Behaviour,
-    relay_server: Toggle<relay::Behaviour>,
+    relay_server: Toggle<GatedBehaviour<relay::Behaviour>>,
     dcutr: dcutr::Behaviour,
-    autonat: Toggle<autonat::Behaviour>,
+    autonat: Toggle<GatedBehaviour<autonat::Behaviour>>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     kad: kad::Behaviour<MemoryStore>,
@@ -1146,14 +1462,26 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                 None
             };
 
-            let relay_server_opt = if initial_relay_active {
-                Some(build_relay_server_behaviour(peer_id, true))
-            } else {
-                None
+            let relay_server_opt = match relay_server_mode {
+                RelayServerMode::Never => None,
+                RelayServerMode::Always => Some(GatedBehaviour::new(
+                    build_relay_server_behaviour(peer_id, true),
+                    true,
+                    false,
+                )),
+                RelayServerMode::Auto => Some(GatedBehaviour::new(
+                    build_relay_server_behaviour(peer_id, false),
+                    initial_relay_active,
+                    false,
+                )),
             };
 
-            let autonat_opt = if initial_autonat_active {
-                Some(build_autonat_behaviour(peer_id))
+            let autonat_opt = if !ephemeral && relay_server_mode == RelayServerMode::Auto {
+                Some(GatedBehaviour::new(
+                    build_autonat_behaviour(peer_id),
+                    initial_autonat_active,
+                    true,
+                ))
             } else {
                 None
             };
@@ -1392,11 +1720,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             && want_kad_server;
                         if want_autonat != autonat_active {
                             autonat_active = want_autonat;
-                            swarm.behaviour_mut().autonat = Toggle::from(if autonat_active {
-                                Some(build_autonat_behaviour(local_peer_id))
-                            } else {
-                                None
-                            });
+                            if let Some(an) = swarm.behaviour_mut().autonat.as_mut() {
+                                an.set_enabled(autonat_active);
+                            }
                         }
 
                         let desired_relay = evaluate_volunteer_relay(
@@ -1408,11 +1734,11 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         );
                         if desired_relay != relay_active {
                             relay_active = desired_relay;
+                            if let Some(rs) = swarm.behaviour_mut().relay_server.as_mut() {
+                                rs.set_enabled(relay_active);
+                            }
                             if relay_active {
                                 let dedicated = relay_server_mode == RelayServerMode::Always;
-                                swarm.behaviour_mut().relay_server = Toggle::from(Some(
-                                    build_relay_server_behaviour(local_peer_id, dedicated),
-                                ));
                                 for a in &known_listen_addrs {
                                     if dedicated || is_global_ipv6_multiaddr(a) {
                                         swarm.add_external_address(a.clone());
@@ -1423,7 +1749,6 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     last_relay_announce = Some(now);
                                 }
                             } else {
-                                swarm.behaviour_mut().relay_server = Toggle::from(None);
                                 swarm.behaviour_mut().kad.stop_providing(&relay_key);
                                 last_relay_announce = None;
                             }
@@ -5627,6 +5952,204 @@ mod p2p_mesh_tests {
             })
             .await
             .expect("peer_subscribe_count should observe connection without polling");
+        });
+    }
+
+    #[test]
+    fn gated_autonat_and_relay_toggle_across_connection_close_does_not_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let build_test_swarm = |initial_enabled: bool| -> Swarm<SubverseBehaviour> {
+                let id_keys = identity::Keypair::generate_ed25519();
+                libp2p::SwarmBuilder::with_existing_identity(id_keys)
+                    .with_tokio()
+                    .with_tcp(
+                        tcp::Config::default(),
+                        noise::Config::new,
+                        yamux::Config::default,
+                    )
+                    .expect("tcp")
+                    .with_relay_client(noise::Config::new, yamux::Config::default)
+                    .expect("relay client")
+                    .with_behaviour(|key, relay_client| {
+                        let pid = key.public().to_peer_id();
+                        let mut kad = kad::Behaviour::new(pid, MemoryStore::new(pid));
+                        kad.set_mode(Some(KadMode::Client));
+                        let stream_rr = request_response::cbor::Behaviour::new(
+                            [(
+                                StreamProtocol::new("/subverse/stream/1.0.0"),
+                                ProtocolSupport::Full,
+                            )],
+                            request_response::Config::default()
+                                .with_request_timeout(Duration::from_secs(15)),
+                        );
+                        Ok(SubverseBehaviour {
+                            relay_client,
+                            relay_server: Toggle::from(Some(GatedBehaviour::new(
+                                build_relay_server_behaviour(pid, false),
+                                initial_enabled,
+                                false,
+                            ))),
+                            dcutr: dcutr::Behaviour::new(pid),
+                            autonat: Toggle::from(Some(GatedBehaviour::new(
+                                build_autonat_behaviour(pid),
+                                initial_enabled,
+                                true,
+                            ))),
+                            identify: identify::Behaviour::new(identify::Config::new(
+                                "/subverse/id/1.0.0".to_string(),
+                                key.public(),
+                            )),
+                            ping: ping::Behaviour::new(ping::Config::new()),
+                            kad,
+                            mdns: Toggle::from(None),
+                            stream_rr,
+                        })
+                    })
+                    .expect("behaviour")
+                    .build()
+            };
+
+            let mut swarm_a = build_test_swarm(false);
+            let mut swarm_b = build_test_swarm(false);
+            let peer_a = *swarm_a.local_peer_id();
+            let peer_b = *swarm_b.local_peer_id();
+
+            swarm_a
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .expect("listen_on");
+
+            let addr_a = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let SwarmEvent::NewListenAddr { address, .. } = swarm_a.select_next_some().await
+                    {
+                        break address;
+                    }
+                }
+            })
+            .await
+            .expect("listen addr");
+
+            swarm_b.dial(addr_a).expect("dial");
+
+            let (mut a_connected, mut b_connected) = (false, false);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !a_connected || !b_connected {
+                    tokio::select! {
+                        ev = swarm_a.select_next_some() => {
+                            if let SwarmEvent::ConnectionEstablished { peer_id, .. } = ev {
+                                if peer_id == peer_b {
+                                    a_connected = true;
+                                }
+                            }
+                        }
+                        ev = swarm_b.select_next_some() => {
+                            if let SwarmEvent::ConnectionEstablished { peer_id, .. } = ev {
+                                if peer_id == peer_a {
+                                    b_connected = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("establish connection");
+
+            async fn pump_both(
+                sa: &mut Swarm<SubverseBehaviour>,
+                sb: &mut Swarm<SubverseBehaviour>,
+            ) {
+                let deadline = tokio::time::sleep(Duration::from_millis(50));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        _ = sa.select_next_some() => {}
+                        _ = sb.select_next_some() => {}
+                    }
+                }
+            }
+
+            for enabled in [true, false, true] {
+                if let Some(an) = swarm_a.behaviour_mut().autonat.as_mut() {
+                    an.set_enabled(enabled);
+                }
+                if let Some(rs) = swarm_a.behaviour_mut().relay_server.as_mut() {
+                    rs.set_enabled(enabled);
+                }
+                pump_both(&mut swarm_a, &mut swarm_b).await;
+            }
+
+            let _ = swarm_b.disconnect_peer_id(peer_a);
+
+            let closed_seen = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        ev = swarm_a.select_next_some() => {
+                            if let SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } = ev {
+                                if peer_id == peer_b {
+                                    return true;
+                                }
+                            }
+                        }
+                        _ = swarm_b.select_next_some() => {}
+                    }
+                }
+            })
+            .await
+            .expect("swarm_a should receive ConnectionClosed without panicking");
+
+            assert!(closed_seen);
+        });
+    }
+
+    #[test]
+    fn gated_autonat_disabled_does_not_fire_probe_timers() {
+        struct FlagWake(AtomicBool);
+        impl std::task::Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pid = PeerId::random();
+            let cfg = autonat::Config {
+                boot_delay: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(10),
+                ..Default::default()
+            };
+            let mut gated = GatedBehaviour::new(autonat::Behaviour::new(pid, cfg), false, true);
+
+            let flag = Arc::new(FlagWake(AtomicBool::new(false)));
+            let waker = std::task::Waker::from(flag.clone());
+            let mut cx = Context::from_waker(&waker);
+
+            assert!(matches!(gated.poll(&mut cx), Poll::Pending));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !flag.0.load(Ordering::SeqCst),
+                "disabled GatedBehaviour<autonat::Behaviour> must not wake task on timer"
+            );
+
+            gated.set_enabled(true);
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "enabling GatedBehaviour should wake the registered waker"
+            );
+
+            let got_ready = tokio::time::timeout(Duration::from_secs(2), async {
+                std::future::poll_fn(|cx| match gated.poll(cx) {
+                    Poll::Ready(_) => Poll::Ready(true),
+                    Poll::Pending => Poll::Pending,
+                })
+                .await
+            })
+            .await
+            .expect("enabled autonat should promptly produce probe event");
+            assert!(got_ready);
         });
     }
 }
