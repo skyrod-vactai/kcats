@@ -332,7 +332,7 @@ pub fn check_type(i: &Item, w: &Word) -> bool {
         ) if *w == *S_PIPE => true,
 
         #[cfg(feature = "database")]
-        (w, Item::StreamOut(_)) if *w == *S_DISPENSER || *w == *S_PIPE => true,
+        (w, Item::GraphWatch(_)) if *w == *S_DISPENSER || *w == *S_PIPE => true,
         #[cfg(feature = "database")]
         (w, Item::StreamIn(_)) if *w == *S_RECEPTACLE || *w == *S_PIPE => true,
 

@@ -9,7 +9,7 @@ use crate::types::container::dictionary as dict;
 use crate::types::container::environment as env;
 use crate::types::container::error::{Error, OkItem};
 #[cfg(feature = "database")]
-use crate::types::container::pipe::p2p;
+use crate::types::container::pipe::{db, p2p};
 use crate::types::container::pipe::{channel, fs, net, platform, task};
 use crate::types::container::program::Program;
 use crate::{fit, list};
@@ -215,9 +215,9 @@ pub enum Item {
     /// An append-only cryptographic P2P stream sink
     #[cfg(feature = "database")]
     StreamIn(Arc<p2p::StreamIn>),
-    /// An append-only cryptographic P2P stream source
+    /// A reactive SQLite property-graph subscription pipe (`graph-watch`)
     #[cfg(feature = "database")]
-    StreamOut(Arc<p2p::StreamOut>),
+    GraphWatch(Arc<db::GraphWatchOut>),
 }
 
 impl fmt::Debug for Item {
@@ -253,7 +253,7 @@ impl fmt::Debug for Item {
             #[cfg(feature = "database")]
             Item::StreamIn(s) => write!(f, "{:?}", s),
             #[cfg(feature = "database")]
-            Item::StreamOut(s) => write!(f, "{:?}", s),
+            Item::GraphWatch(g) => write!(f, "{:?}", g),
             Item::Word(w) => {
                 if w.quoted {
                     write!(f, "[{}]", Item::Word(*w).emit())
@@ -375,7 +375,7 @@ impl PartialEq for Item {
             #[cfg(feature = "database")]
             (Item::StreamIn(s1), Item::StreamIn(s2)) => Arc::ptr_eq(s1, s2),
             #[cfg(feature = "database")]
-            (Item::StreamOut(s1), Item::StreamOut(s2)) => Arc::ptr_eq(s1, s2),
+            (Item::GraphWatch(g1), Item::GraphWatch(g2)) => Arc::ptr_eq(g1, g2),
 
             (Item::Char(a), Item::Char(b)) => a == b,
             (a, b) => a.is_empty() && b.is_empty(),
@@ -828,7 +828,7 @@ mod serde {
                 #[cfg(feature = "database")]
                 Item::StreamIn(s) => s.representation().serialize(serializer),
                 #[cfg(feature = "database")]
-                Item::StreamOut(s) => s.representation().serialize(serializer),
+                Item::GraphWatch(g) => g.representation().serialize(serializer),
             }
         }
     }

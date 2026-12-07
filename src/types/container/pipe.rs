@@ -82,9 +82,9 @@ pub enum Out {
     Watch(Arc<platform::WatchPipe>),
     /// An animated background kcats task yielding its final Environment upon completion
     Task(Arc<task::TaskPipe>),
-    /// An append-only cryptographic P2P stream source
+    /// A reactive SQLite property-graph subscription pipe
     #[cfg(feature = "database")]
-    Stream(Arc<p2p::StreamOut>),
+    GraphWatch(Arc<db::GraphWatchOut>),
 }
 
 impl PartialEq for Out {
@@ -99,7 +99,7 @@ impl PartialEq for Out {
             (Out::Watch(w1), Out::Watch(w2)) => Arc::ptr_eq(w1, w2),
             (Out::Task(t1), Out::Task(t2)) => Arc::ptr_eq(t1, t2),
             #[cfg(feature = "database")]
-            (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
+            (Out::GraphWatch(g1), Out::GraphWatch(g2)) => Arc::ptr_eq(g1, g2),
             _ => false,
         }
     }
@@ -275,8 +275,8 @@ impl FutureTake for Out {
                 Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
             }
             #[cfg(feature = "database")]
-            Out::Stream(s) => {
-                let rx = s.receiver.clone();
+            Out::GraphWatch(g) => {
+                let rx = g.receiver.clone();
                 Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
             }
         }
@@ -313,7 +313,7 @@ impl crate::serialize::Display for Out {
             Out::Watch(w) => w.representation(),
             Out::Task(t) => t.representation(),
             #[cfg(feature = "database")]
-            Out::Stream(s) => s.representation(),
+            Out::GraphWatch(g) => g.representation(),
         }
     }
 }
@@ -399,7 +399,7 @@ impl Derive<Out> for Item {
             Out::Watch(w) => Item::Watch(w),
             Out::Task(t) => Item::Task(t),
             #[cfg(feature = "database")]
-            Out::Stream(s) => Item::StreamOut(s),
+            Out::GraphWatch(g) => Item::GraphWatch(g),
         }
     }
 }
@@ -444,7 +444,7 @@ impl TryDerive<Item> for Out {
             Item::Watch(w) => Ok(Out::Watch(w)),
             Item::Task(t) => Ok(Out::Task(t)),
             #[cfg(feature = "database")]
-            Item::StreamOut(s) => Ok(Out::Stream(s)),
+            Item::GraphWatch(g) => Ok(Out::GraphWatch(g)),
             i => Err(Error::expected(fit!("pipe"), i)),
         }
     }

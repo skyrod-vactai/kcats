@@ -65,8 +65,17 @@ impl TaskPipe {
         let status_bg = Arc::clone(&status);
         let err_bg = Arc::clone(&last_error);
         let sender_bg = Arc::clone(&sender_slot);
+        #[cfg(feature = "database")]
+        let inherited_db = super::db::current_scoped_db_path();
 
         let join = tokio::spawn(async move {
+            #[cfg(feature = "database")]
+            let finished = if let Some(db_p) = inherited_db {
+                super::db::with_scoped_db_path(db_p, eval(inner)).await
+            } else {
+                eval(inner).await
+            };
+            #[cfg(not(feature = "database"))]
             let finished = eval(inner).await;
             let top_err = finished.stack.front().and_then(|item| {
                 if matches!(item, Item::Error(_)) {

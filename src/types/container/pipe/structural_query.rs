@@ -105,15 +105,92 @@
 //! graph-query
 //! ```
 
+use crate::axiom;
 use crate::derivation::*;
 use crate::types::container::{self as coll, associative as assoc, error::Error};
 use crate::types::{Item, WordData};
 use crate::{fit, list};
+use base64ct::{Base64UrlUnpadded, Encoding};
+use hkdf::Hkdf;
 use internment::Intern;
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn query_err(msg: impl AsRef<str>) -> Error {
     Error::create(list!("graph-query"), msg.as_ref(), Option::<Item>::None)
+}
+
+pub fn encode_b64_nopad(bytes: &[u8]) -> String {
+    let mut buf = vec![0u8; Base64UrlUnpadded::encoded_len(bytes)];
+    Base64UrlUnpadded::encode(bytes, &mut buf)
+        .expect("exact base64 buffer length")
+        .to_string()
+}
+
+pub fn derive_stream_id_from_secret(secret: &[u8; 32]) -> String {
+    let hk = Hkdf::<Sha256>::new(Some(b"subverse-cap-v1"), secret);
+    let mut id_bytes = [0u8; 32];
+    hk.expand(b"stream-id", &mut id_bytes)
+        .expect("HKDF output length 32 is always valid");
+    encode_b64_nopad(&id_bytes)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueryPrefilter {
+    /// `Some(set)` ONLY when every required pattern constrains `_stream_id` to `=` or `IN [...]`
+    /// (augmented with `contacts_streams` if `has_trust_scope` is true).
+    pub allowed_streams: Option<HashSet<String>>,
+    /// `Some(set)` ONLY when the query has zero edges, no trust_scope, and every required node variable has an explicit label.
+    pub allowed_node_types: Option<HashSet<String>>,
+    /// True when the query has zero edges and no trust_scope (so edge-only commits can be skipped).
+    pub nodes_only_no_trust: bool,
+    pub has_trust_scope: bool,
+    pub is_incremental: bool,
+}
+
+impl QueryPrefilter {
+    pub fn matches(
+        &self,
+        touched_streams: &[String],
+        touched_node_types: &[String],
+        has_tombstone: bool,
+    ) -> bool {
+        if has_tombstone && (!self.is_incremental || self.has_trust_scope) {
+            return true;
+        }
+        if self.nodes_only_no_trust && touched_node_types.is_empty() {
+            return false;
+        }
+        if let Some(ref sids) = self.allowed_streams {
+            if !touched_streams.iter().any(|s| sids.contains(s)) {
+                return false;
+            }
+        }
+        if let Some(ref labels) = self.allowed_node_types {
+            if !touched_node_types.iter().any(|t| labels.contains(t)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledStructuralQuery {
+    pub cypher: String,
+    pub trust_scope: Option<TrustScopeSpec>,
+    pub after_rowid: u64,
+    /// Required (non-optional) node vars and non-optional, non-VLP edge vars.
+    pub delta_vars: Vec<String>,
+    pub return_aliases: Vec<String>,
+    pub has_explicit_order_by: bool,
+    pub is_incremental: bool,
+    pub prefilter: QueryPrefilter,
+    delta_match_line: Option<String>,
+    delta_base_wheres: Vec<String>,
+    optional_lines: Vec<String>,
+    return_line: String,
+    order_by_line: Option<String>,
 }
 
 fn make_word(s: &str) -> Item {
@@ -1494,7 +1571,7 @@ pub fn compile_structural_to_cypher(
     constraints_item: Item,
     returns_item: Item,
 ) -> Result<String, Error> {
-    Ok(compile_structural_with_scope(constraints_item, returns_item)?.0)
+    Ok(compile_structural_full(constraints_item, returns_item)?.cypher)
 }
 
 /// Compiles a structural `(constraints, returns)` pair into `(cypher_string, optional_trust_scope)`.
@@ -1502,6 +1579,157 @@ pub fn compile_structural_with_scope(
     constraints_item: Item,
     returns_item: Item,
 ) -> Result<(String, Option<TrustScopeSpec>), Error> {
+    let compiled = compile_structural_full(constraints_item, returns_item)?;
+    Ok((compiled.cypher, compiled.trust_scope))
+}
+
+fn unquote_cypher_string_lit(lit: &str) -> Option<String> {
+    let trimmed = lit.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        Some(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+    } else {
+        None
+    }
+}
+
+fn extract_stream_whitelist_from_node(info: &NodeInfo) -> Option<HashSet<String>> {
+    let mut set = HashSet::new();
+    if let Some(lit) = info.props.get("_stream_id") {
+        if let Some(s) = unquote_cypher_string_lit(lit) {
+            set.insert(s);
+            return Some(set);
+        }
+    }
+    for (prop, steps) in &info.predicates {
+        if prop != "_stream_id" {
+            continue;
+        }
+        // `[[s1 s2 ...] 🔀 contains?]`
+        if steps.len() == 3
+            && item_as_word_str(&steps[1]) == Some("🔀")
+            && matches!(item_as_word_str(&steps[2]), Some("contains?" | "contains"))
+        {
+            if let Item::List(l) = &steps[0] {
+                let mut ok = true;
+                for el in l.iter() {
+                    if let Ok(s) = item_as_plain_str(el) {
+                        set.insert(s);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !set.is_empty() {
+                    return Some(set);
+                }
+            }
+        }
+        // `["sid" =]`
+        if steps.len() == 2 && matches!(item_as_word_str(&steps[1]), Some("=" | "==")) {
+            if let Ok(s) = item_as_plain_str(&steps[0]) {
+                set.insert(s);
+                return Some(set);
+            }
+        }
+    }
+    None
+}
+
+fn extract_stream_whitelist_from_edge(edge: &EdgeClause) -> Option<HashSet<String>> {
+    let mut set = HashSet::new();
+    if let Some(lit) = edge.props.get("_stream_id") {
+        if let Some(s) = unquote_cypher_string_lit(lit) {
+            set.insert(s);
+            return Some(set);
+        }
+    }
+    for (prop, steps) in &edge.predicates {
+        if prop != "_stream_id" {
+            continue;
+        }
+        if steps.len() == 3
+            && item_as_word_str(&steps[1]) == Some("🔀")
+            && matches!(item_as_word_str(&steps[2]), Some("contains?" | "contains"))
+        {
+            if let Item::List(l) = &steps[0] {
+                let mut ok = true;
+                for el in l.iter() {
+                    if let Ok(s) = item_as_plain_str(el) {
+                        set.insert(s);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !set.is_empty() {
+                    return Some(set);
+                }
+            }
+        }
+        if steps.len() == 2 && matches!(item_as_word_str(&steps[1]), Some("=" | "==")) {
+            if let Ok(s) = item_as_plain_str(&steps[0]) {
+                set.insert(s);
+                return Some(set);
+            }
+        }
+    }
+    None
+}
+
+fn format_delta_bounds(delta_vars: &[String], lower_excl: u64, upper_incl: u64) -> String {
+    if delta_vars.len() == 1 {
+        let v = &delta_vars[0];
+        return format!("{v}._row_id > {lower_excl} AND {v}._row_id <= {upper_incl}");
+    }
+    let lower_or: Vec<String> = delta_vars
+        .iter()
+        .map(|v| format!("{v}._row_id > {lower_excl}"))
+        .collect();
+    let upper_and: Vec<String> = delta_vars
+        .iter()
+        .map(|v| format!("{v}._row_id <= {upper_incl}"))
+        .collect();
+    format!("({}) AND ({})", lower_or.join(" OR "), upper_and.join(" AND "))
+}
+
+/// Builds a strictly bounded semi-naive delta Cypher query over `[lower_excl, upper_incl]` using `_row_id`.
+pub fn build_delta_cypher(
+    compiled: &CompiledStructuralQuery,
+    lower_excl: u64,
+    upper_incl: u64,
+) -> String {
+    let eff_lower = lower_excl.max(compiled.after_rowid);
+    if !compiled.is_incremental || compiled.delta_vars.is_empty() {
+        return compiled.cypher.clone();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut wheres = compiled.delta_base_wheres.clone();
+    wheres.push(format_delta_bounds(&compiled.delta_vars, eff_lower, upper_incl));
+
+    if let Some(ref ml) = compiled.delta_match_line {
+        lines.push(ml.clone());
+        lines.push(format!("WHERE {}", wheres.join(" AND ")));
+        wheres.clear();
+    }
+    lines.extend(compiled.optional_lines.clone());
+    if !wheres.is_empty() {
+        lines.push(format!("WHERE {}", wheres.join(" AND ")));
+    }
+    lines.push(compiled.return_line.clone());
+    if let Some(ref ob) = compiled.order_by_line {
+        lines.push(ob.clone());
+    } else if !compiled.delta_vars.is_empty() {
+        lines.push(format!("ORDER BY {}._row_id ASC", compiled.delta_vars[0]));
+    }
+    lines.join("\n")
+}
+
+/// Compiles a structural `(constraints, returns)` pair into full compilation & subscription metadata.
+pub fn compile_structural_full(
+    constraints_item: Item,
+    returns_item: Item,
+) -> Result<CompiledStructuralQuery, Error> {
     let constraints_list: coll::List = constraints_item.try_fit()?;
 
     let mut strict_nodes: HashMap<String, NodeInfo> = HashMap::new();
@@ -1515,6 +1743,7 @@ pub fn compile_structural_with_scope(
     let mut order_by: Vec<String> = Vec::new();
     let mut limit: Option<i64> = None;
     let mut skip: Option<i64> = None;
+    let mut after_rowid: u64 = 0;
     let mut trust_scope: Option<TrustScopeSpec> = None;
     let mut anon_edge_counter: usize = 0;
 
@@ -1588,6 +1817,14 @@ pub fn compile_structural_with_scope(
                 }
                 "skip" | "offset" if items.len() == 2 => {
                     skip = Some(items[1].clone().try_fit()?);
+                    continue;
+                }
+                "after" if items.len() == 2 => {
+                    let n: i64 = items[1].clone().try_fit()?;
+                    if n < 0 {
+                        return Err(query_err("`after` row_id cannot be negative"));
+                    }
+                    after_rowid = n as u64;
                     continue;
                 }
                 "order-by" if items.len() >= 2 => {
@@ -1695,6 +1932,45 @@ pub fn compile_structural_with_scope(
         }
     }
 
+    // Build delta MATCH edges (guaranteeing every single-hop strict edge has a variable for `_row_id` filtering).
+    let mut delta_edges = strict_edges.clone();
+    let mut delta_edge_vars: Vec<String> = Vec::new();
+    let mut delta_edge_idx = 0usize;
+    for edge in &mut delta_edges {
+        if edge.hops.is_none() {
+            if let Some(ref ev) = edge.edge_var {
+                if !delta_edge_vars.contains(ev) {
+                    delta_edge_vars.push(ev.clone());
+                }
+            } else {
+                let ev = format!("_de{delta_edge_idx}");
+                delta_edge_idx += 1;
+                edge.edge_var = Some(ev.clone());
+                delta_edge_vars.push(ev);
+            }
+        }
+    }
+
+    let mut delta_vars: Vec<String> = Vec::new();
+    for v in &strict_node_order {
+        if !delta_vars.contains(v) {
+            delta_vars.push(v.clone());
+        }
+    }
+    for e in &delta_edges {
+        if !delta_vars.contains(&e.src) {
+            delta_vars.push(e.src.clone());
+        }
+        if !delta_vars.contains(&e.dst) {
+            delta_vars.push(e.dst.clone());
+        }
+    }
+    for ev in &delta_edge_vars {
+        if !delta_vars.contains(ev) {
+            delta_vars.push(ev.clone());
+        }
+    }
+
     // Collect strict node & edge predicates into `where_clauses` in deterministic order
     let mut where_clauses: Vec<String> = Vec::new();
     let mut emitted_pred_vars: HashSet<String> = HashSet::new();
@@ -1711,14 +1987,49 @@ pub fn compile_structural_with_scope(
     for edge in &mut strict_edges {
         ensure_edge_predicates(edge, &mut anon_edge_counter, &mut where_clauses)?;
     }
+    // Sync generated edge predicate vars onto `delta_edges` too
+    for (idx, edge) in strict_edges.iter().enumerate() {
+        if !edge.predicates.is_empty() {
+            if let Some(ref ev) = edge.edge_var {
+                if delta_edges[idx].edge_var.is_none() {
+                    delta_edges[idx].edge_var = Some(ev.clone());
+                    if !delta_edge_vars.contains(ev) {
+                        delta_edge_vars.push(ev.clone());
+                    }
+                    if !delta_vars.contains(ev) {
+                        delta_vars.push(ev.clone());
+                    }
+                }
+            }
+        }
+    }
+    let has_explicit_where = !explicit_where_clauses.is_empty();
     where_clauses.extend(explicit_where_clauses);
+    let delta_base_wheres = where_clauses.clone();
+
+    if after_rowid > 0 && !delta_vars.is_empty() {
+        let after_preds: Vec<String> = delta_vars
+            .iter()
+            .map(|v| format!("{v}._row_id > {after_rowid}"))
+            .collect();
+        if after_preds.len() == 1 {
+            where_clauses.push(after_preds[0].clone());
+        } else {
+            where_clauses.push(format!("({})", after_preds.join(" OR ")));
+        }
+    }
 
     // Assemble MATCH patterns
     let mut cypher_lines: Vec<String> = Vec::new();
     let mut emitted_nodes: HashSet<String> = HashSet::new();
+    let edges_for_full = if after_rowid > 0 {
+        &delta_edges
+    } else {
+        &strict_edges
+    };
 
     let mut match_patterns: Vec<String> = Vec::new();
-    for edge in &strict_edges {
+    for edge in edges_for_full {
         match_patterns.push(format_edge_cypher(edge, &strict_nodes, &mut emitted_nodes));
     }
     for var in &strict_node_order {
@@ -1734,12 +2045,37 @@ pub fn compile_structural_with_scope(
         cypher_lines.push(format!("MATCH {}", match_patterns.join(", ")));
     }
 
+    let delta_match_line = if delta_edges.is_empty() && strict_node_order.is_empty() {
+        None
+    } else {
+        let mut d_emitted: HashSet<String> = HashSet::new();
+        let mut d_patterns: Vec<String> = Vec::new();
+        for edge in &delta_edges {
+            d_patterns.push(format_edge_cypher(edge, &strict_nodes, &mut d_emitted));
+        }
+        for var in &strict_node_order {
+            if !d_emitted.contains(var) {
+                d_patterns.push(format_node_cypher(
+                    var,
+                    strict_nodes.get(var),
+                    &mut d_emitted,
+                ));
+            }
+        }
+        if d_patterns.is_empty() {
+            None
+        } else {
+            Some(format!("MATCH {}", d_patterns.join(", ")))
+        }
+    };
+
     if !where_clauses.is_empty() && !match_patterns.is_empty() {
         cypher_lines.push(format!("WHERE {}", where_clauses.join(" AND ")));
         where_clauses.clear();
     }
 
     // Assemble OPTIONAL MATCH blocks
+    let mut optional_lines: Vec<String> = Vec::new();
     for block in &mut optional_blocks {
         let mut opt_wheres = Vec::new();
         // Compile node predicates belonging only to optional nodes in this block
@@ -1788,6 +2124,7 @@ pub fn compile_structural_with_scope(
             if !opt_wheres.is_empty() {
                 line.push_str(&format!(" WHERE {}", opt_wheres.join(" AND ")));
             }
+            optional_lines.push(line.clone());
             cypher_lines.push(line);
         }
     }
@@ -1797,16 +2134,22 @@ pub fn compile_structural_with_scope(
     }
 
     // Assemble RETURN projection
-    let return_parts = format_returns(returns_item)?;
+    let (return_parts, return_aliases, has_aggregate) = format_returns_with_aliases(returns_item)?;
     if return_parts.is_empty() {
         return Err(query_err("returns projection cannot be empty"));
     }
     let dist_kw = if distinct { "DISTINCT " } else { "" };
-    cypher_lines.push(format!("RETURN {dist_kw}{}", return_parts.join(", ")));
+    let return_line = format!("RETURN {dist_kw}{}", return_parts.join(", "));
+    cypher_lines.push(return_line.clone());
 
-    if !order_by.is_empty() {
-        cypher_lines.push(format!("ORDER BY {}", order_by.join(", ")));
-    }
+    let has_explicit_order_by = !order_by.is_empty();
+    let order_by_line = if has_explicit_order_by {
+        let line = format!("ORDER BY {}", order_by.join(", "));
+        cypher_lines.push(line.clone());
+        Some(line)
+    } else {
+        None
+    };
     if let Some(lim) = limit {
         cypher_lines.push(format!("LIMIT {lim}"));
     }
@@ -1814,7 +2157,113 @@ pub fn compile_structural_with_scope(
         cypher_lines.push(format!("SKIP {sk}"));
     }
 
-    Ok((cypher_lines.join("\n"), trust_scope))
+    let is_incremental =
+        !has_aggregate && !distinct && limit.is_none() && skip.is_none() && !delta_vars.is_empty();
+
+    // Derive conservative QueryPrefilter (soundness first: never filter out commits that could match).
+    let no_edges_no_trust = strict_edges.is_empty()
+        && optional_blocks.iter().all(|b| b.edges.is_empty())
+        && trust_scope.is_none()
+        && !has_explicit_where;
+
+    let allowed_streams = if !strict_node_order.is_empty() || !strict_edges.is_empty() {
+        let mut all_constrained = true;
+        let mut sids = HashSet::new();
+        for v in &strict_node_order {
+            if let Some(set) = strict_nodes.get(v).and_then(extract_stream_whitelist_from_node) {
+                sids.extend(set);
+            } else if strict_nodes.contains_key(v) {
+                all_constrained = false;
+                break;
+            } else {
+                all_constrained = false;
+                break;
+            }
+        }
+        if all_constrained {
+            for e in &strict_edges {
+                if let Some(set) = extract_stream_whitelist_from_edge(e) {
+                    sids.extend(set);
+                } else {
+                    all_constrained = false;
+                    break;
+                }
+                if strict_nodes
+                    .get(&e.src)
+                    .and_then(extract_stream_whitelist_from_node)
+                    .is_none()
+                    || strict_nodes
+                        .get(&e.dst)
+                        .and_then(extract_stream_whitelist_from_node)
+                        .is_none()
+                {
+                    all_constrained = false;
+                    break;
+                }
+            }
+        }
+        if all_constrained && !sids.is_empty() {
+            if let Some(ref ts) = trust_scope {
+                if !ts.contacts_stream_id.is_empty() {
+                    sids.insert(ts.contacts_stream_id.clone());
+                }
+                for cs in &ts.extra_contacts_streams {
+                    if !cs.is_empty() {
+                        sids.insert(cs.clone());
+                    }
+                }
+            }
+            Some(sids)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let allowed_node_types = if no_edges_no_trust && !strict_node_order.is_empty() {
+        let mut labels = HashSet::new();
+        let mut all_labeled = true;
+        for v in &strict_node_order {
+            if let Some(lbl) = strict_nodes.get(v).and_then(|n| n.label.as_ref()) {
+                labels.insert(lbl.clone());
+            } else {
+                all_labeled = false;
+                break;
+            }
+        }
+        if all_labeled && !labels.is_empty() {
+            Some(labels)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let prefilter = QueryPrefilter {
+        allowed_streams,
+        allowed_node_types,
+        nodes_only_no_trust: no_edges_no_trust,
+        has_trust_scope: trust_scope.is_some(),
+        is_incremental,
+    };
+
+    Ok(CompiledStructuralQuery {
+        cypher: cypher_lines.join("\n"),
+        trust_scope,
+        after_rowid,
+        delta_vars,
+        return_aliases,
+        has_explicit_order_by,
+        is_incremental,
+        prefilter,
+        delta_match_line,
+        delta_base_wheres,
+        optional_lines,
+        return_line,
+        order_by_line,
+    })
 }
 
 fn parse_order_by(items: &[Item], out: &mut Vec<String>) -> Result<(), Error> {
@@ -1844,8 +2293,17 @@ fn parse_order_by(items: &[Item], out: &mut Vec<String>) -> Result<(), Error> {
     Ok(())
 }
 
-fn format_returns(returns_item: Item) -> Result<Vec<String>, Error> {
-    match &returns_item {
+fn expr_contains_aggregate(expr_str: &str) -> bool {
+    let low = expr_str.to_ascii_lowercase();
+    ["collect(", "count(", "sum(", "avg(", "min(", "max("]
+        .iter()
+        .any(|kw| low.contains(kw))
+}
+
+fn format_returns_with_aliases(returns_item: Item) -> Result<(Vec<String>, Vec<String>, bool), Error> {
+    let mut has_agg = false;
+    let mut aliases = Vec::new();
+    let parts = match &returns_item {
         Item::Assoc(a) => {
             let mut parts = Vec::with_capacity(a.len());
             for (k, v) in a.iter() {
@@ -1859,14 +2317,18 @@ fn format_returns(returns_item: Item) -> Result<Vec<String>, Error> {
                     return Err(query_err(format!("invalid return alias: {alias}")));
                 }
                 let expr = format_expr(v)?;
+                if expr_contains_aggregate(&expr) {
+                    has_agg = true;
+                }
+                aliases.push(alias.clone());
                 parts.push(format!("{expr} AS {alias}"));
             }
-            Ok(parts)
+            parts
         }
         Item::List(l) => {
             let items: Vec<Item> = l.iter().cloned().collect();
             if items.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new(), false));
             }
             // Check whether every element is an `[alias expr]` pair where `alias` is a plain
             // non-variable, non-aggregate identifier (e.g. `[[person s?.name] [parents [collect p?.name]]]`).
@@ -1914,19 +2376,173 @@ fn format_returns(returns_item: Item) -> Result<Vec<String>, Error> {
                         _ => unreachable!(),
                     };
                     let expr = format_expr(&pair[1])?;
+                    if expr_contains_aggregate(&expr) {
+                        has_agg = true;
+                    }
+                    aliases.push(alias.clone());
                     parts.push(format!("{expr} AS {alias}"));
                 }
-                Ok(parts)
+                parts
             } else {
                 let mut parts = Vec::with_capacity(items.len());
                 for el in &items {
-                    parts.push(format_expr(el)?);
+                    let expr = format_expr(el)?;
+                    if expr_contains_aggregate(&expr) {
+                        has_agg = true;
+                    }
+                    aliases.push(expr.clone());
+                    parts.push(expr);
                 }
-                Ok(parts)
+                parts
             }
         }
-        other => Err(Error::expected(fit!("returns-list"), other.clone())),
+        other => return Err(Error::expected(fit!("returns-list"), other.clone())),
+    };
+    Ok((parts, aliases, has_agg))
+}
+
+pub(super) fn is_stream_spec_pair_list(l: &coll::List) -> bool {
+    !l.is_empty()
+        && l.iter().all(|el| {
+            let Item::List(pair) = el else {
+                return false;
+            };
+            pair.len() == 2
+                && matches!(
+                    &pair[0],
+                    Item::Word(w)
+                        if matches!(
+                            w.data.as_str(),
+                            "id" | "secret"
+                                | "type"
+                                | "pubkey"
+                                | "key"
+                                | "share"
+                                | "script-hash"
+                                | "root-id"
+                                | "kind"
+                                | "encrypted"
+                                | "from-seq"
+                                | "timeout-ms"
+                                | "min-tree-size"
+                                | "lock"
+                                | "metadata"
+                        )
+                )
+        })
+}
+
+fn push_unique_stream_id(out: &mut Vec<String>, sid: String) {
+    if !sid.is_empty() && !out.contains(&sid) {
+        out.push(sid);
     }
+}
+
+fn collect_stream_ids_rec(target: &Item, out: &mut Vec<String>) -> Result<(), Error> {
+    match target {
+        Item::String(s) => {
+            if s.is_empty() {
+                return Err(query_err("stream ID cannot be empty"));
+            }
+            push_unique_stream_id(out, s.to_string());
+            Ok(())
+        }
+        Item::Bytes(b) => {
+            if b.len() != 32 {
+                return Err(query_err("stream ID bytes must be 32 bytes"));
+            }
+            push_unique_stream_id(out, encode_b64_nopad(b));
+            Ok(())
+        }
+        #[cfg(feature = "database")]
+        Item::StreamIn(s) => {
+            push_unique_stream_id(out, s.stream_id.clone());
+            Ok(())
+        }
+        Item::Assoc(_) => extract_stream_id_from_assoc(target, out),
+        Item::List(l) if is_stream_spec_pair_list(l) => extract_stream_id_from_assoc(target, out),
+        Item::List(l) => {
+            for el in l.iter() {
+                collect_stream_ids_rec(el, out)?;
+            }
+            Ok(())
+        }
+        Item::Set(s) => {
+            for el in s.iter() {
+                let item = Item::derive(el.clone());
+                collect_stream_ids_rec(&item, out)?;
+            }
+            Ok(())
+        }
+        other => Err(Error::expected(fit!("stream-or-streams"), other.clone())),
+    }
+}
+
+fn extract_stream_id_from_assoc(target: &Item, out: &mut Vec<String>) -> Result<(), Error> {
+    let a = assoc::Associative::try_derive(target.clone())?;
+    if let Some(id_val) = a.get(&fit!("id")) {
+        match id_val {
+            Item::String(s) if !s.is_empty() => {
+                push_unique_stream_id(out, (*s).clone());
+                return Ok(());
+            }
+            Item::Bytes(b) if b.len() == 32 => {
+                push_unique_stream_id(out, encode_b64_nopad(&b));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if let Some(sec_val) = a.get(&fit!("secret")) {
+        if let Item::Bytes(b) = sec_val {
+            if b.len() == 32 {
+                let arr: [u8; 32] = (*b).clone().try_into().expect("32 bytes");
+                push_unique_stream_id(out, derive_stream_id_from_secret(&arr));
+                return Ok(());
+            }
+        }
+    }
+    Err(query_err("stream capability requires [id ...] or [secret ...]"))
+}
+
+/// Extracts one or more distinct stream ID strings from a string, 32-byte digest, `StreamIn` pipe,
+/// capability association/pair-list (`[id ...]` / `[secret ...]`), or a collection thereof.
+pub fn extract_stream_ids(target: &Item) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    collect_stream_ids_rec(target, &mut out)?;
+    if out.is_empty() {
+        return Err(query_err("expected at least one stream"));
+    }
+    Ok(out)
+}
+
+/// `stream-clauses`: `( stream_or_list -- constraints_list )`
+/// Pure generator producing a composable `graph-query` / `graph-watch` constraint list matching
+/// nodes belonging to one or more streams.
+pub fn stream_clauses(target: Item) -> axiom::ItemResult {
+    let sids = extract_stream_ids(&target)?;
+    let clause = if sids.len() == 1 {
+        let sid_item: Item = sids.into_iter().next().unwrap().fit();
+        list!(
+            make_word("n?"),
+            list!(list!(make_word("_stream_id"), sid_item))
+        )
+    } else {
+        let mut sids_list = coll::List::new();
+        for sid in sids {
+            let sid_item: Item = sid.fit();
+            sids_list.push_back(sid_item);
+        }
+        let sids_list_item: Item = sids_list.fit();
+        list!(
+            make_word("n?"),
+            list!(list!(
+                make_word("_stream_id"),
+                list!(sids_list_item, make_word("🔀"), make_word("contains?"))
+            ))
+        )
+    };
+    Ok(list!(clause).fit())
 }
 
 #[cfg(test)]
@@ -2063,5 +2679,64 @@ mod tests {
                 max_hops: 5,
             })
         );
+    }
+
+    #[test]
+    fn stream_clauses_after_rowid_delta_cypher_and_prefilter() {
+        let single_c = stream_clauses("sid_one".to_string().fit()).unwrap();
+        let ret_item = serialize::parse("[[item n?]]".to_string()).unwrap()[0].clone();
+        let compiled_single = compile_structural_full(single_c, ret_item.clone()).unwrap();
+        assert_eq!(
+            compiled_single.cypher,
+            "MATCH (n {_stream_id: 'sid_one'})\nRETURN n AS item"
+        );
+        assert_eq!(
+            compiled_single.prefilter.allowed_streams,
+            Some(["sid_one".to_string()].into_iter().collect())
+        );
+        assert!(compiled_single
+            .prefilter
+            .matches(&["sid_one".to_string()], &["Note".to_string()], false));
+        assert!(!compiled_single
+            .prefilter
+            .matches(&["other".to_string()], &["Note".to_string()], false));
+
+        // Multi-stream capability list + `[after 10]`
+        let multi_target = serialize::parse(
+            r#"["sid_one" [[id "sid_two"]]]"#.to_string(),
+        )
+        .unwrap()[0]
+            .clone();
+        let multi_c = stream_clauses(multi_target).unwrap();
+        let multi_list: coll::List = multi_c.try_fit().unwrap();
+        let doc_list: coll::List =
+            serialize::parse("[[n? Document] [after 10]]".to_string()).unwrap()[0]
+                .clone()
+                .try_fit()
+                .unwrap();
+        let compiled_multi = compile_structural_full(
+            list!(
+                multi_list[0].clone(),
+                doc_list[0].clone(),
+                serialize::parse("[after 10]".to_string()).unwrap()[0].clone()
+            )
+            .fit(),
+            ret_item,
+        )
+        .unwrap();
+        assert!(compiled_multi.is_incremental);
+        assert_eq!(compiled_multi.after_rowid, 10);
+        assert!(compiled_multi.cypher.contains("n._row_id > 10"));
+        assert!(compiled_multi.cypher.contains("n._stream_id IN ['sid_one', 'sid_two']"));
+        assert_eq!(
+            build_delta_cypher(&compiled_multi, 15, 25),
+            "MATCH (n:Document)\nWHERE n._stream_id IN ['sid_one', 'sid_two'] AND n._row_id > 15 AND n._row_id <= 25\nRETURN n AS item\nORDER BY n._row_id ASC"
+        );
+        assert!(compiled_multi
+            .prefilter
+            .matches(&["sid_two".to_string()], &["Document".to_string()], false));
+        assert!(!compiled_multi
+            .prefilter
+            .matches(&["sid_two".to_string()], &["Note".to_string()], false));
     }
 }

@@ -103,7 +103,7 @@ async fn three_peer_blind_durability_relay_offline_author_and_attend() {
     // Step 2: Dave (blind durability relay — has ONLY `id` + `pubkey`, NO `key` or `secret`)
     // bootstraps to Alice, syncs opaque_chunks, and advertises in Kademlia (`[share ✅]`).
     // Then Alice goes completely offline (`peer-stop`)!
-    // Step 3: Bob connects ONLY to blind relay Dave, multiplexes `stream-watch` via `attend`,
+    // Step 3: Bob connects ONLY to blind relay Dave, follows the stream and watches via `graph-watch` + `attend`,
     // and queries his materialized SQLite property graph!
     let dave_and_bob_prog = format!(
         r#"
@@ -125,11 +125,11 @@ async fn three_peer_blind_durability_relay_offline_author_and_attend() {
         ;; [peer_d peer_b info dave_stats]
         [👥] •🪄
         ;; [peer_d peer_b peer_b info dave_stats]
-        [[secret pubkey] [[secret pubkey] label] 🤹 •🔀 stream-watch] 🪄
+        [[secret pubkey] [[secret pubkey] label] 🤹 •🔀 👥 •🔀 stream-follow 🗑️ stream-query graph-watch] 🪄
         ;; [peer_d peer_b info watch_pipe dave_stats]
-        [5000 timer pair attend second] 🛡️ 🪄
+        [5000 timer pair attend second [n] 🔍] 🛡️ 🪄
         ;; [peer_d peer_b info watch_pipe item1 dave_stats]
-        [📤 •🗑️] •🪄
+        [📤 [n] 🔍 •🗑️] •🪄
         ;; [peer_d peer_b info item2 item1 dave_stats]
 
         ;; Query Bob's local SQLite property graph!
@@ -181,24 +181,30 @@ async fn stream_resume_and_persistent_consumer_cursors() {
     let stream_id = create_out.trim().trim_matches('"').to_string();
     assert_eq!(stream_id.len(), 43);
 
-    // 2. Reopen existing stream by ID, append `[second val]`, consume ONLY 1 item under consumer `"weaver-1"`
+    // 2. Reopen existing stream by ID, append `[second val]`, consume ONLY 1 item under persistent cursor `"weaver-1"`
     let first_consume = eval_kcats(&format!(
         r#"
         default-peer
         ["{stream_id}" stream-open [second val] 📮] 🛡️ ▶️ 🗑️
-        [[[id "{stream_id}"] [consumer "weaver-1"]] stream-watch 📤 •🗑️] 🛡️ ▶️
-        [peer-stop 🗑️] 🪄
+        peer-stop 🗑️
+        [[n? [[_stream_id "{stream_id}"]]]]
+        "weaver-1" cursor-get [after 1️⃣] 🎒 📮
+        [[item n?] [rid n?._row_id]] graph-watch
+        📤 •🗑️
+        👥 [rid] 🔍 "weaver-1" 🔀 cursor-set 🗑️ [item] 🔍
         "#
     ))
     .await;
     assert_eq!(first_consume, "[foo bar]");
 
-    // 3. Restart consumer `"weaver-1"` — must resume directly at `[second val]` (seq 1)!
+    // 3. Restart consumer `"weaver-1"` — must resume directly at `[second val]` (beyond saved `_row_id`)!
     let second_consume = eval_kcats(&format!(
         r#"
-        default-peer
-        [[[id "{stream_id}"] [consumer "weaver-1"]] stream-watch 📤 •🗑️] 🛡️ ▶️
-        [peer-stop 🗑️] 🪄
+        [[n? [[_stream_id "{stream_id}"]]]]
+        "weaver-1" cursor-get [after 1️⃣] 🎒 📮
+        [[item n?] [rid n?._row_id]] graph-watch
+        📤 •🗑️
+        👥 [rid] 🔍 "weaver-1" 🔀 cursor-set 🗑️ [item] 🔍
         "#
     ))
     .await;
@@ -270,6 +276,7 @@ async fn script_authenticated_delegated_revocation_in_place_continuation_and_roo
     let dir = temp_dir("delegated_root_lifecycle");
     let alice_db = dir.join("alice.db");
     let carol_db = dir.join("carol.db");
+    std::env::set_var("KCATS_DB", carol_db.to_string_lossy().to_string());
 
     // Step-by-step clean state-assoc version:
     let prog = format!(
@@ -315,12 +322,12 @@ async fn script_authenticated_delegated_revocation_in_place_continuation_and_roo
           stream-sync [tree-size] 🔍] 🤹
          [carol-root-ts] 🔀 assign
 
-         ;; 9. Carol watches `feed` and receives BOTH `[post 1 from laptop1]` AND `[post 2 from laptop2]`!
+         ;; 9. Carol follows `feed` and receives BOTH `[post 1 from laptop1]` AND `[post 2 from laptop2]` via `graph-watch`!
          [feed-info peer-c]
          [[id script-hash root-id] [[id script-hash root-id] label [encrypted] 🔳 assign] 🤹 •🗑️
-          stream-watch
-          [5000 timer pair attend second] 🛡️ ▶️
-          [📤 •🗑️] 🪄
+          👥 •🔀 stream-follow 🗑️ stream-query graph-watch
+          [5000 timer pair attend second [n] 🔍] 🛡️ ▶️
+          [📤 [n] 🔍 •🗑️] 🪄
           🔀 pair] 🤹
          [carol-items] 🔀 assign
 
@@ -378,6 +385,7 @@ async fn threshold_2_of_3_multisig_stream_over_p2p() {
     let dir = temp_dir("threshold_p2p");
     let alice_db = dir.join("alice.db");
     let bob_db = dir.join("bob.db");
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
 
     let prog = format!(
         r#"
@@ -395,8 +403,8 @@ async fn threshold_2_of_3_multisig_stream_over_p2p() {
 
          [info peer-b]
          [[id script-hash] [[id script-hash] label [encrypted] 🔳 assign] 🤹 •🗑️
-          stream-watch
-          5000 timer pair attend second] 🤹
+          👥 •🔀 stream-follow 🗑️ stream-query graph-watch
+          5000 timer pair attend second [n] 🔍] 🤹
          [received] 🔀 assign
 
          [peer-a peer-b] [[peer-stop] both 🗑️ 🗑️ ✅] 🤹 🗑️
@@ -432,6 +440,7 @@ async fn delegated_public_stream_updates_lock_scripts_and_revocation_hierarchy()
     let dir = temp_dir("delegated_public_hierarchy");
     let alice_db = dir.join("alice.db");
     let bob_db = dir.join("bob.db");
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
 
     let prog = format!(
         r#"
@@ -522,6 +531,7 @@ async fn multihop_delegate_chain_revocation_hierarchy_and_1hop_upgrade() {
     let dir = temp_dir("multihop_delegate_chain");
     let alice_db = dir.join("alice.db");
     let bob_db = dir.join("bob.db");
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
 
     let prog = format!(
         r#"
@@ -623,6 +633,93 @@ async fn multihop_delegate_chain_revocation_hierarchy_and_1hop_upgrade() {
     )
     .await;
     assert_eq!(status_check, "[2 🔳]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graph_watch_multi_stream_join_frontier_and_prefilter() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("graph_watch");
+    let db_file = dir.join("node.db");
+    std::env::set_var("KCATS_DB", db_file.to_string_lossy().to_string());
+
+    let prog = r#"
+        default-peer [peer] label
+         [peer] [stream-create stream-info [id] 🔍] 🤹 [s1-id] 🔀 assign
+         [peer] [stream-create stream-info [id] 🔍] 🤹 [s2-id] 🔀 assign
+         [peer] [stream-create stream-info [id] 🔍] 🤹 [s3-id] 🔀 assign
+         [peer] [stream-create stream-info [id] 🔍] 🤹 [s4-id] 🔀 assign
+         [peer] [stream-create stream-info [id] 🔍] 🤹 [subs-id] 🔀 assign
+
+         [s1-id s2-id] [pair] 🤹 [s12] 🔀 assign
+         [s12 peer] [stream-follow] 🤹 [follow-res] 🔀 assign
+         [s3-id peer] [stream-follow] 🤹 🗑️
+         [s3-id peer] [stream-unfollow] 🤹 [unfollow-res] 🔀 assign
+
+         [s1-id peer] [stream-open [[type "Document"] [name "d1"] [title "Alpha Doc"]] 📮 [[type "Note"] [name "n1"] [title "Unrelated Note"]] 📮 🗑️ ✅] 🤹 🗑️
+         [s3-id peer] [stream-open [[type "Document"] [name "d3"] [title "Unrelated Stream Doc"]] 📮 🗑️ ✅] 🤹 🗑️
+
+         [s12] [stream-clauses [[n? Document]] 🔗 [[title n?.title]] graph-watch] 🤹 [gw1] 🔀 assign
+         [gw1] [1500 timer pair attend second [title] 🔍] 🤹 [first-title] 🔀 assign
+
+         [s3-id peer] [stream-open [[type "Document"] [name "d3b"] [title "Still Ignored"]] 📮 🗑️ ✅] 🤹 🗑️
+         [s1-id peer] [stream-open [[type "Note"] [name "n1b"] [title "Note Ignored"]] 📮 🗑️ ✅] 🤹 🗑️
+         [gw1] [120 timer pair attend second association?] 🤹 [prefilter-spurious?] 🔀 assign
+
+         [s2-id peer] [stream-open [[type "Document"] [name "d2"] [title "Beta Doc"]] 📮 🗑️ ✅] 🤹 🗑️
+         [gw1] [2000 timer pair attend second [title] 🔍] 🤹 [second-title] 🔀 assign
+
+         [s2-id] [[[type "Subscription"] [name "sub-s2"]] 🔀 [target_stream] 🔀 assign] 🤹 [sub2-node] 🔀 assign
+         [sub2-node subs-id peer] [[stream-open] 🪄 📮 🗑️ ✅] 🤹 🗑️
+         [[sub? Subscription] [doc? Document] [where [doc?._stream_id sub?.target_stream =]]] [[title doc?.title]] graph-watch [gw-join] 🔀 assign
+         [gw-join] [2000 timer pair attend second [title] 🔍] 🤹 [join1] 🔀 assign
+
+         [s2-id peer] [stream-open [[type "Document"] [name "d2b"] [title "Gamma Doc"]] 📮 🗑️ ✅] 🤹 🗑️
+         [gw-join] [2000 timer pair attend second [title] 🔍] 🤹 [join2] 🔀 assign
+
+         [s4-id peer] [stream-open [[type "Document"] [name "d4"] [title "Delta Doc"]] 📮 🗑️ ✅] 🤹 🗑️
+         [gw-join] [100 timer pair attend second association?] 🤹 [join-before-sub?] 🔀 assign
+         [s4-id] [[[type "Subscription"] [name "sub-s4"]] 🔀 [target_stream] 🔀 assign] 🤹 [sub4-node] 🔀 assign
+         [sub4-node subs-id peer] [[stream-open] 🪄 📮 🗑️ ✅] 🤹 🗑️
+         [gw-join] [2000 timer pair attend second [title] 🔍] 🤹 [join3] 🔀 assign
+
+         graph-frontier [f0] 🔀 assign
+         [s1-id peer] [stream-open [[type "Document"] [name "df1"] [title "After Frontier 1"]] 📮 🗑️ ✅] 🤹 🗑️
+         [f0 s1-id] [[after 1️⃣] 🎒 🔀 stream-clauses [[n? Document]] 🔗 🔀 📮 [[title n?.title]] graph-watch] 🤹 [gw-after] 🔀 assign
+         [gw-after] [2000 timer pair attend second [title] 🔍] 🤹 [after1] 🔀 assign
+         [s1-id peer] [stream-open [[type "Document"] [name "df2"] [title "After Frontier 2"]] 📮 🗑️ ✅] 🤹 🗑️
+         [gw-after] [2000 timer pair attend second [title] 🔍] 🤹 [after2] 🔀 assign
+
+         [peer] [peer-stop] 🤹 🗑️
+         [follow-res unfollow-res first-title prefilter-spurious? second-title join1 join2 join-before-sub? join3 after1 after2]
+         [[follow-res unfollow-res first-title prefilter-spurious? second-title join1 join2 join-before-sub? join3 after1 after2] label] 🤹 •🗑️
+    "#;
+    let out = eval_kcats(prog).await;
+    assert_eq!(
+        out,
+        "[[after1 \"After Frontier 1\"] [after2 \"After Frontier 2\"] [first-title \"Alpha Doc\"] [follow-res ✅] [join-before-sub? 🔳] [join1 \"Beta Doc\"] [join2 \"Gamma Doc\"] [join3 \"Delta Doc\"] [prefilter-spurious? 🔳] [second-title \"Beta Doc\"] [unfollow-res ✅]]"
+    );
+
+    let sandbox_out = eval_kcats(
+        r#"
+        functional [["abc"] stream-clauses 📏] confine
+        functional ["abc" stream-query pair 📏] confine
+        functional [[graph-watch] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[graph-frontier] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[cursor-get] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[cursor-set] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[stream-follow] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[stream-unfollow] [[reason] 🔍] 🩹 ▶️] confine
+        "#,
+    )
+    .await;
+    assert_eq!(
+        sandbox_out,
+        r#""word is not defined" "word is not defined" "word is not defined" "word is not defined" "word is not defined" "word is not defined" 2 1"#
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

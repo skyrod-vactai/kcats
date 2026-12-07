@@ -10,7 +10,6 @@ use crate::{fit, list};
 
 use super::db;
 use super::platform::{NetworkSnapshot, PowerSnapshot};
-use super::FutureTake;
 use crate::config::PlatformConfig;
 
 use futures::StreamExt;
@@ -57,7 +56,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 const RELAY_RENDEZVOUS_KEY: &[u8] = b"/subverse/relay/v2";
 const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
@@ -1124,6 +1122,10 @@ enum PeerCommand {
         share: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    UnwatchStream {
+        stream_id: String,
+        reply: oneshot::Sender<()>,
+    },
     NotifyLocalHead {
         stream_id: String,
         head: StreamHead,
@@ -1295,6 +1297,18 @@ impl PeerHandle {
         rx.await
             .map_err(|_| p2p_err("peer actor dropped reply"))?
             .map_err(p2p_err)
+    }
+
+    pub async fn unwatch_stream(&self, stream_id: String) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PeerCommand::UnwatchStream {
+                stream_id,
+                reply: tx,
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        let _ = rx.await;
+        Ok(())
     }
 
     pub fn notify_local_head(&self, stream_id: String, head: StreamHead) {
@@ -1775,6 +1789,25 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
     tokio::spawn(async move {
         let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
+        if let Ok(guard) = store_actor.lock() {
+            if let Ok(followed) = guard.list_followed_streams() {
+                for (sid, share) in followed {
+                    let ts = guard.stream_info(&sid).map(|i| i.tree_size).unwrap_or(0);
+                    let miss = !guard
+                        .missing_chunk_indices(&sid)
+                        .unwrap_or_default()
+                        .is_empty();
+                    let st = tracked.entry(sid).or_default();
+                    st.want_sync = true;
+                    st.has_local_head = ts > 0;
+                    st.has_missing_chunks = miss;
+                    if share {
+                        st.shared = true;
+                        st.provide_dht = true;
+                    }
+                }
+            }
+        }
         let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
         let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
         let mut active_circuit_listeners: HashMap<PeerId, ListenerId> = initial_circuit_listeners;
@@ -2787,6 +2820,12 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
                             let _ = reply.send(Ok(()));
+                        }
+                        PeerCommand::UnwatchStream { stream_id, reply } => {
+                            if let Some(st) = tracked.get_mut(&stream_id) {
+                                st.want_sync = false;
+                            }
+                            let _ = reply.send(());
                         }
                         PeerCommand::NotifyLocalHead { stream_id, head } => {
                             let st = tracked.entry(stream_id.clone()).or_default();
@@ -3836,7 +3875,7 @@ fn handle_inbound_response(
     needs_fast_maint
 }
 
-// --- Native `kcats` Pipe Types (`StreamIn` & `StreamOut`) ---
+// --- Native `kcats` Pipe Types (`StreamIn`) ---
 
 pub struct StreamIn {
     pub stream_id: String,
@@ -4016,99 +4055,11 @@ impl crate::serialize::Display for StreamIn {
     }
 }
 
-struct AbortOnDrop(JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-pub struct StreamOut {
-    pub stream_id: String,
-    pub consumer_id: Option<String>,
-    pub peer: Arc<PeerHandle>,
-    pub receiver: flume::Receiver<Item>,
-    pub metadata: std::sync::Mutex<Option<Item>>,
-    _feeder: Arc<AbortOnDrop>,
-}
-
-impl StreamOut {
-    pub fn id_bytes_32(&self) -> Option<[u8; 32]> {
-        db::decode_stream_id_32(&self.stream_id)
-    }
-
-    pub fn metadata(&self) -> Option<Item> {
-        if let Ok(guard) = self.metadata.lock() {
-            if guard.is_some() {
-                return guard.clone();
-            }
-        }
-        let fetched = self
-            .peer
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
-        if let Some(ref m) = fetched {
-            if let Ok(mut guard) = self.metadata.lock() {
-                *guard = Some(m.clone());
-            }
-        }
-        fetched
-    }
-
-    pub fn read_items(&self) -> Vec<Item> {
-        self.peer
-            .store
-            .lock()
-            .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
-            .unwrap_or_default()
-    }
-}
-
-impl std::fmt::Debug for StreamOut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StreamOut({})", self.stream_id)
-    }
-}
-
-impl FutureTake for StreamOut {
-    type Item = Item;
-    fn take_future<'a>(
-        &'a mut self,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Self::Item>, Error>> + Send + 'a>>
-    {
-        let rx = self.receiver.clone();
-        Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
-    }
-}
-
-impl crate::serialize::Display for StreamOut {
-    fn representation(&self) -> Item {
-        let mut props = vec![
-            (fit!("type"), fit!("pipe")),
-            (fit!("pipe-type"), fit!("stream-out")),
-            (fit!("id"), self.stream_id.clone().fit()),
-            (fit!("peer-id"), self.peer.peer_id.to_string().fit()),
-        ];
-        if let Some(ref cid) = self.consumer_id {
-            props.push((fit!("consumer"), cid.clone().fit()));
-        }
-        if let Some(meta) = self.metadata() {
-            props.push((fit!("metadata"), meta));
-        }
-        assoc::Association::derive_iter(props).fit()
-    }
-}
-
 // --- Parsed Stream Spec Helper ---
 
 struct StreamWatchSpec {
     stream_id: String,
-    encrypted: bool,
     share: bool,
-    from_seq: Option<u64>,
-    consumer_id: Option<String>,
     timeout_ms: u64,
     min_tree_size: u64,
 }
@@ -4117,7 +4068,39 @@ fn ensure_stream_from_spec(
     peer: &Arc<PeerHandle>,
     spec_item: Item,
 ) -> Result<StreamWatchSpec, Error> {
-    // Shorthand: bare string `stream_id` for a stream already registered in local SQLite!
+    // Shorthand: existing `StreamIn`, bare string `stream_id`, or 32-byte ID already registered in SQLite.
+    if let Item::StreamIn(s) = spec_item {
+        let info = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .stream_info(&s.stream_id)
+            .map_err(db::store_err)?;
+        return Ok(StreamWatchSpec {
+            stream_id: info.stream_id,
+            share: false,
+            timeout_ms: 8000,
+            min_tree_size: 1,
+        });
+    }
+    if let Item::Bytes(b) = spec_item {
+        let arr: [u8; 32] = (*b)
+            .try_into()
+            .map_err(|_| p2p_err("stream id bytes must be 32 bytes"))?;
+        let sid = super::structural_query::encode_b64_nopad(&arr);
+        let info = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .stream_info(&sid)
+            .map_err(db::store_err)?;
+        return Ok(StreamWatchSpec {
+            stream_id: info.stream_id,
+            share: false,
+            timeout_ms: 8000,
+            min_tree_size: 1,
+        });
+    }
     if let Item::String(s) = spec_item {
         let info = peer
             .store
@@ -4127,10 +4110,7 @@ fn ensure_stream_from_spec(
             .map_err(db::store_err)?;
         return Ok(StreamWatchSpec {
             stream_id: info.stream_id,
-            encrypted: info.encrypted,
             share: false,
-            from_seq: None,
-            consumer_id: None,
             timeout_ms: 8000,
             min_tree_size: 1,
         });
@@ -4157,6 +4137,12 @@ fn ensure_stream_from_spec(
     };
 
     let stream_id = match a.get(&fit!("id")) {
+        Some(Item::Bytes(b)) => {
+            let arr: [u8; 32] = (*b)
+                .try_into()
+                .map_err(|_| p2p_err("stream id must be 32 bytes"))?;
+            super::structural_query::encode_b64_nopad(&arr)
+        }
         Some(v) if axiom::is_truthy(&v) => {
             let s: String = v.try_fit()?;
             s
@@ -4185,22 +4171,6 @@ fn ensure_stream_from_spec(
     let share = match a.get(&fit!("share")) {
         Some(v) => axiom::is_truthy(&v),
         None => false,
-    };
-
-    let from_seq = match a.get(&fit!("from-seq")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let n: i64 = v.try_fit()?;
-            Some(n.max(0) as u64)
-        }
-        _ => None,
-    };
-
-    let consumer_id = match a.get(&fit!("consumer")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let s: String = v.try_fit()?;
-            Some(s)
-        }
-        _ => None,
     };
 
     let timeout_ms = match a.get(&fit!("timeout-ms")) {
@@ -4306,12 +4276,10 @@ fn ensure_stream_from_spec(
         }
     }
 
+    let _ = encrypted;
     Ok(StreamWatchSpec {
         stream_id,
-        encrypted,
         share,
-        from_seq,
-        consumer_id,
         timeout_ms,
         min_tree_size,
     })
@@ -4951,14 +4919,6 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
                 .map_err(|_| p2p_err("store lock poisoned"))?;
             build_stream_info_assoc(&store, &s.stream_id)
         }
-        Item::StreamOut(s) => {
-            let store = s
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
-            build_stream_info_assoc(&store, &s.stream_id)
-        }
         other => {
             let stream_id: String = other.try_fit()?;
             let db_path = db::resolve_db_path()?;
@@ -4975,7 +4935,6 @@ pub fn stream_share(peer_item: Item, target: Item) -> types::Sometime<'static, a
         let peer = lookup_peer_handle(&peer_item)?;
         let sid = match target {
             Item::StreamIn(s) => s.stream_id.clone(),
-            Item::StreamOut(s) => s.stream_id.clone(),
             other => String::try_derive(other)?,
         };
         Ok((peer, sid))
@@ -5056,119 +5015,95 @@ pub fn stream_sync(
     }))
 }
 
-/// `stream-watch`: `( peer_assoc stream_spec -- stream_out_pipe )`
-/// Feeds verified `kcats` objects from local SQLite first (resuming from `consumer` cursor if given),
-/// while swarming missing & live chunks from peers in the background and yielding them in strict `seq` order.
-pub fn stream_watch(
+fn collect_stream_specs_rec(target: Item, out: &mut Vec<Item>) {
+    match target {
+        Item::Set(set) => {
+            for elem in set.iter() {
+                collect_stream_specs_rec(Item::derive(elem.clone()), out);
+            }
+        }
+        Item::List(list) if !super::structural_query::is_stream_spec_pair_list(&list) => {
+            for elem in list.iter() {
+                collect_stream_specs_rec(elem.clone(), out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// `stream-follow`: `( peer_assoc target -- ✅ )`
+/// Persistently marks one or more streams as followed in SQLite (`followed = 1`, optional
+/// `[share ✅]`) and starts background P2P swarming.
+pub fn stream_follow(
     peer_item: Item,
-    spec_item: Item,
+    target_item: Item,
 ) -> types::Sometime<'static, axiom::ItemResult> {
-    let res = (|| -> Result<(Arc<PeerHandle>, StreamWatchSpec), Error> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Vec<StreamWatchSpec>), Error> {
         let peer = lookup_peer_handle(&peer_item)?;
-        let spec = ensure_stream_from_spec(&peer, spec_item)?;
-        Ok((peer, spec))
+        let mut raw_specs = Vec::new();
+        collect_stream_specs_rec(target_item, &mut raw_specs);
+        if raw_specs.is_empty() {
+            return Err(p2p_err("expected at least one stream"));
+        }
+        let mut specs = Vec::with_capacity(raw_specs.len());
+        for raw in raw_specs {
+            specs.push(ensure_stream_from_spec(&peer, raw)?);
+        }
+        Ok((peer, specs))
     })();
-    let (peer, spec) = match res {
+    let (peer, specs) = match res {
         Ok(v) => v,
         Err(e) => return types::Sometime::Now(Err(e)),
     };
 
     types::Sometime::Future(Box::pin(async move {
-        let _ = spec.encrypted;
-        let mut cursor_seq = if let Some(explicit) = spec.from_seq {
-            explicit
-        } else if let Some(ref cid) = spec.consumer_id {
-            peer.store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?
-                .get_cursor(cid, &spec.stream_id)
-                .map_err(db::store_err)?
-        } else {
-            0
-        };
-
-        let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
-        peer.watch_stream(spec.stream_id.clone(), spec.share)
-            .await?;
-
-        // Bounded(0) rendezvous channel guarantees `stream_cursors` advances strictly 1-for-1
-        // as items are actually taken by `📤` or `attend`!
-        let (tx, rx) = flume::bounded::<Item>(0);
-        let peer_feeder = peer.clone();
-        let stream_id_feeder = spec.stream_id.clone();
-        let consumer_feeder = spec.consumer_id.clone();
-
-        let join_handle = tokio::spawn(async move {
-            loop {
-                loop {
-                    let batch_res: Result<(u64, Vec<graph_store::StreamEvent>), Error> = {
-                        if let Ok(store) = peer_feeder.store.lock() {
-                            let frontier = store
-                                .contiguous_readable_seq(&stream_id_feeder)
-                                .unwrap_or(cursor_seq);
-                            if cursor_seq < frontier {
-                                let end = (cursor_seq + 32).min(frontier);
-                                match store.read_events(&stream_id_feeder, cursor_seq, end) {
-                                    Ok(evs) => Ok((frontier, evs)),
-                                    Err(e) => Err(db::store_err(e)),
-                                }
-                            } else {
-                                Ok((frontier, Vec::new()))
-                            }
-                        } else {
-                            break;
-                        }
-                    };
-
-                    let Ok((_, events)) = batch_res else {
-                        break;
-                    };
-                    if events.is_empty() {
-                        break;
-                    }
-
-                    for ev in events {
-                        let next_after = ev.seq() + 1;
-                        let Ok(item) = db::stream_event_to_kcats_item(&ev) else {
-                            cursor_seq = next_after;
-                            continue;
-                        };
-                        if tx.send_async(item).await.is_err() {
-                            return;
-                        }
-                        cursor_seq = next_after;
-                        if let Some(ref cid) = consumer_feeder {
-                            if let Ok(store) = peer_feeder.store.lock() {
-                                let _ = store.set_cursor(cid, &stream_id_feeder, cursor_seq);
-                            }
-                        }
-                    }
-                }
-
-                if tx.is_disconnected() {
-                    return;
-                }
-                if watch_rx.changed().await.is_err() {
-                    return;
-                }
+        for spec in specs {
+            {
+                let store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                store
+                    .set_stream_followed(&spec.stream_id, true, spec.share)
+                    .map_err(db::store_err)?;
             }
-        });
+            peer.watch_stream(spec.stream_id, spec.share).await?;
+        }
+        Ok(fit!("✅"))
+    }))
+}
 
-        let initial_meta = peer
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| db::read_first_stream_item(&s, &spec.stream_id));
+/// `stream-unfollow`: `( peer_assoc target -- ✅ )`
+/// Clears persistent follow state in SQLite (`followed = 0`) and stops background P2P
+/// syncing for one or more streams.
+pub fn stream_unfollow(
+    peer_item: Item,
+    target_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Vec<String>), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let sids = super::structural_query::extract_stream_ids(&target_item)?;
+        Ok((peer, sids))
+    })();
+    let (peer, sids) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
 
-        let out = Arc::new(StreamOut {
-            stream_id: spec.stream_id,
-            consumer_id: spec.consumer_id,
-            peer,
-            receiver: rx,
-            metadata: std::sync::Mutex::new(initial_meta),
-            _feeder: Arc::new(AbortOnDrop(join_handle)),
-        });
-        Ok(Item::StreamOut(out))
+    types::Sometime::Future(Box::pin(async move {
+        for sid in sids {
+            {
+                let store = peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                store
+                    .set_stream_followed(&sid, false, false)
+                    .map_err(db::store_err)?;
+            }
+            peer.unwatch_stream(sid).await?;
+        }
+        Ok(fit!("✅"))
     }))
 }
 

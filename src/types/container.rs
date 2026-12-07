@@ -1092,7 +1092,7 @@ impl TryDerive<Item> for Dispenser {
             Item::Watch(w) => Ok(Dispenser::Out(pipe::Out::Watch(w))),
             Item::Task(t) => Ok(Dispenser::Out(pipe::Out::Task(t))),
             #[cfg(feature = "database")]
-            Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
+            Item::GraphWatch(g) => Ok(Dispenser::Out(pipe::Out::GraphWatch(g))),
 
             i => Err(Error::expected(fit!("iterable"), i)),
         }

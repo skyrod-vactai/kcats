@@ -19,22 +19,42 @@ use graph_store::ed25519_dalek as ed25519_dalek_v2_key;
 use graph_store::store::VerifiedChunk;
 use graph_store::{
     execute_cypher as gs_execute_cypher, spreading_activation as gs_spreading_activation,
-    ActivationConfig, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent, TrustScope,
+    ActivationConfig, CommitNotice, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent,
+    TrustScope,
 };
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 static STORE_CACHE: Lazy<Mutex<HashMap<PathBuf, Arc<Mutex<GraphStore>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 static STREAM_WATCHERS: Lazy<Mutex<HashMap<(PathBuf, String), watch::Sender<u64>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+static DB_COMMIT_BUS: Lazy<Mutex<HashMap<PathBuf, broadcast::Sender<CommitNotice>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+static NEXT_GRAPH_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    pub static TASK_DB_PATH: PathBuf;
+}
+
+pub fn current_scoped_db_path() -> Option<PathBuf> {
+    TASK_DB_PATH.try_with(|p| p.clone()).ok()
+}
+
+pub async fn with_scoped_db_path<F: std::future::Future>(path: PathBuf, fut: F) -> F::Output {
+    TASK_DB_PATH.scope(path, fut).await
+}
 
 static HEAD_VERIFIER_INIT: Once = Once::new();
 
@@ -373,6 +393,9 @@ pub fn db_err(msg: impl AsRef<str>) -> Error {
 }
 
 pub fn resolve_db_path() -> Result<PathBuf, Error> {
+    if let Some(scoped) = current_scoped_db_path() {
+        return Ok(scoped);
+    }
     if let Ok(env_path) = std::env::var("KCATS_DB") {
         if !env_path.trim().is_empty() {
             return Ok(PathBuf::from(env_path));
@@ -404,6 +427,25 @@ pub fn canonical_db_key(path: &Path) -> PathBuf {
     }
 }
 
+pub fn subscribe_db_commits(path: &Path) -> broadcast::Receiver<CommitNotice> {
+    let key = canonical_db_key(path);
+    let mut guard = DB_COMMIT_BUS.lock().unwrap();
+    let tx = guard.entry(key).or_insert_with(|| {
+        let (tx, _rx) = broadcast::channel(1024);
+        tx
+    });
+    tx.subscribe()
+}
+
+pub fn notify_db_commit(path: &Path, notice: CommitNotice) {
+    let key = canonical_db_key(path);
+    if let Ok(guard) = DB_COMMIT_BUS.lock() {
+        if let Some(tx) = guard.get(&key) {
+            let _ = tx.send(notice);
+        }
+    }
+}
+
 pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
     ensure_head_verifier_registered();
     let key = canonical_db_key(path);
@@ -418,7 +460,14 @@ pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let store = GraphStore::open(path).map_err(store_err)?;
+    let mut store = GraphStore::open(path).map_err(store_err)?;
+    let hook_key = key.clone();
+    store.set_commit_hook(Arc::new(move |notice: CommitNotice| {
+        for sid in &notice.touched_streams {
+            notify_local_stream(&hook_key, sid);
+        }
+        notify_db_commit(&hook_key, notice);
+    }));
     let shared = Arc::new(Mutex::new(store));
     guard.insert(key, shared.clone());
     Ok(shared)
@@ -571,6 +620,45 @@ pub fn json_to_item(val: &Value) -> Result<Item, Error> {
 
             if is_entity_record {
                 if let Some(Value::Object(props_map)) = map.get("properties") {
+                    if let Some(edn_str) = props_map.get("_kcats").and_then(|v| v.as_str()) {
+                        if let Ok(mut parsed_list) = serialize::parse(edn_str.to_string()) {
+                            if let Some(parsed_item) = parsed_list.pop_front() {
+                                let is_raw_value =
+                                    map.get("type").and_then(|v| v.as_str()) == Some("Value");
+                                if is_raw_value || !is_assoc_like(&parsed_item) {
+                                    return Ok(parsed_item);
+                                }
+                                let parsed_assoc = assoc::Associative::try_derive(parsed_item)?;
+                                for (k, v) in parsed_assoc.into_iter() {
+                                    a.insert(k, v);
+                                }
+                                let is_generic_record =
+                                    map.get("type").and_then(|v| v.as_str()) == Some("Record");
+                                for (k, v) in map {
+                                    if k == "properties" {
+                                        continue;
+                                    }
+                                    if k == "name" && v.as_str() == Some("") {
+                                        continue;
+                                    }
+                                    if is_generic_record
+                                        && (k == "type"
+                                            || (k == "id"
+                                                && v.as_str()
+                                                    .is_some_and(|s| s.starts_with("ev_"))))
+                                    {
+                                        continue;
+                                    }
+                                    let key = assoc::KeyItem::try_derive(k.as_str())
+                                        .unwrap_or_else(|_| assoc::KeyItem::String(k.clone()));
+                                    if !a.contains_key(&key) {
+                                        a.insert(key, json_to_item(v)?);
+                                    }
+                                }
+                                return Ok(std::sync::Arc::new(a).fit());
+                            }
+                        }
+                    }
                     for (pk, pv) in props_map {
                         if pk == "_kcats" {
                             continue;
@@ -644,6 +732,280 @@ fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Er
 
 // --- Axioms ---
 
+pub const GRAPH_CURSOR_STREAM_KEY: &str = "__graph__";
+
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reactive SQLite-backed property graph subscription pipe (`graph-watch`).
+/// Emits plain row associations (identical to `graph-query`) using incremental `_row_id` delta
+/// queries filtered in memory against `CommitNotice` broadcasts.
+pub struct GraphWatchOut {
+    pub id: u64,
+    pub db_path: PathBuf,
+    pub cypher: String,
+    pub columns: Vec<String>,
+    pub cursor: Arc<AtomicU64>,
+    pub receiver: flume::Receiver<Item>,
+    _feeder: Arc<AbortOnDrop>,
+}
+
+impl std::fmt::Debug for GraphWatchOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GraphWatchOut({}, cursor={})",
+            self.id,
+            self.cursor.load(Ordering::Relaxed)
+        )
+    }
+}
+
+impl super::FutureTake for GraphWatchOut {
+    type Item = Item;
+    fn take_future<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Self::Item>, Error>> + Send + 'a>>
+    {
+        let rx = self.receiver.clone();
+        Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+    }
+}
+
+impl serialize::Display for GraphWatchOut {
+    fn representation(&self) -> Item {
+        let cols: coll::List = self
+            .columns
+            .iter()
+            .map(|c| {
+                assoc::KeyItem::try_derive(c.as_str())
+                    .map(Item::derive)
+                    .unwrap_or_else(|_| c.clone().fit())
+            })
+            .collect();
+        assoc::Association::derive_iter([
+            (fit!("type"), fit!("pipe")),
+            (fit!("pipe-type"), fit!("graph-watch")),
+            (fit!("id"), Item::Int(self.id as i64)),
+            (fit!("cypher"), self.cypher.clone().fit()),
+            (fit!("columns"), cols.fit()),
+            (
+                fit!("cursor"),
+                Item::Int(self.cursor.load(Ordering::Relaxed) as i64),
+            ),
+        ])
+        .fit()
+    }
+}
+
+fn build_compile_config(scope_spec: &Option<super::structural_query::TrustScopeSpec>) -> CompileConfig {
+    CompileConfig {
+        trust_scope: scope_spec.as_ref().map(|s| TrustScope {
+            self_root_address: s.self_root_address.clone(),
+            contacts_stream_id: s.contacts_stream_id.clone(),
+            extra_contacts_streams: s.extra_contacts_streams.clone(),
+            extra_trusted_streams: s.extra_trusted_streams.clone(),
+            max_hops: s.max_hops,
+        }),
+        ..CompileConfig::default()
+    }
+}
+
+/// Opens a reactive `GraphWatchOut` pipe against `db_path` for structural `(constraints, returns)`.
+/// When `unwrap_single` is true and `returns` projects a single column, yields that column's `Item`
+/// directly (useful for single-node internal watchers); otherwise yields row associations like `graph-query`.
+pub fn graph_watch_at(
+    db_path: &Path,
+    constraints_item: Item,
+    returns_item: Item,
+    unwrap_single: bool,
+) -> Result<Arc<GraphWatchOut>, Error> {
+    let rt = tokio::runtime::Handle::try_current()
+        .map_err(|_| db_err("graph-watch requires an active tokio runtime"))?;
+    let compiled = super::structural_query::compile_structural_full(constraints_item, returns_item)?;
+    let shared_store = open_shared_store(db_path)?;
+    // Subscribe BEFORE reading frontier so zero commits between catch-up and live wait can be missed.
+    let mut commit_rx = subscribe_db_commits(db_path);
+
+    let id = NEXT_GRAPH_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let cursor_atomic = Arc::new(AtomicU64::new(compiled.after_rowid));
+    let cursor_feeder = Arc::clone(&cursor_atomic);
+    let (tx, rx) = flume::bounded::<Item>(64);
+
+    let compiled_feeder = compiled.clone();
+    let store_feeder = Arc::clone(&shared_store);
+    let single_alias = if unwrap_single && compiled.return_aliases.len() == 1 {
+        Some(compiled.return_aliases[0].clone())
+    } else {
+        None
+    };
+    let is_unwrapped = single_alias.is_some();
+
+    let join = rt.spawn(async move {
+        let mut cursor = compiled_feeder.after_rowid;
+        let mut seen_non_inc: HashSet<String> = HashSet::new();
+
+        loop {
+            let mut batch_items: Vec<Item> = Vec::new();
+            let frontier_opt: Result<u64, Error> = {
+                match store_feeder.lock() {
+                    Ok(store) => match store.commit_frontier() {
+                        Ok(frontier) => {
+                            if frontier > cursor {
+                                let query_str = if compiled_feeder.is_incremental {
+                                    super::structural_query::build_delta_cypher(
+                                        &compiled_feeder,
+                                        cursor,
+                                        frontier,
+                                    )
+                                } else {
+                                    compiled_feeder.cypher.clone()
+                                };
+                                let cfg = build_compile_config(&compiled_feeder.trust_scope);
+                                match gs_execute_cypher(
+                                    store.connection(),
+                                    &query_str,
+                                    &HashMap::new(),
+                                    cfg,
+                                ) {
+                                    Ok(res) => {
+                                        for row in res.rows {
+                                            let converted = if let Some(ref alias) = single_alias {
+                                                match row.get(alias) {
+                                                    Some(v) => json_to_item(v),
+                                                    None => json_to_item(&Value::Object(row)),
+                                                }
+                                            } else {
+                                                json_to_item(&Value::Object(row))
+                                            };
+                                            if let Ok(item) = converted {
+                                                if !compiled_feeder.is_incremental {
+                                                    let key = item.emit();
+                                                    if !seen_non_inc.insert(key) {
+                                                        continue;
+                                                    }
+                                                }
+                                                batch_items.push(item);
+                                            }
+                                        }
+                                        Ok(frontier)
+                                    }
+                                    Err(e) => Err(store_err(e)),
+                                }
+                            } else {
+                                Ok(frontier)
+                            }
+                        }
+                        Err(e) => Err(store_err(e)),
+                    },
+                    Err(_) => Err(db_err("database store lock poisoned")),
+                }
+            };
+
+            match frontier_opt {
+                Ok(frontier) if frontier > cursor => {
+                    cursor = frontier;
+                    cursor_feeder.store(cursor, Ordering::Relaxed);
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+
+            for item in batch_items {
+                if tx.send_async(item).await.is_err() {
+                    return;
+                }
+            }
+
+            if tx.is_disconnected() {
+                return;
+            }
+
+            loop {
+                match commit_rx.recv().await {
+                    Ok(notice) => {
+                        if notice.new_frontier <= cursor {
+                            continue;
+                        }
+                        if compiled_feeder.prefilter.matches(
+                            &notice.touched_streams,
+                            &notice.touched_node_types,
+                            notice.has_tombstone,
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Overflowed broadcast ring: fall back to direct SQLite frontier check!
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
+    });
+
+    let columns = if is_unwrapped {
+        Vec::new()
+    } else {
+        compiled.return_aliases
+    };
+
+    Ok(Arc::new(GraphWatchOut {
+        id,
+        db_path: canonical_db_key(db_path),
+        cypher: compiled.cypher,
+        columns,
+        cursor: cursor_atomic,
+        receiver: rx,
+        _feeder: Arc::new(AbortOnDrop(join)),
+    }))
+}
+
+/// `graph-watch`: `( constraints_list returns_sized -- graph_watch_pipe )`
+pub fn graph_watch(constraints_item: Item, returns_item: Item) -> axiom::ItemResult {
+    let db_path = resolve_db_path()?;
+    graph_watch_at(&db_path, constraints_item, returns_item, false).map(Item::GraphWatch)
+}
+
+/// `graph-frontier`: `( -- max_commit_rowid_int )`
+pub fn graph_frontier() -> axiom::ItemResult {
+    let frontier = with_store(|store| store.commit_frontier().map_err(store_err))?;
+    Ok(Item::Int(frontier as i64))
+}
+
+/// `cursor-get`: `( cursor_name_str -- row_id_int )`
+pub fn cursor_get(name_item: Item) -> axiom::ItemResult {
+    let name: String = name_item.try_fit()?;
+    let val = with_store(|store| {
+        store
+            .get_cursor(&name, GRAPH_CURSOR_STREAM_KEY)
+            .map_err(store_err)
+    })?;
+    Ok(Item::Int(val as i64))
+}
+
+/// `cursor-set`: `( cursor_name_str row_id_int -- ✅ )`
+pub fn cursor_set(name_item: Item, val_item: Item) -> axiom::ItemResult {
+    let name: String = name_item.try_fit()?;
+    let val: i64 = val_item.try_fit()?;
+    if val < 0 {
+        return Err(db_err("cursor row_id cannot be negative"));
+    }
+    with_store(|store| {
+        store
+            .set_cursor(&name, GRAPH_CURSOR_STREAM_KEY, val as u64)
+            .map_err(store_err)
+    })?;
+    Ok(fit!("✅"))
+}
+
 /// `graph-query`: `( constraints_list returns_sized -- rows_list )`
 ///
 /// Compiles a homoiconic `kcats` structural query via [`super::structural_query::compile_structural_to_cypher`]
@@ -652,16 +1014,7 @@ fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Er
 pub fn graph_query(constraints_item: Item, returns_item: Item) -> axiom::ItemResult {
     let (cypher_str, scope_spec) =
         super::structural_query::compile_structural_with_scope(constraints_item, returns_item)?;
-    let cfg = CompileConfig {
-        trust_scope: scope_spec.map(|s| TrustScope {
-            self_root_address: s.self_root_address,
-            contacts_stream_id: s.contacts_stream_id,
-            extra_contacts_streams: s.extra_contacts_streams,
-            extra_trusted_streams: s.extra_trusted_streams,
-            max_hops: s.max_hops,
-        }),
-        ..CompileConfig::default()
-    };
+    let cfg = build_compile_config(&scope_spec);
     let res = with_store(|store| {
         gs_execute_cypher(store.connection(), &cypher_str, &HashMap::new(), cfg).map_err(store_err)
     })?;

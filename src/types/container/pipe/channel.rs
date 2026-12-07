@@ -256,7 +256,7 @@ pub fn select(i: Item) -> axiom::ItemResult {
             Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
             Item::Task(t) => Ok(ChannelOp::Receive(Arc::new(t.receiver.clone()))),
             #[cfg(feature = "database")]
-            Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
+            Item::GraphWatch(g) => Ok(ChannelOp::Receive(Arc::new(g.receiver.clone()))),
             i => {
                 let l = coll::List::try_derive(i.clone())?;
                 let p = l.front();

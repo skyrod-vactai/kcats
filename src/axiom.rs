@@ -49,6 +49,20 @@ where
 /// A higher order function that executes a simpler function `f`,
 /// where `f` takes a stack item and returns a [Result] of another
 /// stack item.
+#[cfg(feature = "database")]
+fn f_stack0(f: fn() -> ItemResult) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| match f() {
+        Ok(v) => {
+            env.push(v);
+            StepResult::Done
+        }
+        Err(e) => {
+            env.push_err(e);
+            StepResult::Done
+        }
+    }
+}
+
 fn f_stack1<F, Arg1, Output, Err>(f: F) -> impl Fn(&mut Environment) -> StepResult
 where
     F: Fn(Arg1) -> Result<Output, Err> + 'static,
@@ -611,6 +625,12 @@ lazy_static! {
                 crate::types::container::pipe::structural_query::compile_structural_to_cypher,
             ))),
         ),
+        (
+            "stream-clauses",
+            Box::leak(Box::new(f_stack1(
+                crate::types::container::pipe::structural_query::stream_clauses,
+            ))),
+        ),
     ];
 
     #[cfg(feature = "database")]
@@ -618,6 +638,10 @@ lazy_static! {
         entries.push(("cypher", Box::leak(Box::new(f_stack2(db::cypher)))));
         entries.push(("cypher-write", Box::leak(Box::new(f_stack3(db::cypher_write)))));
         entries.push(("graph-query", Box::leak(Box::new(f_stack2(db::graph_query)))));
+        entries.push(("graph-watch", Box::leak(Box::new(f_stack2(db::graph_watch)))));
+        entries.push(("graph-frontier", Box::leak(Box::new(f_stack0(db::graph_frontier)))));
+        entries.push(("cursor-get", Box::leak(Box::new(f_stack1(db::cursor_get)))));
+        entries.push(("cursor-set", Box::leak(Box::new(f_stack2(db::cursor_set)))));
         entries.push(("graph-fts", Box::leak(Box::new(f_stack2(db::graph_fts)))));
         entries.push(("graph-activate", Box::leak(Box::new(f_stack2(db::graph_activate)))));
         entries.push(("graph-stream", Box::leak(Box::new(f_stack3(db::graph_stream)))));
@@ -642,7 +666,8 @@ lazy_static! {
         entries.push(("stream-info", Box::leak(Box::new(f_stack1(p2p::stream_info)))));
         entries.push(("stream-share", Box::leak(Box::new(f_async2_push(p2p::stream_share)))));
         entries.push(("stream-sync", Box::leak(Box::new(f_async2_push(p2p::stream_sync)))));
-        entries.push(("stream-watch", Box::leak(Box::new(f_async2_push(p2p::stream_watch)))));
+        entries.push(("stream-follow", Box::leak(Box::new(f_async2_push(p2p::stream_follow)))));
+        entries.push(("stream-unfollow", Box::leak(Box::new(f_async2_push(p2p::stream_unfollow)))));
         entries.push(("identity-status", Box::leak(Box::new(f_stack1(db::identity_status)))));
         entries.push(("root-create", Box::leak(Box::new(f_async2_push(p2p::root_create)))));
         entries.push(("root-assign", Box::leak(Box::new(f_async2_push(p2p::root_assign)))));
@@ -858,7 +883,7 @@ pub fn is_environment(i: Item) -> bool {
 
 pub fn is_pipe(i: Item) -> bool {
     #[cfg(feature = "database")]
-    if matches!(i, Item::StreamIn(_) | Item::StreamOut(_)) {
+    if matches!(i, Item::StreamIn(_) | Item::GraphWatch(_)) {
         return true;
     }
     matches!(
@@ -2040,7 +2065,7 @@ pub fn pipe_info(i: Item) -> ItemResult {
         #[cfg(feature = "database")]
         Item::StreamIn(s) => Ok(s.representation()),
         #[cfg(feature = "database")]
-        Item::StreamOut(s) => Ok(s.representation()),
+        Item::GraphWatch(g) => Ok(g.representation()),
         other => Err(Error::expected(fit!("pipe"), other)),
     }
 }

@@ -128,7 +128,7 @@ impl From<&Item> for edn_format::Value {
             #[cfg(feature = "database")]
             Item::StreamIn(s) => (&s.representation()).into(),
             #[cfg(feature = "database")]
-            Item::StreamOut(s) => (&s.representation()).into(),
+            Item::GraphWatch(g) => (&g.representation()).into(),
             Item::Words(e) => edn_format::Value::Symbol(edn_format::Symbol::from_name(
                 format!("{}_entries", e.len()).as_str(),
             )),

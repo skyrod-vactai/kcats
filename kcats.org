@@ -247,7 +247,7 @@ internally, to keep track of things like the stack, program, lists etc.
   use crate::types::container::environment as env;
   use crate::types::container::error::{Error, OkItem};
   #[cfg(feature = "database")]
-  use crate::types::container::pipe::p2p;
+  use crate::types::container::pipe::{db, p2p};
   use crate::types::container::pipe::{channel, fs, net, platform, task};
   use crate::types::container::program::Program;
   use crate::{fit, list};
@@ -453,9 +453,9 @@ internally, to keep track of things like the stack, program, lists etc.
       /// An append-only cryptographic P2P stream sink
       #[cfg(feature = "database")]
       StreamIn(Arc<p2p::StreamIn>),
-      /// An append-only cryptographic P2P stream source
+      /// A reactive SQLite property-graph subscription pipe (`graph-watch`)
       #[cfg(feature = "database")]
-      StreamOut(Arc<p2p::StreamOut>),
+      GraphWatch(Arc<db::GraphWatchOut>),
   }
 
   impl fmt::Debug for Item {
@@ -491,7 +491,7 @@ internally, to keep track of things like the stack, program, lists etc.
               #[cfg(feature = "database")]
               Item::StreamIn(s) => write!(f, "{:?}", s),
               #[cfg(feature = "database")]
-              Item::StreamOut(s) => write!(f, "{:?}", s),
+              Item::GraphWatch(g) => write!(f, "{:?}", g),
               Item::Word(w) => {
                   if w.quoted {
                       write!(f, "[{}]", Item::Word(*w).emit())
@@ -613,7 +613,7 @@ internally, to keep track of things like the stack, program, lists etc.
               #[cfg(feature = "database")]
               (Item::StreamIn(s1), Item::StreamIn(s2)) => Arc::ptr_eq(s1, s2),
               #[cfg(feature = "database")]
-              (Item::StreamOut(s1), Item::StreamOut(s2)) => Arc::ptr_eq(s1, s2),
+              (Item::GraphWatch(g1), Item::GraphWatch(g2)) => Arc::ptr_eq(g1, g2),
 
               (Item::Char(a), Item::Char(b)) => a == b,
               (a, b) => a.is_empty() && b.is_empty(),
@@ -1066,7 +1066,7 @@ internally, to keep track of things like the stack, program, lists etc.
                   #[cfg(feature = "database")]
                   Item::StreamIn(s) => s.representation().serialize(serializer),
                   #[cfg(feature = "database")]
-                  Item::StreamOut(s) => s.representation().serialize(serializer),
+                  Item::GraphWatch(g) => g.representation().serialize(serializer),
               }
           }
       }
@@ -2409,7 +2409,7 @@ internally, to keep track of things like the stack, program, lists etc.
               Item::Watch(w) => Ok(Dispenser::Out(pipe::Out::Watch(w))),
               Item::Task(t) => Ok(Dispenser::Out(pipe::Out::Task(t))),
               #[cfg(feature = "database")]
-              Item::StreamOut(s) => Ok(Dispenser::Out(pipe::Out::Stream(s))),
+              Item::GraphWatch(g) => Ok(Dispenser::Out(pipe::Out::GraphWatch(g))),
 
               i => Err(Error::expected(fit!("iterable"), i)),
           }
@@ -5353,7 +5353,7 @@ internally, to keep track of things like the stack, program, lists etc.
           ) if *w == *S_PIPE => true,
 
           #[cfg(feature = "database")]
-          (w, Item::StreamOut(_)) if *w == *S_DISPENSER || *w == *S_PIPE => true,
+          (w, Item::GraphWatch(_)) if *w == *S_DISPENSER || *w == *S_PIPE => true,
           #[cfg(feature = "database")]
           (w, Item::StreamIn(_)) if *w == *S_RECEPTACLE || *w == *S_PIPE => true,
 
@@ -6258,7 +6258,7 @@ example, in order to read/write to/from disk).
               #[cfg(feature = "database")]
               Item::StreamIn(s) => (&s.representation()).into(),
               #[cfg(feature = "database")]
-              Item::StreamOut(s) => (&s.representation()).into(),
+              Item::GraphWatch(g) => (&g.representation()).into(),
               Item::Words(e) => edn_format::Value::Symbol(edn_format::Symbol::from_name(
                   format!("{}_entries", e.len()).as_str(),
               )),
@@ -7394,6 +7394,20 @@ We'll define some words as axioms (not in terms of other words, only defined in 
   /// A higher order function that executes a simpler function `f`,
   /// where `f` takes a stack item and returns a [Result] of another
   /// stack item.
+  #[cfg(feature = "database")]
+  fn f_stack0(f: fn() -> ItemResult) -> impl Fn(&mut Environment) -> StepResult {
+      move |env: &mut Environment| match f() {
+          Ok(v) => {
+              env.push(v);
+              StepResult::Done
+          }
+          Err(e) => {
+              env.push_err(e);
+              StepResult::Done
+          }
+      }
+  }
+
   fn f_stack1<F, Arg1, Output, Err>(f: F) -> impl Fn(&mut Environment) -> StepResult
   where
       F: Fn(Arg1) -> Result<Output, Err> + 'static,
@@ -7956,6 +7970,12 @@ We'll define some words as axioms (not in terms of other words, only defined in 
                   crate::types::container::pipe::structural_query::compile_structural_to_cypher,
               ))),
           ),
+          (
+              "stream-clauses",
+              Box::leak(Box::new(f_stack1(
+                  crate::types::container::pipe::structural_query::stream_clauses,
+              ))),
+          ),
       ];
 
       #[cfg(feature = "database")]
@@ -7963,6 +7983,10 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           entries.push(("cypher", Box::leak(Box::new(f_stack2(db::cypher)))));
           entries.push(("cypher-write", Box::leak(Box::new(f_stack3(db::cypher_write)))));
           entries.push(("graph-query", Box::leak(Box::new(f_stack2(db::graph_query)))));
+          entries.push(("graph-watch", Box::leak(Box::new(f_stack2(db::graph_watch)))));
+          entries.push(("graph-frontier", Box::leak(Box::new(f_stack0(db::graph_frontier)))));
+          entries.push(("cursor-get", Box::leak(Box::new(f_stack1(db::cursor_get)))));
+          entries.push(("cursor-set", Box::leak(Box::new(f_stack2(db::cursor_set)))));
           entries.push(("graph-fts", Box::leak(Box::new(f_stack2(db::graph_fts)))));
           entries.push(("graph-activate", Box::leak(Box::new(f_stack2(db::graph_activate)))));
           entries.push(("graph-stream", Box::leak(Box::new(f_stack3(db::graph_stream)))));
@@ -7987,7 +8011,8 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           entries.push(("stream-info", Box::leak(Box::new(f_stack1(p2p::stream_info)))));
           entries.push(("stream-share", Box::leak(Box::new(f_async2_push(p2p::stream_share)))));
           entries.push(("stream-sync", Box::leak(Box::new(f_async2_push(p2p::stream_sync)))));
-          entries.push(("stream-watch", Box::leak(Box::new(f_async2_push(p2p::stream_watch)))));
+          entries.push(("stream-follow", Box::leak(Box::new(f_async2_push(p2p::stream_follow)))));
+          entries.push(("stream-unfollow", Box::leak(Box::new(f_async2_push(p2p::stream_unfollow)))));
           entries.push(("identity-status", Box::leak(Box::new(f_stack1(db::identity_status)))));
           entries.push(("root-create", Box::leak(Box::new(f_async2_push(p2p::root_create)))));
           entries.push(("root-assign", Box::leak(Box::new(f_async2_push(p2p::root_assign)))));
@@ -8203,7 +8228,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
 
   pub fn is_pipe(i: Item) -> bool {
       #[cfg(feature = "database")]
-      if matches!(i, Item::StreamIn(_) | Item::StreamOut(_)) {
+      if matches!(i, Item::StreamIn(_) | Item::GraphWatch(_)) {
           return true;
       }
       matches!(
@@ -9385,7 +9410,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           #[cfg(feature = "database")]
           Item::StreamIn(s) => Ok(s.representation()),
           #[cfg(feature = "database")]
-          Item::StreamOut(s) => Ok(s.representation()),
+          Item::GraphWatch(g) => Ok(g.representation()),
           other => Err(Error::expected(fit!("pipe"), other)),
       }
   }
@@ -10992,9 +11017,9 @@ The basic pipe contracts.
       Watch(Arc<platform::WatchPipe>),
       /// An animated background kcats task yielding its final Environment upon completion
       Task(Arc<task::TaskPipe>),
-      /// An append-only cryptographic P2P stream source
+      /// A reactive SQLite property-graph subscription pipe
       #[cfg(feature = "database")]
-      Stream(Arc<p2p::StreamOut>),
+      GraphWatch(Arc<db::GraphWatchOut>),
   }
 
   impl PartialEq for Out {
@@ -11009,7 +11034,7 @@ The basic pipe contracts.
               (Out::Watch(w1), Out::Watch(w2)) => Arc::ptr_eq(w1, w2),
               (Out::Task(t1), Out::Task(t2)) => Arc::ptr_eq(t1, t2),
               #[cfg(feature = "database")]
-              (Out::Stream(s1), Out::Stream(s2)) => Arc::ptr_eq(s1, s2),
+              (Out::GraphWatch(g1), Out::GraphWatch(g2)) => Arc::ptr_eq(g1, g2),
               _ => false,
           }
       }
@@ -11185,8 +11210,8 @@ The basic pipe contracts.
                   Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
               }
               #[cfg(feature = "database")]
-              Out::Stream(s) => {
-                  let rx = s.receiver.clone();
+              Out::GraphWatch(g) => {
+                  let rx = g.receiver.clone();
                   Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
               }
           }
@@ -11223,7 +11248,7 @@ The basic pipe contracts.
               Out::Watch(w) => w.representation(),
               Out::Task(t) => t.representation(),
               #[cfg(feature = "database")]
-              Out::Stream(s) => s.representation(),
+              Out::GraphWatch(g) => g.representation(),
           }
       }
   }
@@ -11309,7 +11334,7 @@ The basic pipe contracts.
               Out::Watch(w) => Item::Watch(w),
               Out::Task(t) => Item::Task(t),
               #[cfg(feature = "database")]
-              Out::Stream(s) => Item::StreamOut(s),
+              Out::GraphWatch(g) => Item::GraphWatch(g),
           }
       }
   }
@@ -11354,7 +11379,7 @@ The basic pipe contracts.
               Item::Watch(w) => Ok(Out::Watch(w)),
               Item::Task(t) => Ok(Out::Task(t)),
               #[cfg(feature = "database")]
-              Item::StreamOut(s) => Ok(Out::Stream(s)),
+              Item::GraphWatch(g) => Ok(Out::GraphWatch(g)),
               i => Err(Error::expected(fit!("pipe"), i)),
           }
       }
@@ -11788,8 +11813,17 @@ How to interact with the network (TCP/IP sockets)
           let status_bg = Arc::clone(&status);
           let err_bg = Arc::clone(&last_error);
           let sender_bg = Arc::clone(&sender_slot);
+          #[cfg(feature = "database")]
+          let inherited_db = super::db::current_scoped_db_path();
 
           let join = tokio::spawn(async move {
+              #[cfg(feature = "database")]
+              let finished = if let Some(db_p) = inherited_db {
+                  super::db::with_scoped_db_path(db_p, eval(inner)).await
+              } else {
+                  eval(inner).await
+              };
+              #[cfg(not(feature = "database"))]
               let finished = eval(inner).await;
               let top_err = finished.stack.front().and_then(|item| {
                   if matches!(item, Item::Error(_)) {
@@ -12207,7 +12241,7 @@ Implement the =handoff= type
               Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
               Item::Task(t) => Ok(ChannelOp::Receive(Arc::new(t.receiver.clone()))),
               #[cfg(feature = "database")]
-              Item::StreamOut(s) => Ok(ChannelOp::Receive(Arc::new(s.receiver.clone()))),
+              Item::GraphWatch(g) => Ok(ChannelOp::Receive(Arc::new(g.receiver.clone()))),
               i => {
                   let l = coll::List::try_derive(i.clone())?;
                   let p = l.front();
@@ -12386,22 +12420,42 @@ Implement the =handoff= type
   use graph_store::store::VerifiedChunk;
   use graph_store::{
       execute_cypher as gs_execute_cypher, spreading_activation as gs_spreading_activation,
-      ActivationConfig, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent, TrustScope,
+      ActivationConfig, CommitNotice, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent,
+      TrustScope,
   };
   use once_cell::sync::Lazy;
   use serde_json::{Map, Value};
   use sha2::{Digest, Sha256};
-  use std::collections::HashMap;
+  use std::collections::{HashMap, HashSet};
   use std::path::{Path, PathBuf};
+  use std::pin::Pin;
+  use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{mpsc, Arc, Mutex, Once};
   use std::time::{SystemTime, UNIX_EPOCH};
-  use tokio::sync::watch;
+  use tokio::sync::{broadcast, watch};
 
   static STORE_CACHE: Lazy<Mutex<HashMap<PathBuf, Arc<Mutex<GraphStore>>>>> =
       Lazy::new(|| Mutex::new(HashMap::new()));
 
   static STREAM_WATCHERS: Lazy<Mutex<HashMap<(PathBuf, String), watch::Sender<u64>>>> =
       Lazy::new(|| Mutex::new(HashMap::new()));
+
+  static DB_COMMIT_BUS: Lazy<Mutex<HashMap<PathBuf, broadcast::Sender<CommitNotice>>>> =
+      Lazy::new(|| Mutex::new(HashMap::new()));
+
+  static NEXT_GRAPH_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+  tokio::task_local! {
+      pub static TASK_DB_PATH: PathBuf;
+  }
+
+  pub fn current_scoped_db_path() -> Option<PathBuf> {
+      TASK_DB_PATH.try_with(|p| p.clone()).ok()
+  }
+
+  pub async fn with_scoped_db_path<F: std::future::Future>(path: PathBuf, fut: F) -> F::Output {
+      TASK_DB_PATH.scope(path, fut).await
+  }
 
   static HEAD_VERIFIER_INIT: Once = Once::new();
 
@@ -12740,6 +12794,9 @@ Implement the =handoff= type
   }
 
   pub fn resolve_db_path() -> Result<PathBuf, Error> {
+      if let Some(scoped) = current_scoped_db_path() {
+          return Ok(scoped);
+      }
       if let Ok(env_path) = std::env::var("KCATS_DB") {
           if !env_path.trim().is_empty() {
               return Ok(PathBuf::from(env_path));
@@ -12771,6 +12828,25 @@ Implement the =handoff= type
       }
   }
 
+  pub fn subscribe_db_commits(path: &Path) -> broadcast::Receiver<CommitNotice> {
+      let key = canonical_db_key(path);
+      let mut guard = DB_COMMIT_BUS.lock().unwrap();
+      let tx = guard.entry(key).or_insert_with(|| {
+          let (tx, _rx) = broadcast::channel(1024);
+          tx
+      });
+      tx.subscribe()
+  }
+
+  pub fn notify_db_commit(path: &Path, notice: CommitNotice) {
+      let key = canonical_db_key(path);
+      if let Ok(guard) = DB_COMMIT_BUS.lock() {
+          if let Some(tx) = guard.get(&key) {
+              let _ = tx.send(notice);
+          }
+      }
+  }
+
   pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
       ensure_head_verifier_registered();
       let key = canonical_db_key(path);
@@ -12785,7 +12861,14 @@ Implement the =handoff= type
               let _ = std::fs::create_dir_all(parent);
           }
       }
-      let store = GraphStore::open(path).map_err(store_err)?;
+      let mut store = GraphStore::open(path).map_err(store_err)?;
+      let hook_key = key.clone();
+      store.set_commit_hook(Arc::new(move |notice: CommitNotice| {
+          for sid in &notice.touched_streams {
+              notify_local_stream(&hook_key, sid);
+          }
+          notify_db_commit(&hook_key, notice);
+      }));
       let shared = Arc::new(Mutex::new(store));
       guard.insert(key, shared.clone());
       Ok(shared)
@@ -12938,6 +13021,45 @@ Implement the =handoff= type
 
               if is_entity_record {
                   if let Some(Value::Object(props_map)) = map.get("properties") {
+                      if let Some(edn_str) = props_map.get("_kcats").and_then(|v| v.as_str()) {
+                          if let Ok(mut parsed_list) = serialize::parse(edn_str.to_string()) {
+                              if let Some(parsed_item) = parsed_list.pop_front() {
+                                  let is_raw_value =
+                                      map.get("type").and_then(|v| v.as_str()) == Some("Value");
+                                  if is_raw_value || !is_assoc_like(&parsed_item) {
+                                      return Ok(parsed_item);
+                                  }
+                                  let parsed_assoc = assoc::Associative::try_derive(parsed_item)?;
+                                  for (k, v) in parsed_assoc.into_iter() {
+                                      a.insert(k, v);
+                                  }
+                                  let is_generic_record =
+                                      map.get("type").and_then(|v| v.as_str()) == Some("Record");
+                                  for (k, v) in map {
+                                      if k == "properties" {
+                                          continue;
+                                      }
+                                      if k == "name" && v.as_str() == Some("") {
+                                          continue;
+                                      }
+                                      if is_generic_record
+                                          && (k == "type"
+                                              || (k == "id"
+                                                  && v.as_str()
+                                                      .is_some_and(|s| s.starts_with("ev_"))))
+                                      {
+                                          continue;
+                                      }
+                                      let key = assoc::KeyItem::try_derive(k.as_str())
+                                          .unwrap_or_else(|_| assoc::KeyItem::String(k.clone()));
+                                      if !a.contains_key(&key) {
+                                          a.insert(key, json_to_item(v)?);
+                                      }
+                                  }
+                                  return Ok(std::sync::Arc::new(a).fit());
+                              }
+                          }
+                      }
                       for (pk, pv) in props_map {
                           if pk == "_kcats" {
                               continue;
@@ -13011,6 +13133,280 @@ Implement the =handoff= type
 
   // --- Axioms ---
 
+  pub const GRAPH_CURSOR_STREAM_KEY: &str = "__graph__";
+
+  #[derive(Debug)]
+  struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+  impl Drop for AbortOnDrop {
+      fn drop(&mut self) {
+          self.0.abort();
+      }
+  }
+
+  /// Reactive SQLite-backed property graph subscription pipe (`graph-watch`).
+  /// Emits plain row associations (identical to `graph-query`) using incremental `_row_id` delta
+  /// queries filtered in memory against `CommitNotice` broadcasts.
+  pub struct GraphWatchOut {
+      pub id: u64,
+      pub db_path: PathBuf,
+      pub cypher: String,
+      pub columns: Vec<String>,
+      pub cursor: Arc<AtomicU64>,
+      pub receiver: flume::Receiver<Item>,
+      _feeder: Arc<AbortOnDrop>,
+  }
+
+  impl std::fmt::Debug for GraphWatchOut {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          write!(
+              f,
+              "GraphWatchOut({}, cursor={})",
+              self.id,
+              self.cursor.load(Ordering::Relaxed)
+          )
+      }
+  }
+
+  impl super::FutureTake for GraphWatchOut {
+      type Item = Item;
+      fn take_future<'a>(
+          &'a mut self,
+      ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Self::Item>, Error>> + Send + 'a>>
+      {
+          let rx = self.receiver.clone();
+          Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
+      }
+  }
+
+  impl serialize::Display for GraphWatchOut {
+      fn representation(&self) -> Item {
+          let cols: coll::List = self
+              .columns
+              .iter()
+              .map(|c| {
+                  assoc::KeyItem::try_derive(c.as_str())
+                      .map(Item::derive)
+                      .unwrap_or_else(|_| c.clone().fit())
+              })
+              .collect();
+          assoc::Association::derive_iter([
+              (fit!("type"), fit!("pipe")),
+              (fit!("pipe-type"), fit!("graph-watch")),
+              (fit!("id"), Item::Int(self.id as i64)),
+              (fit!("cypher"), self.cypher.clone().fit()),
+              (fit!("columns"), cols.fit()),
+              (
+                  fit!("cursor"),
+                  Item::Int(self.cursor.load(Ordering::Relaxed) as i64),
+              ),
+          ])
+          .fit()
+      }
+  }
+
+  fn build_compile_config(scope_spec: &Option<super::structural_query::TrustScopeSpec>) -> CompileConfig {
+      CompileConfig {
+          trust_scope: scope_spec.as_ref().map(|s| TrustScope {
+              self_root_address: s.self_root_address.clone(),
+              contacts_stream_id: s.contacts_stream_id.clone(),
+              extra_contacts_streams: s.extra_contacts_streams.clone(),
+              extra_trusted_streams: s.extra_trusted_streams.clone(),
+              max_hops: s.max_hops,
+          }),
+          ..CompileConfig::default()
+      }
+  }
+
+  /// Opens a reactive `GraphWatchOut` pipe against `db_path` for structural `(constraints, returns)`.
+  /// When `unwrap_single` is true and `returns` projects a single column, yields that column's `Item`
+  /// directly (useful for single-node internal watchers); otherwise yields row associations like `graph-query`.
+  pub fn graph_watch_at(
+      db_path: &Path,
+      constraints_item: Item,
+      returns_item: Item,
+      unwrap_single: bool,
+  ) -> Result<Arc<GraphWatchOut>, Error> {
+      let rt = tokio::runtime::Handle::try_current()
+          .map_err(|_| db_err("graph-watch requires an active tokio runtime"))?;
+      let compiled = super::structural_query::compile_structural_full(constraints_item, returns_item)?;
+      let shared_store = open_shared_store(db_path)?;
+      // Subscribe BEFORE reading frontier so zero commits between catch-up and live wait can be missed.
+      let mut commit_rx = subscribe_db_commits(db_path);
+
+      let id = NEXT_GRAPH_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+      let cursor_atomic = Arc::new(AtomicU64::new(compiled.after_rowid));
+      let cursor_feeder = Arc::clone(&cursor_atomic);
+      let (tx, rx) = flume::bounded::<Item>(64);
+
+      let compiled_feeder = compiled.clone();
+      let store_feeder = Arc::clone(&shared_store);
+      let single_alias = if unwrap_single && compiled.return_aliases.len() == 1 {
+          Some(compiled.return_aliases[0].clone())
+      } else {
+          None
+      };
+      let is_unwrapped = single_alias.is_some();
+
+      let join = rt.spawn(async move {
+          let mut cursor = compiled_feeder.after_rowid;
+          let mut seen_non_inc: HashSet<String> = HashSet::new();
+
+          loop {
+              let mut batch_items: Vec<Item> = Vec::new();
+              let frontier_opt: Result<u64, Error> = {
+                  match store_feeder.lock() {
+                      Ok(store) => match store.commit_frontier() {
+                          Ok(frontier) => {
+                              if frontier > cursor {
+                                  let query_str = if compiled_feeder.is_incremental {
+                                      super::structural_query::build_delta_cypher(
+                                          &compiled_feeder,
+                                          cursor,
+                                          frontier,
+                                      )
+                                  } else {
+                                      compiled_feeder.cypher.clone()
+                                  };
+                                  let cfg = build_compile_config(&compiled_feeder.trust_scope);
+                                  match gs_execute_cypher(
+                                      store.connection(),
+                                      &query_str,
+                                      &HashMap::new(),
+                                      cfg,
+                                  ) {
+                                      Ok(res) => {
+                                          for row in res.rows {
+                                              let converted = if let Some(ref alias) = single_alias {
+                                                  match row.get(alias) {
+                                                      Some(v) => json_to_item(v),
+                                                      None => json_to_item(&Value::Object(row)),
+                                                  }
+                                              } else {
+                                                  json_to_item(&Value::Object(row))
+                                              };
+                                              if let Ok(item) = converted {
+                                                  if !compiled_feeder.is_incremental {
+                                                      let key = item.emit();
+                                                      if !seen_non_inc.insert(key) {
+                                                          continue;
+                                                      }
+                                                  }
+                                                  batch_items.push(item);
+                                              }
+                                          }
+                                          Ok(frontier)
+                                      }
+                                      Err(e) => Err(store_err(e)),
+                                  }
+                              } else {
+                                  Ok(frontier)
+                              }
+                          }
+                          Err(e) => Err(store_err(e)),
+                      },
+                      Err(_) => Err(db_err("database store lock poisoned")),
+                  }
+              };
+
+              match frontier_opt {
+                  Ok(frontier) if frontier > cursor => {
+                      cursor = frontier;
+                      cursor_feeder.store(cursor, Ordering::Relaxed);
+                  }
+                  Ok(_) => {}
+                  Err(_) => return,
+              }
+
+              for item in batch_items {
+                  if tx.send_async(item).await.is_err() {
+                      return;
+                  }
+              }
+
+              if tx.is_disconnected() {
+                  return;
+              }
+
+              loop {
+                  match commit_rx.recv().await {
+                      Ok(notice) => {
+                          if notice.new_frontier <= cursor {
+                              continue;
+                          }
+                          if compiled_feeder.prefilter.matches(
+                              &notice.touched_streams,
+                              &notice.touched_node_types,
+                              notice.has_tombstone,
+                          ) {
+                              break;
+                          }
+                      }
+                      Err(broadcast::error::RecvError::Lagged(_)) => {
+                          // Overflowed broadcast ring: fall back to direct SQLite frontier check!
+                          break;
+                      }
+                      Err(broadcast::error::RecvError::Closed) => return,
+                  }
+              }
+          }
+      });
+
+      let columns = if is_unwrapped {
+          Vec::new()
+      } else {
+          compiled.return_aliases
+      };
+
+      Ok(Arc::new(GraphWatchOut {
+          id,
+          db_path: canonical_db_key(db_path),
+          cypher: compiled.cypher,
+          columns,
+          cursor: cursor_atomic,
+          receiver: rx,
+          _feeder: Arc::new(AbortOnDrop(join)),
+      }))
+  }
+
+  /// `graph-watch`: `( constraints_list returns_sized -- graph_watch_pipe )`
+  pub fn graph_watch(constraints_item: Item, returns_item: Item) -> axiom::ItemResult {
+      let db_path = resolve_db_path()?;
+      graph_watch_at(&db_path, constraints_item, returns_item, false).map(Item::GraphWatch)
+  }
+
+  /// `graph-frontier`: `( -- max_commit_rowid_int )`
+  pub fn graph_frontier() -> axiom::ItemResult {
+      let frontier = with_store(|store| store.commit_frontier().map_err(store_err))?;
+      Ok(Item::Int(frontier as i64))
+  }
+
+  /// `cursor-get`: `( cursor_name_str -- row_id_int )`
+  pub fn cursor_get(name_item: Item) -> axiom::ItemResult {
+      let name: String = name_item.try_fit()?;
+      let val = with_store(|store| {
+          store
+              .get_cursor(&name, GRAPH_CURSOR_STREAM_KEY)
+              .map_err(store_err)
+      })?;
+      Ok(Item::Int(val as i64))
+  }
+
+  /// `cursor-set`: `( cursor_name_str row_id_int -- ✅ )`
+  pub fn cursor_set(name_item: Item, val_item: Item) -> axiom::ItemResult {
+      let name: String = name_item.try_fit()?;
+      let val: i64 = val_item.try_fit()?;
+      if val < 0 {
+          return Err(db_err("cursor row_id cannot be negative"));
+      }
+      with_store(|store| {
+          store
+              .set_cursor(&name, GRAPH_CURSOR_STREAM_KEY, val as u64)
+              .map_err(store_err)
+      })?;
+      Ok(fit!("✅"))
+  }
+
   /// `graph-query`: `( constraints_list returns_sized -- rows_list )`
   ///
   /// Compiles a homoiconic `kcats` structural query via [`super::structural_query::compile_structural_to_cypher`]
@@ -13019,16 +13415,7 @@ Implement the =handoff= type
   pub fn graph_query(constraints_item: Item, returns_item: Item) -> axiom::ItemResult {
       let (cypher_str, scope_spec) =
           super::structural_query::compile_structural_with_scope(constraints_item, returns_item)?;
-      let cfg = CompileConfig {
-          trust_scope: scope_spec.map(|s| TrustScope {
-              self_root_address: s.self_root_address,
-              contacts_stream_id: s.contacts_stream_id,
-              extra_contacts_streams: s.extra_contacts_streams,
-              extra_trusted_streams: s.extra_trusted_streams,
-              max_hops: s.max_hops,
-          }),
-          ..CompileConfig::default()
-      };
+      let cfg = build_compile_config(&scope_spec);
       let res = with_store(|store| {
           gs_execute_cypher(store.connection(), &cypher_str, &HashMap::new(), cfg).map_err(store_err)
       })?;
@@ -13758,7 +14145,6 @@ Implement the =handoff= type
 
   use super::db;
   use super::platform::{NetworkSnapshot, PowerSnapshot};
-  use super::FutureTake;
   use crate::config::PlatformConfig;
 
   use futures::StreamExt;
@@ -13805,7 +14191,6 @@ Implement the =handoff= type
   use std::task::{Context, Poll, Waker};
   use std::time::Duration;
   use tokio::sync::{mpsc, oneshot};
-  use tokio::task::JoinHandle;
 
   const RELAY_RENDEZVOUS_KEY: &[u8] = b"/subverse/relay/v2";
   const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
@@ -14872,6 +15257,10 @@ Implement the =handoff= type
           share: bool,
           reply: oneshot::Sender<Result<(), String>>,
       },
+      UnwatchStream {
+          stream_id: String,
+          reply: oneshot::Sender<()>,
+      },
       NotifyLocalHead {
           stream_id: String,
           head: StreamHead,
@@ -15043,6 +15432,18 @@ Implement the =handoff= type
           rx.await
               .map_err(|_| p2p_err("peer actor dropped reply"))?
               .map_err(p2p_err)
+      }
+
+      pub async fn unwatch_stream(&self, stream_id: String) -> Result<(), Error> {
+          let (tx, rx) = oneshot::channel();
+          self.cmd_tx
+              .send(PeerCommand::UnwatchStream {
+                  stream_id,
+                  reply: tx,
+              })
+              .map_err(|_| p2p_err("peer actor stopped"))?;
+          let _ = rx.await;
+          Ok(())
       }
 
       pub fn notify_local_head(&self, stream_id: String, head: StreamHead) {
@@ -15523,6 +15924,25 @@ Implement the =handoff= type
 
       tokio::spawn(async move {
           let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
+          if let Ok(guard) = store_actor.lock() {
+              if let Ok(followed) = guard.list_followed_streams() {
+                  for (sid, share) in followed {
+                      let ts = guard.stream_info(&sid).map(|i| i.tree_size).unwrap_or(0);
+                      let miss = !guard
+                          .missing_chunk_indices(&sid)
+                          .unwrap_or_default()
+                          .is_empty();
+                      let st = tracked.entry(sid).or_default();
+                      st.want_sync = true;
+                      st.has_local_head = ts > 0;
+                      st.has_missing_chunks = miss;
+                      if share {
+                          st.shared = true;
+                          st.provide_dht = true;
+                      }
+                  }
+              }
+          }
           let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
           let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
           let mut active_circuit_listeners: HashMap<PeerId, ListenerId> = initial_circuit_listeners;
@@ -16535,6 +16955,12 @@ Implement the =handoff= type
                               }
                               schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
                               let _ = reply.send(Ok(()));
+                          }
+                          PeerCommand::UnwatchStream { stream_id, reply } => {
+                              if let Some(st) = tracked.get_mut(&stream_id) {
+                                  st.want_sync = false;
+                              }
+                              let _ = reply.send(());
                           }
                           PeerCommand::NotifyLocalHead { stream_id, head } => {
                               let st = tracked.entry(stream_id.clone()).or_default();
@@ -17584,7 +18010,7 @@ Implement the =handoff= type
       needs_fast_maint
   }
 
-  // --- Native `kcats` Pipe Types (`StreamIn` & `StreamOut`) ---
+  // --- Native `kcats` Pipe Types (`StreamIn`) ---
 
   pub struct StreamIn {
       pub stream_id: String,
@@ -17764,99 +18190,11 @@ Implement the =handoff= type
       }
   }
 
-  struct AbortOnDrop(JoinHandle<()>);
-  impl Drop for AbortOnDrop {
-      fn drop(&mut self) {
-          self.0.abort();
-      }
-  }
-
-  pub struct StreamOut {
-      pub stream_id: String,
-      pub consumer_id: Option<String>,
-      pub peer: Arc<PeerHandle>,
-      pub receiver: flume::Receiver<Item>,
-      pub metadata: std::sync::Mutex<Option<Item>>,
-      _feeder: Arc<AbortOnDrop>,
-  }
-
-  impl StreamOut {
-      pub fn id_bytes_32(&self) -> Option<[u8; 32]> {
-          db::decode_stream_id_32(&self.stream_id)
-      }
-
-      pub fn metadata(&self) -> Option<Item> {
-          if let Ok(guard) = self.metadata.lock() {
-              if guard.is_some() {
-                  return guard.clone();
-              }
-          }
-          let fetched = self
-              .peer
-              .store
-              .lock()
-              .ok()
-              .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
-          if let Some(ref m) = fetched {
-              if let Ok(mut guard) = self.metadata.lock() {
-                  ,*guard = Some(m.clone());
-              }
-          }
-          fetched
-      }
-
-      pub fn read_items(&self) -> Vec<Item> {
-          self.peer
-              .store
-              .lock()
-              .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
-              .unwrap_or_default()
-      }
-  }
-
-  impl std::fmt::Debug for StreamOut {
-      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-          write!(f, "StreamOut({})", self.stream_id)
-      }
-  }
-
-  impl FutureTake for StreamOut {
-      type Item = Item;
-      fn take_future<'a>(
-          &'a mut self,
-      ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Self::Item>, Error>> + Send + 'a>>
-      {
-          let rx = self.receiver.clone();
-          Box::pin(async move { rx.recv_async().await.map(Some).or_else(|_| Ok(None)) })
-      }
-  }
-
-  impl crate::serialize::Display for StreamOut {
-      fn representation(&self) -> Item {
-          let mut props = vec![
-              (fit!("type"), fit!("pipe")),
-              (fit!("pipe-type"), fit!("stream-out")),
-              (fit!("id"), self.stream_id.clone().fit()),
-              (fit!("peer-id"), self.peer.peer_id.to_string().fit()),
-          ];
-          if let Some(ref cid) = self.consumer_id {
-              props.push((fit!("consumer"), cid.clone().fit()));
-          }
-          if let Some(meta) = self.metadata() {
-              props.push((fit!("metadata"), meta));
-          }
-          assoc::Association::derive_iter(props).fit()
-      }
-  }
-
   // --- Parsed Stream Spec Helper ---
 
   struct StreamWatchSpec {
       stream_id: String,
-      encrypted: bool,
       share: bool,
-      from_seq: Option<u64>,
-      consumer_id: Option<String>,
       timeout_ms: u64,
       min_tree_size: u64,
   }
@@ -17865,7 +18203,39 @@ Implement the =handoff= type
       peer: &Arc<PeerHandle>,
       spec_item: Item,
   ) -> Result<StreamWatchSpec, Error> {
-      // Shorthand: bare string `stream_id` for a stream already registered in local SQLite!
+      // Shorthand: existing `StreamIn`, bare string `stream_id`, or 32-byte ID already registered in SQLite.
+      if let Item::StreamIn(s) = spec_item {
+          let info = peer
+              .store
+              .lock()
+              .map_err(|_| p2p_err("store lock poisoned"))?
+              .stream_info(&s.stream_id)
+              .map_err(db::store_err)?;
+          return Ok(StreamWatchSpec {
+              stream_id: info.stream_id,
+              share: false,
+              timeout_ms: 8000,
+              min_tree_size: 1,
+          });
+      }
+      if let Item::Bytes(b) = spec_item {
+          let arr: [u8; 32] = (*b)
+              .try_into()
+              .map_err(|_| p2p_err("stream id bytes must be 32 bytes"))?;
+          let sid = super::structural_query::encode_b64_nopad(&arr);
+          let info = peer
+              .store
+              .lock()
+              .map_err(|_| p2p_err("store lock poisoned"))?
+              .stream_info(&sid)
+              .map_err(db::store_err)?;
+          return Ok(StreamWatchSpec {
+              stream_id: info.stream_id,
+              share: false,
+              timeout_ms: 8000,
+              min_tree_size: 1,
+          });
+      }
       if let Item::String(s) = spec_item {
           let info = peer
               .store
@@ -17875,10 +18245,7 @@ Implement the =handoff= type
               .map_err(db::store_err)?;
           return Ok(StreamWatchSpec {
               stream_id: info.stream_id,
-              encrypted: info.encrypted,
               share: false,
-              from_seq: None,
-              consumer_id: None,
               timeout_ms: 8000,
               min_tree_size: 1,
           });
@@ -17905,6 +18272,12 @@ Implement the =handoff= type
       };
 
       let stream_id = match a.get(&fit!("id")) {
+          Some(Item::Bytes(b)) => {
+              let arr: [u8; 32] = (*b)
+                  .try_into()
+                  .map_err(|_| p2p_err("stream id must be 32 bytes"))?;
+              super::structural_query::encode_b64_nopad(&arr)
+          }
           Some(v) if axiom::is_truthy(&v) => {
               let s: String = v.try_fit()?;
               s
@@ -17933,22 +18306,6 @@ Implement the =handoff= type
       let share = match a.get(&fit!("share")) {
           Some(v) => axiom::is_truthy(&v),
           None => false,
-      };
-
-      let from_seq = match a.get(&fit!("from-seq")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let n: i64 = v.try_fit()?;
-              Some(n.max(0) as u64)
-          }
-          _ => None,
-      };
-
-      let consumer_id = match a.get(&fit!("consumer")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let s: String = v.try_fit()?;
-              Some(s)
-          }
-          _ => None,
       };
 
       let timeout_ms = match a.get(&fit!("timeout-ms")) {
@@ -18054,12 +18411,10 @@ Implement the =handoff= type
           }
       }
 
+      let _ = encrypted;
       Ok(StreamWatchSpec {
           stream_id,
-          encrypted,
           share,
-          from_seq,
-          consumer_id,
           timeout_ms,
           min_tree_size,
       })
@@ -18699,14 +19054,6 @@ Implement the =handoff= type
                   .map_err(|_| p2p_err("store lock poisoned"))?;
               build_stream_info_assoc(&store, &s.stream_id)
           }
-          Item::StreamOut(s) => {
-              let store = s
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
-              build_stream_info_assoc(&store, &s.stream_id)
-          }
           other => {
               let stream_id: String = other.try_fit()?;
               let db_path = db::resolve_db_path()?;
@@ -18723,7 +19070,6 @@ Implement the =handoff= type
           let peer = lookup_peer_handle(&peer_item)?;
           let sid = match target {
               Item::StreamIn(s) => s.stream_id.clone(),
-              Item::StreamOut(s) => s.stream_id.clone(),
               other => String::try_derive(other)?,
           };
           Ok((peer, sid))
@@ -18804,119 +19150,95 @@ Implement the =handoff= type
       }))
   }
 
-  /// `stream-watch`: `( peer_assoc stream_spec -- stream_out_pipe )`
-  /// Feeds verified `kcats` objects from local SQLite first (resuming from `consumer` cursor if given),
-  /// while swarming missing & live chunks from peers in the background and yielding them in strict `seq` order.
-  pub fn stream_watch(
+  fn collect_stream_specs_rec(target: Item, out: &mut Vec<Item>) {
+      match target {
+          Item::Set(set) => {
+              for elem in set.iter() {
+                  collect_stream_specs_rec(Item::derive(elem.clone()), out);
+              }
+          }
+          Item::List(list) if !super::structural_query::is_stream_spec_pair_list(&list) => {
+              for elem in list.iter() {
+                  collect_stream_specs_rec(elem.clone(), out);
+              }
+          }
+          other => out.push(other),
+      }
+  }
+
+  /// `stream-follow`: `( peer_assoc target -- ✅ )`
+  /// Persistently marks one or more streams as followed in SQLite (`followed = 1`, optional
+  /// `[share ✅]`) and starts background P2P swarming.
+  pub fn stream_follow(
       peer_item: Item,
-      spec_item: Item,
+      target_item: Item,
   ) -> types::Sometime<'static, axiom::ItemResult> {
-      let res = (|| -> Result<(Arc<PeerHandle>, StreamWatchSpec), Error> {
+      let res = (|| -> Result<(Arc<PeerHandle>, Vec<StreamWatchSpec>), Error> {
           let peer = lookup_peer_handle(&peer_item)?;
-          let spec = ensure_stream_from_spec(&peer, spec_item)?;
-          Ok((peer, spec))
+          let mut raw_specs = Vec::new();
+          collect_stream_specs_rec(target_item, &mut raw_specs);
+          if raw_specs.is_empty() {
+              return Err(p2p_err("expected at least one stream"));
+          }
+          let mut specs = Vec::with_capacity(raw_specs.len());
+          for raw in raw_specs {
+              specs.push(ensure_stream_from_spec(&peer, raw)?);
+          }
+          Ok((peer, specs))
       })();
-      let (peer, spec) = match res {
+      let (peer, specs) = match res {
           Ok(v) => v,
           Err(e) => return types::Sometime::Now(Err(e)),
       };
 
       types::Sometime::Future(Box::pin(async move {
-          let _ = spec.encrypted;
-          let mut cursor_seq = if let Some(explicit) = spec.from_seq {
-              explicit
-          } else if let Some(ref cid) = spec.consumer_id {
-              peer.store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?
-                  .get_cursor(cid, &spec.stream_id)
-                  .map_err(db::store_err)?
-          } else {
-              0
-          };
-
-          let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
-          peer.watch_stream(spec.stream_id.clone(), spec.share)
-              .await?;
-
-          // Bounded(0) rendezvous channel guarantees `stream_cursors` advances strictly 1-for-1
-          // as items are actually taken by `📤` or `attend`!
-          let (tx, rx) = flume::bounded::<Item>(0);
-          let peer_feeder = peer.clone();
-          let stream_id_feeder = spec.stream_id.clone();
-          let consumer_feeder = spec.consumer_id.clone();
-
-          let join_handle = tokio::spawn(async move {
-              loop {
-                  loop {
-                      let batch_res: Result<(u64, Vec<graph_store::StreamEvent>), Error> = {
-                          if let Ok(store) = peer_feeder.store.lock() {
-                              let frontier = store
-                                  .contiguous_readable_seq(&stream_id_feeder)
-                                  .unwrap_or(cursor_seq);
-                              if cursor_seq < frontier {
-                                  let end = (cursor_seq + 32).min(frontier);
-                                  match store.read_events(&stream_id_feeder, cursor_seq, end) {
-                                      Ok(evs) => Ok((frontier, evs)),
-                                      Err(e) => Err(db::store_err(e)),
-                                  }
-                              } else {
-                                  Ok((frontier, Vec::new()))
-                              }
-                          } else {
-                              break;
-                          }
-                      };
-
-                      let Ok((_, events)) = batch_res else {
-                          break;
-                      };
-                      if events.is_empty() {
-                          break;
-                      }
-
-                      for ev in events {
-                          let next_after = ev.seq() + 1;
-                          let Ok(item) = db::stream_event_to_kcats_item(&ev) else {
-                              cursor_seq = next_after;
-                              continue;
-                          };
-                          if tx.send_async(item).await.is_err() {
-                              return;
-                          }
-                          cursor_seq = next_after;
-                          if let Some(ref cid) = consumer_feeder {
-                              if let Ok(store) = peer_feeder.store.lock() {
-                                  let _ = store.set_cursor(cid, &stream_id_feeder, cursor_seq);
-                              }
-                          }
-                      }
-                  }
-
-                  if tx.is_disconnected() {
-                      return;
-                  }
-                  if watch_rx.changed().await.is_err() {
-                      return;
-                  }
+          for spec in specs {
+              {
+                  let store = peer
+                      .store
+                      .lock()
+                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  store
+                      .set_stream_followed(&spec.stream_id, true, spec.share)
+                      .map_err(db::store_err)?;
               }
-          });
+              peer.watch_stream(spec.stream_id, spec.share).await?;
+          }
+          Ok(fit!("✅"))
+      }))
+  }
 
-          let initial_meta = peer
-              .store
-              .lock()
-              .ok()
-              .and_then(|s| db::read_first_stream_item(&s, &spec.stream_id));
+  /// `stream-unfollow`: `( peer_assoc target -- ✅ )`
+  /// Clears persistent follow state in SQLite (`followed = 0`) and stops background P2P
+  /// syncing for one or more streams.
+  pub fn stream_unfollow(
+      peer_item: Item,
+      target_item: Item,
+  ) -> types::Sometime<'static, axiom::ItemResult> {
+      let res = (|| -> Result<(Arc<PeerHandle>, Vec<String>), Error> {
+          let peer = lookup_peer_handle(&peer_item)?;
+          let sids = super::structural_query::extract_stream_ids(&target_item)?;
+          Ok((peer, sids))
+      })();
+      let (peer, sids) = match res {
+          Ok(v) => v,
+          Err(e) => return types::Sometime::Now(Err(e)),
+      };
 
-          let out = Arc::new(StreamOut {
-              stream_id: spec.stream_id,
-              consumer_id: spec.consumer_id,
-              peer,
-              receiver: rx,
-              metadata: std::sync::Mutex::new(initial_meta),
-              _feeder: Arc::new(AbortOnDrop(join_handle)),
-          });
-          Ok(Item::StreamOut(out))
+      types::Sometime::Future(Box::pin(async move {
+          for sid in sids {
+              {
+                  let store = peer
+                      .store
+                      .lock()
+                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  store
+                      .set_stream_followed(&sid, false, false)
+                      .map_err(db::store_err)?;
+              }
+              peer.unwatch_stream(sid).await?;
+          }
+          Ok(fit!("✅"))
       }))
   }
 
@@ -20553,7 +20875,6 @@ Implement the =handoff= type
           });
       }
   }
-
 #+end_src
 * Issues
 ** INPROGRESS [#C] Use a single word for all derivation/conversion  :stdlib:

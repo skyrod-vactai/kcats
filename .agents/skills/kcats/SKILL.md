@@ -276,9 +276,12 @@ Generators live on the stack (usually wrapped inside a list context and run with
   * `[risky_prog] [handler_prog] 🩹 ▶️`
   * If `[risky_prog]` fails, the stack is restored to its snapshot before `[risky_prog]`, the error object is pushed on ToS, and `[handler_prog]` runs (typically starting with `🗑️` to drop the error object).
 * **Property Graph & Verifiable Stream Axioms (`--features database`, `KCATS_DB=<path>`)**:
-  * **Structural Graph Queries (`graph-query` & pure `graph-cypher`)**:
+  * **Structural Graph Queries & Reactive Subscriptions (`graph-query`, `graph-watch`, & pure generators)**:
     * `constraints returns graph-query` `( [list constraints] [sized returns] -- [list rows] )`
+    * `constraints returns graph-watch` `( [list constraints] [sized returns] -- [pipe] )` $\rightarrow$ returns a reactive `GraphWatch` pipe (`📤`, `attend`, `liberator`) emitting plain row associations (identical to `graph-query`), catching up from SQLite and pushing incremental `_row_id` deltas as matching data commits; accepts `[after <row_id>]` (default `0`).
+    * `graph-frontier` `( -- int )`, `cursor-name cursor-get` `( string -- int )`, `cursor-name row-id cursor-set` `( string int -- ✅ )` compose resumable windowing policies cleanly on top of `[after <row_id>]`.
     * `constraints returns graph-cypher` `( [list constraints] [sized returns] -- [string cypher] )` *(pure—available inside `functional` sandboxes)*
+    * `target stream-clauses` `( item -- [list constraints] )` and `target stream-query` `( item -- [list constraints] [list returns] )` *(pure—available inside `functional` sandboxes)* generate composable `graph-query` / `graph-watch` filters for one or more streams (`stream-query` yields `stream-clauses [n?]`).
     * Variables end with `?` (`s?`, `p?`, `e?`); properties use `s?.name` or `[s? name]`.
     * **Node clauses** (up to 3-arity; default 3rd-slot atomic value matches `name`):
       * `[p? Person]` — label only
@@ -332,7 +335,7 @@ Generators live on the stack (usually wrapped inside a list context and run with
     * `default-peer` (or `[[db "..."] [bootstrap [...]] [ephemeral 🔳]] peer-start`) $\rightarrow$ starts/returns a `libp2p` swarm peer handle (QUIC, TCP/Noise/Yamux, Relay v2, DCUtR, AutoNAT, mDNS, Kademlia DHT); `peer multiaddr peer-connect` dials a peer; `peer peer-stop` shuts down.
     * `default-peer stream-create` $\rightarrow$ creates a new encrypted, signed, DHT-shared stream and returns a writable `StreamIn` pipe (`📮` appends & seals any `kcats` value; `stream-info` inspects `[id pubkey key secret ...]`; `peer existing_id stream-open` resumes across restarts).
     * `peer [[id "..."] [pubkey ...] [key ...]] stream-sync` $\rightarrow$ discovers providers via DHT/peers, verifies proofs, and syncs missing chunks into SQLite (omit `key` to replicate blind `opaque_chunks` for durability!).
-    * `peer [[id "..."] [pubkey ...] [key ...] [consumer "bot1"]] stream-watch` $\rightarrow$ returns a readable `StreamOut` pipe (`📤`, `attend`, `liberator`) feeding verified `kcats` objects from local SQLite first and streaming live P2P chunks in strict `seq` order.
+    * `peer target stream-follow` $\rightarrow$ persistently marks one or more streams as followed in SQLite (`followed = 1`, optional `[share ✅]`) and starts background P2P swarming; `peer target stream-unfollow` clears persistent follow state and halts background P2P syncing. Compose with `target stream-query graph-watch` (or `stream-clauses`) to subscribe to SQLite updates reactively.
   * **Script-Authenticated Streams (`authenticate` Locks) & Root Identity Lifecycle**:
     * `p2pk-auth`, `root child delegate-auth` (works with both Ed25519 root keys and `threshold-auth` via `delegated-by`), and `member_locks M signer_keys threshold-auth` build `[[lock ...] [script-hash ...] [signer ...] [root-id ...]]` bundles passable directly to `stream-open` (including in-place signer rotation on an existing `[id "..."]`!).
     * `peer root_key_or_auth root-create` creates/opens a cold `kind="root"` stream (only permits `RootOp` `assign`, `revoke`, `revoke-self`, never child delegations); `root-assign` delegates, `root-revoke` revokes a child (with optional pre-compromise checkpoints), `root-revoke-self` permanently kills the root identity (sticky; root forks also kill the identity), and `root_id identity-status` queries the local lifecycle cache.
