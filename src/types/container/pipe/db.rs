@@ -18,9 +18,10 @@ use graph_store::crypto::{
 use graph_store::ed25519_dalek as ed25519_dalek_v2_key;
 use graph_store::store::VerifiedChunk;
 use graph_store::{
-    execute_cypher as gs_execute_cypher, spreading_activation as gs_spreading_activation,
-    ActivationConfig, CommitNotice, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent,
-    TrustScope,
+    encode_b64, expected_chunk_count, execute_cypher as gs_execute_cypher,
+    spreading_activation as gs_spreading_activation, ActivationConfig, BlobPutOpts, BlobRef,
+    BlobStatus, CommitNotice, CompileConfig, EventOp, GraphStore, StoreError, StreamEvent,
+    TrustScope, DEFAULT_BLOB_CHUNK_SIZE,
 };
 use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
@@ -1727,4 +1728,216 @@ pub fn identity_status(id_item: Item) -> axiom::ItemResult {
         entries.push((fit!("dead-reason"), reason.fit()));
     }
     Ok(assoc::Association::derive_iter(entries).fit())
+}
+
+// --- Hybrid BlobStore Helpers & Axioms ---
+
+pub fn decode_digest_item(item: &Item, label: &str) -> Result<[u8; 32], Error> {
+    match item {
+        Item::Bytes(b) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| db_err(format!("{label} must be 32 bytes"))),
+        Item::String(s) => graph_store::decode_digest_32(s.as_str()).map_err(store_err),
+        other => Err(Error::expected(fit!("bytes-or-digest-str"), other.clone())),
+    }
+}
+
+pub fn blob_ref_to_item(blob_ref: &BlobRef) -> Item {
+    let mut entries: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("Blob")),
+        (fit!("merkle_root"), encode_b64(&blob_ref.merkle_root).fit()),
+        (fit!("byte_size"), Item::Int(blob_ref.byte_size as i64)),
+        (fit!("chunk_size"), Item::Int(blob_ref.chunk_size as i64)),
+        (fit!("chunk_count"), Item::Int(blob_ref.chunk_count as i64)),
+        (fit!("encrypted"), Item::derive(blob_ref.encrypted)),
+        (fit!("mime_type"), blob_ref.mime_type.clone().fit()),
+    ];
+    if let Some(ref sha) = blob_ref.sha256 {
+        entries.push((fit!("sha256"), encode_b64(sha).fit()));
+    }
+    if !blob_ref.filename.is_empty() {
+        entries.push((fit!("filename"), blob_ref.filename.clone().fit()));
+    }
+    if let Some(ref key) = blob_ref.key {
+        entries.push((fit!("key"), key.to_vec().fit()));
+    }
+    assoc::Association::derive_iter(entries).fit()
+}
+
+pub fn blob_status_to_item(status: &BlobStatus) -> Item {
+    let mut entries: Vec<(assoc::KeyItem, Item)> = vec![
+        (fit!("type"), fit!("BlobStatus")),
+        (fit!("merkle_root"), encode_b64(&status.merkle_root).fit()),
+        (fit!("byte_size"), Item::Int(status.byte_size as i64)),
+        (fit!("chunk_size"), Item::Int(status.chunk_size as i64)),
+        (fit!("chunk_count"), Item::Int(status.chunk_count as i64)),
+        (fit!("present_chunks"), Item::Int(status.present_chunks as i64)),
+        (fit!("complete"), Item::derive(status.complete)),
+        (fit!("encrypted"), Item::derive(status.encrypted)),
+        (fit!("has_key"), Item::derive(status.has_key)),
+        (fit!("mime_type"), status.mime_type.clone().fit()),
+    ];
+    if !status.filename.is_empty() {
+        entries.push((fit!("filename"), status.filename.clone().fit()));
+    }
+    assoc::Association::derive_iter(entries).fit()
+}
+
+pub fn blob_ref_from_item(item: &Item) -> Result<BlobRef, Error> {
+    let a = assoc::Associative::try_derive(item.clone())?;
+    let mut merkle_root: Option<[u8; 32]> = None;
+    let mut byte_size: Option<u64> = None;
+    let mut chunk_size: u64 = DEFAULT_BLOB_CHUNK_SIZE;
+    let mut chunk_count: Option<u64> = None;
+    let mut encrypted = false;
+    let mut key: Option<StreamKey> = None;
+    let mut sha256: Option<[u8; 32]> = None;
+    let mut mime_type = "application/octet-stream".to_string();
+    let mut filename = String::new();
+
+    for (k, v) in a.into_iter() {
+        let key_str = key_item_to_string(&k)?;
+        match key_str.as_str() {
+            "merkle_root" | "merkle-root" => {
+                merkle_root = Some(decode_digest_item(&v, "merkle_root")?);
+            }
+            "byte_size" | "byte-size" => {
+                let n: i64 = v.try_fit()?;
+                if n < 0 {
+                    return Err(db_err("byte_size cannot be negative"));
+                }
+                byte_size = Some(n as u64);
+            }
+            "chunk_size" | "chunk-size" => {
+                let n: i64 = v.try_fit()?;
+                if n <= 0 {
+                    return Err(db_err("chunk_size must be positive"));
+                }
+                chunk_size = n as u64;
+            }
+            "chunk_count" | "chunk-count" => {
+                if is_truthy(&v) {
+                    let n: i64 = v.try_fit()?;
+                    if n < 0 {
+                        return Err(db_err("chunk_count cannot be negative"));
+                    }
+                    chunk_count = Some(n as u64);
+                }
+            }
+            "encrypted" => {
+                encrypted = is_truthy(&v);
+            }
+            "key" => {
+                if is_truthy(&v) {
+                    key = Some(decode_digest_item(&v, "blob key")?);
+                }
+            }
+            "sha256" => {
+                if is_truthy(&v) {
+                    sha256 = Some(decode_digest_item(&v, "sha256")?);
+                }
+            }
+            "mime_type" | "mime-type" => {
+                if is_truthy(&v) {
+                    mime_type = v.try_fit()?;
+                }
+            }
+            "filename" => {
+                if is_truthy(&v) {
+                    filename = v.try_fit()?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let merkle_root = merkle_root.ok_or_else(|| db_err("blob ref requires [merkle_root]"))?;
+    let byte_size = byte_size.ok_or_else(|| db_err("blob ref requires [byte_size]"))?;
+    let eff_count = chunk_count.unwrap_or_else(|| expected_chunk_count(byte_size, chunk_size));
+    Ok(BlobRef {
+        merkle_root,
+        byte_size,
+        chunk_size,
+        chunk_count: eff_count,
+        encrypted,
+        key,
+        sha256,
+        mime_type,
+        filename,
+    })
+}
+
+fn parse_blob_put_opts(opts_item: Item) -> Result<BlobPutOpts, Error> {
+    let mut opts = BlobPutOpts::default();
+    if let Item::List(ref l) = opts_item {
+        if l.is_empty() {
+            return Ok(opts);
+        }
+    }
+    let a = assoc::Associative::try_derive(opts_item)?;
+    for (k, v) in a.into_iter() {
+        let key_str = key_item_to_string(&k)?;
+        match key_str.as_str() {
+            "chunk_size" | "chunk-size" => {
+                let n: i64 = v.try_fit()?;
+                if n <= 0 {
+                    return Err(db_err("chunk_size must be positive"));
+                }
+                opts.chunk_size = n as u64;
+            }
+            "encrypted" => {
+                opts.encrypted = is_truthy(&v);
+            }
+            "key" => {
+                if is_truthy(&v) {
+                    opts.key = Some(decode_digest_item(&v, "blob key")?);
+                }
+            }
+            "mime_type" | "mime-type" => {
+                if is_truthy(&v) {
+                    opts.mime_type = v.try_fit()?;
+                }
+            }
+            "filename" => {
+                if is_truthy(&v) {
+                    opts.filename = v.try_fit()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(opts)
+}
+
+/// `blob-put`: `( bytes_or_file_path opts -- blob_ref_assoc )`
+pub fn blob_put(source_item: Item, opts_item: Item) -> axiom::ItemResult {
+    let opts = parse_blob_put_opts(opts_item)?;
+    let blob_ref = match source_item {
+        Item::Bytes(b) => with_store(|store| store.put_blob_bytes(&b, opts).map_err(store_err))?,
+        Item::String(p) => {
+            let path = Path::new(p.as_str());
+            if !path.is_file() {
+                return Err(db_err(format!(
+                    "blob-put file path not found: {p} (use `encode` to put raw text bytes)"
+                )));
+            }
+            with_store(|store| store.put_blob_path(path, opts).map_err(store_err))?
+        }
+        other => return Err(Error::expected(fit!("bytes-or-file-path"), other)),
+    };
+    Ok(blob_ref_to_item(&blob_ref))
+}
+
+/// `blob-info`: `( blob_ref_or_merkle_root -- status_assoc_or_🔳 )`
+pub fn blob_info(target_item: Item) -> axiom::ItemResult {
+    let root: [u8; 32] = match target_item {
+        Item::Bytes(_) | Item::String(_) => decode_digest_item(&target_item, "merkle_root")?,
+        other => blob_ref_from_item(&other)?.merkle_root,
+    };
+    let status_opt = with_store(|store| store.blob_status(&root).map_err(store_err))?;
+    Ok(match status_opt {
+        Some(st) => blob_status_to_item(&st),
+        None => Item::default(),
+    })
 }

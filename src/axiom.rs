@@ -359,6 +359,43 @@ fn f_async2_push(
     }
 }
 
+/// Async 4-arg helper using natural push order (`[arg1 arg2 arg3 arg4 word]` -> `f(arg1, arg2, arg3, arg4)`).
+#[cfg(feature = "database")]
+fn f_async4_push(
+    f: fn(Item, Item, Item, Item) -> Sometime<'static, ItemResult>,
+) -> impl Fn(&mut Environment) -> StepResult {
+    move |env: &mut Environment| {
+        if env.stack.len() < 4 {
+            env.push_err(Error::stack_underflow());
+            return StepResult::Done;
+        }
+        let arg4 = env.pop();
+        let arg3 = env.pop();
+        let arg2 = env.pop();
+        let arg1 = env.pop();
+        match f(arg1, arg2, arg3, arg4) {
+            Sometime::Now(Ok(v)) => {
+                env.push(v);
+                StepResult::Done
+            }
+            Sometime::Now(Err(e)) => {
+                env.push_err(e);
+                StepResult::Done
+            }
+            Sometime::Future(fut) => {
+                let mut env_owned = std::mem::replace(env, Environment::empty());
+                StepResult::Async(Box::pin(fut.map(move |r| {
+                    match r {
+                        Ok(v) => env_owned.push(v),
+                        Err(e) => env_owned.push_err(e),
+                    }
+                    env_owned
+                })))
+            }
+        }
+    }
+}
+
 /// Sync 4-arg helper using natural push order (`[arg1 arg2 arg3 arg4 word]` -> `f(arg1, arg2, arg3, arg4)`).
 fn f_stack4_item(
     f: fn(Item, Item, Item, Item) -> ItemResult,
@@ -668,6 +705,13 @@ lazy_static! {
         entries.push(("stream-sync", Box::leak(Box::new(f_async2_push(p2p::stream_sync)))));
         entries.push(("stream-follow", Box::leak(Box::new(f_async2_push(p2p::stream_follow)))));
         entries.push(("stream-unfollow", Box::leak(Box::new(f_async2_push(p2p::stream_unfollow)))));
+        entries.push(("blob-put", Box::leak(Box::new(f_stack2(db::blob_put)))));
+        entries.push(("blob-info", Box::leak(Box::new(f_stack1(db::blob_info)))));
+        entries.push(("blob-share", Box::leak(Box::new(f_async2_push(p2p::blob_share)))));
+        entries.push(("blob-sync", Box::leak(Box::new(f_async2_push(p2p::blob_sync)))));
+        entries.push(("blob-get", Box::leak(Box::new(f_async2_push(p2p::blob_get)))));
+        entries.push(("blob-slice", Box::leak(Box::new(f_async4_push(p2p::blob_slice)))));
+        entries.push(("blob-file", Box::leak(Box::new(f_async2_push(p2p::blob_file)))));
         entries.push(("identity-status", Box::leak(Box::new(f_stack1(db::identity_status)))));
         entries.push(("root-create", Box::leak(Box::new(f_async2_push(p2p::root_create)))));
         entries.push(("root-assign", Box::leak(Box::new(f_async2_push(p2p::root_assign)))));

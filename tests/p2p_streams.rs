@@ -1,9 +1,10 @@
 use kcats::axiom;
 use kcats::config::configure_platform;
-use kcats::derivation::Derive;
+use kcats::derivation::{Derive, TryDerive, TryFit};
 use kcats::serialize::{self, Emit};
 use kcats::types::container::environment::Environment;
 use kcats::types::container::List;
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Once;
 use tokio::sync::Mutex as AsyncMutex;
@@ -722,4 +723,189 @@ async fn graph_watch_multi_stream_join_frontier_and_prefilter() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    // 1. Functional sandbox revokes all 7 impure BlobStore words
+    let sandbox_out = eval_kcats(
+        r#"
+        functional [[blob-put] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-info] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-share] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-sync] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-get] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-slice] [[reason] 🔍] 🩹 ▶️] confine
+        functional [[blob-file] [[reason] 🔍] 🩹 ▶️] confine
+        "#,
+    )
+    .await;
+    assert_eq!(
+        sandbox_out,
+        r#""word is not defined" "word is not defined" "word is not defined" "word is not defined" "word is not defined" "word is not defined" "word is not defined""#
+    );
+
+    let dir = temp_dir("blob_p2p");
+    let alice_db = dir.join("alice.db");
+    let bob_db = dir.join("bob.db");
+    let plain_src = dir.join("sample.epub");
+    let enc_src = dir.join("secret.bin");
+
+    let plain_payload: Vec<u8> = (0..12_000usize)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+        .collect();
+    std::fs::write(&plain_src, &plain_payload).unwrap();
+
+    let enc_payload: Vec<u8> = (0..7_000usize)
+        .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8)
+        .collect();
+    std::fs::write(&enc_src, &enc_payload).unwrap();
+
+    // 2. Peer A puts both blobs (3-chunk unencrypted + 2-chunk encrypted) and shares them over P2P
+    std::env::set_var("KCATS_DB", alice_db.to_string_lossy().to_string());
+    let alice_prog = format!(
+        r#"
+        [[db "{alice_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-a] label
+        "{plain_src}" [[chunk-size 4096] [mime-type "application/epub+zip"] [filename "sample.epub"]] blob-put [plain-ref] 🔀 assign
+        [plain-ref peer-a] [blob-share] 🤹 🗑️
+        "{enc_src}" [[chunk-size 4096] [encrypted ✅] [filename "secret.bin"]] blob-put [enc-ref] 🔀 assign
+        [enc-ref peer-a] [blob-share] 🤹 🗑️
+        [peer-a] [[addrs 0] 🔍] 🤹 [alice-addr] 🔀 assign
+        "#,
+        alice_db = alice_db.display(),
+        plain_src = plain_src.display(),
+        enc_src = enc_src.display(),
+    );
+    let mut env_a = Environment::default();
+    serialize::parse_input(&mut env_a, alice_prog).unwrap();
+    env_a = axiom::eval(env_a).await;
+    let alice_res = env_a
+        .stack
+        .front()
+        .cloned()
+        .expect("alice result assoc");
+    let res_assoc = kcats::types::container::associative::Associative::try_derive(alice_res)
+        .expect("alice program should return env assoc");
+    let peer_a = res_assoc.get(&kcats::fit!("peer-a")).unwrap();
+    let alice_addr: String = res_assoc.get(&kcats::fit!("alice-addr")).unwrap().try_fit().unwrap();
+    let plain_ref = res_assoc.get(&kcats::fit!("plain-ref")).unwrap();
+    let enc_ref = res_assoc.get(&kcats::fit!("enc-ref")).unwrap();
+
+    let plain_ref_assoc = kcats::types::container::associative::Associative::try_derive(plain_ref.clone()).unwrap();
+    let plain_cc: i64 = plain_ref_assoc.get(&kcats::fit!("chunk_count")).unwrap().try_fit().unwrap();
+    assert_eq!(plain_cc, 3);
+
+    // 3. Peer B starts on clean DB and fetches:
+    //    (a) Only middle chunk [5000, 5120) via blob-slice -> present_chunks == 1, complete == 🔳
+    //    (b) Remaining chunks + read-only hardlink file export via blob-file
+    //    (c) Blind encrypted sync (key stripped) -> complete == ✅, has_key == 🔳
+    //    (d) Authorized blob-get with full key -> exact 7,000 plaintext bytes
+    std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
+    let bob_prog = format!(
+        r#"
+        [[db "{bob_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]] [bootstrap ["{alice_addr}"]]] peer-start [peer-b] label
+        {plain_ref_edn} [plain-ref] 🔀 assign
+        {enc_ref_edn} [enc-ref] 🔀 assign
+
+        [plain-ref peer-b] [5000 120 blob-slice] 🤹 [slice-bytes] 🔀 assign
+        [plain-ref] [blob-info] 🤹 [mid-info] 🔀 assign
+        [plain-ref peer-b] [blob-file] 🤹 [exported-path] 🔀 assign
+
+        [enc-ref] [[key] unassign] 🤹 [blind-enc-ref] 🔀 assign
+        [blind-enc-ref peer-b] [blob-sync] 🤹 [blind-status] 🔀 assign
+        [enc-ref peer-b] [blob-get] 🤹 [dec-bytes] 🔀 assign
+
+        [peer-b] [peer-stop] 🤹 🗑️
+        "#,
+        bob_db = bob_db.display(),
+        alice_addr = alice_addr,
+        plain_ref_edn = plain_ref.emit(),
+        enc_ref_edn = enc_ref.emit(),
+    );
+    let mut env_b = Environment::default();
+    serialize::parse_input(&mut env_b, bob_prog).unwrap();
+    env_b = axiom::eval(env_b).await;
+
+    // Stop Peer A cleanly too
+    let _ = kcats::types::container::pipe::p2p::peer_stop(peer_a)
+        .into_future()
+        .await;
+
+    let bob_res = env_b
+        .stack
+        .front()
+        .cloned()
+        .expect("bob result assoc");
+    let b_assoc = kcats::types::container::associative::Associative::try_derive(bob_res)
+        .expect("bob result should be assoc, not error");
+
+    let slice_bytes: kcats::types::Bytes =
+        b_assoc.get(&kcats::fit!("slice-bytes")).unwrap().try_fit().unwrap();
+    assert_eq!(slice_bytes.as_slice(), &plain_payload[5000..5120]);
+
+    let mid_info = kcats::types::container::associative::Associative::try_derive(
+        b_assoc.get(&kcats::fit!("mid-info")).unwrap(),
+    )
+    .unwrap();
+    let mid_present: i64 = mid_info.get(&kcats::fit!("present_chunks")).unwrap().try_fit().unwrap();
+    let mid_total: i64 = mid_info.get(&kcats::fit!("chunk_count")).unwrap().try_fit().unwrap();
+    let mid_complete = mid_info.get(&kcats::fit!("complete")).unwrap();
+    assert_eq!(mid_present, 1);
+    assert_eq!(mid_total, 3);
+    assert!(!kcats::axiom::is_truthy(&mid_complete), "partial slice must leave blob incomplete");
+
+    let exported_path: String =
+        b_assoc.get(&kcats::fit!("exported-path")).unwrap().try_fit().unwrap();
+    let exported_bytes = std::fs::read(&exported_path).expect("exported read-only file should exist");
+    assert_eq!(exported_bytes, plain_payload);
+    assert!(
+        std::fs::metadata(&exported_path).unwrap().permissions().readonly(),
+        "exported CAS blob file must be read-only"
+    );
+
+    let blind_status = kcats::types::container::associative::Associative::try_derive(
+        b_assoc.get(&kcats::fit!("blind-status")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        kcats::axiom::is_truthy(&blind_status.get(&kcats::fit!("complete")).unwrap()),
+        "blind relay must complete ciphertext sync without key"
+    );
+    assert!(
+        !kcats::axiom::is_truthy(&blind_status.get(&kcats::fit!("has_key")).unwrap()),
+        "blind relay must not hold decryption key"
+    );
+
+    let dec_bytes: kcats::types::Bytes =
+        b_assoc.get(&kcats::fit!("dec-bytes")).unwrap().try_fit().unwrap();
+    assert_eq!(dec_bytes.as_slice(), enc_payload.as_slice());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parse_diff_stream_and_materialize_step_roundtrip() {
+    let out = eval_kcats(
+        r#"
+        [["a" 1] ["b" 2]] association
+        [["a" 1] ["c" 3]] association
+        diff-assoc
+
+        [["a" 1] ["b" 2]] association
+        [["a" 10] ["c" 3]] association
+        pair
+        [diff-stream [materialize-step] 🔳 association parse ▶️] assemble
+
+        [[upsert "x" 7] [checkpoint] [tombstone "x"] [upsert "y" 9]]
+        [[materialize-step] 🔳 association parse collect] assemble
+        "#,
+    )
+    .await;
+    assert_eq!(
+        out,
+        r#"[[["x" 7]] [["y" 9]]] [["a" 10] ["c" 3]] [[upsert "c" 3] [tombstone "b"]] [["a" 1] ["c" 3]]"#
+    );
 }

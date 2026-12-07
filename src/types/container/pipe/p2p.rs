@@ -14,13 +14,13 @@ use crate::config::PlatformConfig;
 
 use futures::StreamExt;
 use graph_store::crypto::{
-    derive_dht_key, derive_stream_capability, generate_signing_key, generate_stream_secret,
-    StreamHead, StreamKey,
+    derive_blob_dht_key, derive_dht_key, derive_stream_capability, generate_signing_key,
+    generate_stream_secret, StreamHead, StreamKey,
 };
 use graph_store::ed25519_dalek::SigningKey;
 use graph_store::merkle::Hash;
 use graph_store::store::VerifiedChunk;
-use graph_store::GraphStore;
+use graph_store::{blob_chunk_range_for_slice, BlobRef, GraphStore, VerifiedBlobChunk};
 
 use libp2p::core::transport::ListenerId;
 use libp2p::core::upgrade::{InboundUpgrade, UpgradeInfo};
@@ -727,6 +727,10 @@ pub enum StreamWireRequest {
         stream_id: String,
         chunk_indices: Vec<u64>,
     },
+    GetBlobChunks {
+        merkle_root: Hash,
+        chunk_indices: Vec<u64>,
+    },
     PushHead {
         stream_id: String,
         head: StreamHead,
@@ -754,6 +758,10 @@ pub enum StreamWireResponse {
         stream_id: String,
         chunks: Vec<VerifiedChunk>,
         historical_heads: Vec<StreamHead>,
+    },
+    BlobChunks {
+        merkle_root: Hash,
+        chunks: Vec<VerifiedBlobChunk>,
     },
     Peers {
         peers: Vec<String>,
@@ -1133,7 +1141,85 @@ enum PeerCommand {
     QueryRemoteHeads {
         stream_id: String,
     },
+    ShareBlob {
+        merkle_root: Hash,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    FetchBlobChunks {
+        merkle_root: Hash,
+        chunk_indices: Vec<u64>,
+        watch_tx: tokio::sync::watch::Sender<u64>,
+    },
     Stop(oneshot::Sender<()>),
+}
+
+#[derive(Default)]
+struct TrackedBlob {
+    wanted_chunks: Vec<u64>,
+    inflight_chunks: HashMap<OutboundRequestId, Vec<u64>>,
+    inflight_indices: HashSet<u64>,
+    queried_empty_peers: HashSet<PeerId>,
+    waiters: Vec<tokio::sync::watch::Sender<u64>>,
+    version: u64,
+    last_dht_query: Option<tokio::time::Instant>,
+}
+
+fn dispatch_blob_batches(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    store_actor: &Arc<Mutex<GraphStore>>,
+    merkle_root: Hash,
+    tb: &mut TrackedBlob,
+) {
+    if tb.wanted_chunks.is_empty() {
+        return;
+    }
+    let missing_set: HashSet<u64> = store_actor
+        .lock()
+        .ok()
+        .and_then(|g| g.missing_blob_chunks(&merkle_root).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default();
+    tb.wanted_chunks.retain(|idx| missing_set.contains(idx));
+    if tb.wanted_chunks.is_empty() {
+        tb.version = tb.version.wrapping_add(1);
+        tb.waiters.retain(|tx| tx.send(tb.version).is_ok());
+        return;
+    }
+
+    let connected: Vec<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|pid| !tb.queried_empty_peers.contains(pid))
+        .collect();
+    if connected.is_empty() {
+        return;
+    }
+
+    let available: Vec<u64> = tb
+        .wanted_chunks
+        .iter()
+        .copied()
+        .filter(|idx| !tb.inflight_indices.contains(idx))
+        .collect();
+    if available.is_empty() {
+        return;
+    }
+
+    for (peer_slot, batch) in available.chunks(16).take(connected.len()).enumerate() {
+        let pid = connected[peer_slot];
+        let batch_vec = batch.to_vec();
+        for &idx in &batch_vec {
+            tb.inflight_indices.insert(idx);
+        }
+        let req_id = swarm.behaviour_mut().stream_rr.send_request(
+            &pid,
+            StreamWireRequest::GetBlobChunks {
+                merkle_root,
+                chunk_indices: batch_vec.clone(),
+            },
+        );
+        tb.inflight_chunks.insert(req_id, batch_vec);
+    }
 }
 
 #[derive(Default)]
@@ -1321,6 +1407,87 @@ impl PeerHandle {
         let _ = self
             .cmd_tx
             .send(PeerCommand::QueryRemoteHeads { stream_id });
+    }
+
+    pub async fn share_blob(&self, merkle_root: Hash) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PeerCommand::ShareBlob {
+                merkle_root,
+                reply: tx,
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+        rx.await
+            .map_err(|_| p2p_err("peer actor dropped reply"))?
+            .map_err(p2p_err)
+    }
+
+    pub async fn ensure_blob_chunks(
+        &self,
+        blob_ref: &BlobRef,
+        start_chunk: u64,
+        end_chunk: u64,
+        timeout_ms: u64,
+    ) -> Result<(), Error> {
+        let missing = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            store
+                .register_blob_manifest(blob_ref)
+                .map_err(db::store_err)?;
+            store
+                .missing_blob_chunks_in_range(&blob_ref.merkle_root, start_chunk, end_chunk)
+                .map_err(db::store_err)?
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(0u64);
+        self.cmd_tx
+            .send(PeerCommand::FetchBlobChunks {
+                merkle_root: blob_ref.merkle_root,
+                chunk_indices: missing,
+                watch_tx: watch_tx.clone(),
+            })
+            .map_err(|_| p2p_err("peer actor stopped"))?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let still_missing = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                store
+                    .missing_blob_chunks_in_range(&blob_ref.merkle_root, start_chunk, end_chunk)
+                    .map_err(db::store_err)?
+            };
+            if still_missing.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(p2p_err(format!(
+                    "timed out fetching {} chunk(s) for blob {}",
+                    still_missing.len(),
+                    graph_store::encode_b64(&blob_ref.merkle_root)
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let step_wait = remaining.min(Duration::from_millis(300));
+            if tokio::time::timeout(step_wait, watch_rx.changed())
+                .await
+                .is_err()
+            {
+                let _ = self.cmd_tx.send(PeerCommand::FetchBlobChunks {
+                    merkle_root: blob_ref.merkle_root,
+                    chunk_indices: still_missing,
+                    watch_tx: watch_tx.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -1818,6 +1985,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         let mut pending_get_records: HashMap<Vec<u8>, Vec<PendingKvGet>> = HashMap::new();
         let mut inflight_heads: HashMap<OutboundRequestId, (PeerId, String)> = HashMap::new();
         let mut dht_query_streams: HashMap<kad::QueryId, String> = HashMap::new();
+        let mut tracked_blobs: HashMap<Hash, TrackedBlob> = HashMap::new();
+        let mut shared_blobs: HashMap<Hash, bool> = HashMap::new();
+        let mut dht_query_blobs: HashMap<kad::QueryId, Hash> = HashMap::new();
         let mut dial_cooldowns: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
         let mut relay_fast_polls: HashMap<PeerId, u8> = HashMap::new();
         let mut last_relay_poll: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
@@ -2456,6 +2626,36 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         }
                     }
 
+                    let mut blob_roots: Vec<Hash> = tracked_blobs.keys().copied().collect();
+                    blob_roots.retain(|r| {
+                        tracked_blobs
+                            .get(r)
+                            .is_some_and(|tb| !tb.wanted_chunks.is_empty())
+                    });
+                    for root in blob_roots {
+                        let mut trigger_dht = false;
+                        if let Some(tb) = tracked_blobs.get_mut(&root) {
+                            if !connected.is_empty()
+                                && tb.last_dht_query.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+                            {
+                                tb.last_dht_query = Some(now);
+                                trigger_dht = true;
+                            }
+                            dispatch_blob_batches(&mut swarm, &store_actor, root, tb);
+                            if !tb.wanted_chunks.is_empty() {
+                                has_missing_chunks_any = true;
+                            }
+                        }
+                        if trigger_dht {
+                            let qid = swarm
+                                .behaviour_mut()
+                                .kad
+                                .get_providers(RecordKey::new(&derive_blob_dht_key(&root)));
+                            dht_query_blobs.insert(qid, root);
+                        }
+                    }
+                    tracked_blobs.retain(|_, tb| !tb.wanted_chunks.is_empty());
+
                     let base_delay = compute_next_maint_delay(
                         low_power_idle,
                         has_missing_chunks_any,
@@ -2873,6 +3073,47 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
                         }
+                        PeerCommand::ShareBlob { merkle_root, reply } => {
+                            let started = swarm
+                                .behaviour_mut()
+                                .kad
+                                .start_providing(RecordKey::new(&derive_blob_dht_key(&merkle_root)))
+                                .is_ok();
+                            shared_blobs.insert(merkle_root, started);
+                            let _ = reply.send(Ok(()));
+                        }
+                        PeerCommand::FetchBlobChunks {
+                            merkle_root,
+                            chunk_indices,
+                            watch_tx,
+                        } => {
+                            let connected_nonempty = swarm.connected_peers().next().is_some();
+                            let tb = tracked_blobs.entry(merkle_root).or_default();
+                            tb.queried_empty_peers.clear();
+                            for idx in chunk_indices {
+                                if !tb.wanted_chunks.contains(&idx) {
+                                    tb.wanted_chunks.push(idx);
+                                }
+                            }
+                            tb.waiters.push(watch_tx);
+                            tb.waiters.retain(|w| !w.is_closed());
+                            let trigger_dht = connected_nonempty
+                                && tb.last_dht_query.is_none_or(|t| {
+                                    tokio::time::Instant::now().duration_since(t) >= Duration::from_secs(2)
+                                });
+                            if trigger_dht {
+                                tb.last_dht_query = Some(tokio::time::Instant::now());
+                            }
+                            dispatch_blob_batches(&mut swarm, &store_actor, merkle_root, tb);
+                            if trigger_dht {
+                                let qid = swarm
+                                    .behaviour_mut()
+                                    .kad
+                                    .get_providers(RecordKey::new(&derive_blob_dht_key(&merkle_root)));
+                                dht_query_blobs.insert(qid, merkle_root);
+                            }
+                            schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(300));
+                        }
                         PeerCommand::Stop(reply) => {
                             if !ephemeral && peer_book_dirty && !peer_book.is_empty() {
                                 save_persisted_peer_book(&db_path_actor, &peer_book);
@@ -3085,6 +3326,35 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     kts,
                                 );
                             }
+                            let blobs_to_provide: Vec<Hash> = shared_blobs
+                                .iter()
+                                .filter_map(|(&r, &started)| if !started { Some(r) } else { None })
+                                .collect();
+                            for root in blobs_to_provide {
+                                if swarm
+                                    .behaviour_mut()
+                                    .kad
+                                    .start_providing(RecordKey::new(&derive_blob_dht_key(&root)))
+                                    .is_ok()
+                                {
+                                    shared_blobs.insert(root, true);
+                                }
+                            }
+                            let active_blob_roots: Vec<Hash> = tracked_blobs.keys().copied().collect();
+                            for root in active_blob_roots {
+                                if let Some(tb) = tracked_blobs.get_mut(&root) {
+                                    tb.queried_empty_peers.remove(&peer_id);
+                                    dispatch_blob_batches(&mut swarm, &store_actor, root, tb);
+                                    if tb.last_dht_query.is_none() {
+                                        tb.last_dht_query = Some(now);
+                                        let qid = swarm
+                                            .behaviour_mut()
+                                            .kad
+                                            .get_providers(RecordKey::new(&derive_blob_dht_key(&root)));
+                                        dht_query_blobs.insert(qid, root);
+                                    }
+                                }
+                            }
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
                         }
                         SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
@@ -3099,6 +3369,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 st.synced_peers.remove(&peer_id);
                                 st.subscribers.remove(&peer_id);
                                 st.peer_chunks.remove(&peer_id);
+                            }
+                            for tb in tracked_blobs.values_mut() {
+                                tb.queried_empty_peers.remove(&peer_id);
                             }
                             let count = swarm.connected_peers().count();
                             peer_count_tx.send_if_modified(|v| {
@@ -3314,14 +3587,39 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                                 }
                                             }
                                         }
+                                    } else if let Some(broot) = dht_query_blobs.get(&query_id).copied().or_else(|| {
+                                        tracked_blobs
+                                            .keys()
+                                            .find(|r| RecordKey::new(&derive_blob_dht_key(r)) == key)
+                                            .copied()
+                                    }) {
+                                        for provider in providers {
+                                            if provider == local_peer_id {
+                                                continue;
+                                            }
+                                            if swarm.is_connected(&provider) {
+                                                if let Some(tb) = tracked_blobs.get_mut(&broot) {
+                                                    tb.queried_empty_peers.remove(&provider);
+                                                    dispatch_blob_batches(&mut swarm, &store_actor, broot, tb);
+                                                }
+                                            } else if dial_cooldowns
+                                                .get(&provider)
+                                                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                                            {
+                                                dial_cooldowns.insert(provider, now);
+                                                let _ = swarm.dial(provider);
+                                            }
+                                        }
                                     }
                                     if step.last {
                                         dht_query_streams.remove(&query_id);
+                                        dht_query_blobs.remove(&query_id);
                                     }
                                 }
                                 Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })
                                 | Err(_) => {
                                     dht_query_streams.remove(&query_id);
+                                    dht_query_blobs.remove(&query_id);
                                 }
                             }
                         }
@@ -3352,6 +3650,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &store_actor,
                                         &db_path_actor,
                                         &mut tracked,
+                                        &mut tracked_blobs,
                                         local_peer_id,
                                         &relay_hubs,
                                         &peer_book,
@@ -3384,6 +3683,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     released_chunks = true;
                                     for idx in indices {
                                         st.inflight_indices.remove(&idx);
+                                    }
+                                }
+                            }
+                            for tb in tracked_blobs.values_mut() {
+                                if let Some(indices) = tb.inflight_chunks.remove(&request_id) {
+                                    released_chunks = true;
+                                    for idx in indices {
+                                        tb.inflight_indices.remove(&idx);
                                     }
                                 }
                             }
@@ -3507,6 +3814,26 @@ fn handle_inbound_request(
             };
             let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
         }
+        StreamWireRequest::GetBlobChunks {
+            merkle_root,
+            chunk_indices,
+        } => {
+            let resp = if let Ok(guard) = store_actor.lock() {
+                let mut chunks = Vec::new();
+                for idx in chunk_indices.into_iter().take(16) {
+                    if let Ok(c) = guard.reconstruct_blob_chunk(&merkle_root, idx) {
+                        chunks.push(c);
+                    }
+                }
+                StreamWireResponse::BlobChunks {
+                    merkle_root,
+                    chunks,
+                }
+            } else {
+                StreamWireResponse::Error("store lock poisoned".into())
+            };
+            let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
+        }
         StreamWireRequest::PushHead {
             stream_id,
             head,
@@ -3605,6 +3932,7 @@ fn handle_inbound_response(
     store_actor: &Arc<Mutex<GraphStore>>,
     db_path: &PathBuf,
     tracked: &mut HashMap<String, TrackedStream>,
+    tracked_blobs: &mut HashMap<Hash, TrackedBlob>,
     local_peer_id: PeerId,
     relay_hubs: &HashMap<PeerId, Multiaddr>,
     peer_book: &HashMap<PeerId, PeerBookEntry>,
@@ -3778,6 +4106,38 @@ fn handle_inbound_response(
                 }
             }
         }
+        StreamWireResponse::BlobChunks {
+            merkle_root,
+            chunks,
+        } => {
+            if let Some(tb) = tracked_blobs.get_mut(&merkle_root) {
+                if let Some(indices) = tb.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        tb.inflight_indices.remove(&idx);
+                    }
+                }
+                if chunks.is_empty() {
+                    tb.queried_empty_peers.insert(peer);
+                } else {
+                    let mut ingested_any = false;
+                    if let Ok(guard) = store_actor.lock() {
+                        for c in &chunks {
+                            if guard.ingest_blob_chunk(c).is_ok() {
+                                ingested_any = true;
+                            }
+                        }
+                    }
+                    if ingested_any {
+                        tb.version = tb.version.wrapping_add(1);
+                        tb.waiters.retain(|tx| tx.send(tb.version).is_ok());
+                    }
+                }
+                dispatch_blob_batches(swarm, store_actor, merkle_root, tb);
+                if !tb.wanted_chunks.is_empty() {
+                    needs_fast_maint = true;
+                }
+            }
+        }
         StreamWireResponse::Peers { peers } => {
             let now = tokio::time::Instant::now();
             let (net_snap, pow_snap) = current_platform_snapshots();
@@ -3858,6 +4218,13 @@ fn handle_inbound_response(
                     }
                 }
             }
+            for tb in tracked_blobs.values_mut() {
+                if let Some(indices) = tb.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        tb.inflight_indices.remove(&idx);
+                    }
+                }
+            }
         }
         StreamWireResponse::Error(_) => {
             if let Some((req_peer, sid)) = inflight_heads.remove(&request_id) {
@@ -3867,6 +4234,13 @@ fn handle_inbound_response(
                 if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                     for idx in indices {
                         st.inflight_indices.remove(&idx);
+                    }
+                }
+            }
+            for tb in tracked_blobs.values_mut() {
+                if let Some(indices) = tb.inflight_chunks.remove(&request_id) {
+                    for idx in indices {
+                        tb.inflight_indices.remove(&idx);
                     }
                 }
             }
@@ -5104,6 +5478,180 @@ pub fn stream_unfollow(
             peer.unwatch_stream(sid).await?;
         }
         Ok(fit!("✅"))
+    }))
+}
+
+// --- Hybrid BlobStore P2P Axioms (`blob-share`, `blob-sync`, `blob-get`, `blob-slice`, `blob-file`) ---
+
+fn resolve_blob_ref_for_peer(peer: &PeerHandle, blob_item: Item) -> Result<BlobRef, Error> {
+    match blob_item {
+        Item::Bytes(_) | Item::String(_) => {
+            let root = db::decode_digest_item(&blob_item, "merkle_root")?;
+            let store = peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            store
+                .blob_ref(&root)
+                .map_err(db::store_err)?
+                .ok_or_else(|| {
+                    p2p_err(format!(
+                        "blob manifest {} is not registered locally",
+                        graph_store::encode_b64(&root)
+                    ))
+                })
+        }
+        other => db::blob_ref_from_item(&other),
+    }
+}
+
+/// `blob-share`: `( peer_assoc blob_ref -- ✅ )`
+pub fn blob_share(
+    peer_item: Item,
+    blob_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, Hash), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let root = match blob_item {
+            Item::Bytes(_) | Item::String(_) => db::decode_digest_item(&blob_item, "merkle_root")?,
+            other => db::blob_ref_from_item(&other)?.merkle_root,
+        };
+        Ok((peer, root))
+    })();
+    let (peer, root) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        peer.share_blob(root).await?;
+        Ok(fit!("✅"))
+    }))
+}
+
+/// `blob-sync`: `( peer_assoc blob_ref -- status_assoc )`
+pub fn blob_sync(
+    peer_item: Item,
+    blob_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, BlobRef), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let blob_ref = resolve_blob_ref_for_peer(&peer, blob_item)?;
+        Ok((peer, blob_ref))
+    })();
+    let (peer, blob_ref) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let _ = peer
+            .ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 8000)
+            .await;
+        let status = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .blob_status(&blob_ref.merkle_root)
+            .map_err(db::store_err)?
+            .ok_or_else(|| p2p_err("missing registered blob status"))?;
+        Ok(db::blob_status_to_item(&status))
+    }))
+}
+
+/// `blob-get`: `( peer_assoc blob_ref -- bytes )`
+pub fn blob_get(
+    peer_item: Item,
+    blob_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, BlobRef), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let blob_ref = resolve_blob_ref_for_peer(&peer, blob_item)?;
+        Ok((peer, blob_ref))
+    })();
+    let (peer, blob_ref) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
+            .await?;
+        let bytes = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .read_blob_all(&blob_ref.merkle_root, blob_ref.key.as_ref())
+            .map_err(db::store_err)?;
+        Ok(bytes.fit())
+    }))
+}
+
+/// `blob-slice`: `( peer_assoc blob_ref offset_int len_int -- bytes )`
+pub fn blob_slice(
+    peer_item: Item,
+    blob_item: Item,
+    offset_item: Item,
+    len_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, BlobRef, u64, u64), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let blob_ref = resolve_blob_ref_for_peer(&peer, blob_item)?;
+        let off_i: i64 = offset_item.try_fit()?;
+        let len_i: i64 = len_item.try_fit()?;
+        if off_i < 0 || len_i < 0 {
+            return Err(p2p_err("blob-slice offset and length must be non-negative"));
+        }
+        Ok((peer, blob_ref, off_i as u64, len_i as u64))
+    })();
+    let (peer, blob_ref, offset, len) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        let (start_chunk, end_chunk) =
+            blob_chunk_range_for_slice(blob_ref.byte_size, blob_ref.chunk_size, offset, len);
+        peer.ensure_blob_chunks(&blob_ref, start_chunk, end_chunk, 10_000)
+            .await?;
+        let bytes = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .read_blob_slice(&blob_ref.merkle_root, offset, len, blob_ref.key.as_ref())
+            .map_err(db::store_err)?;
+        Ok(bytes.fit())
+    }))
+}
+
+/// `blob-file`: `( peer_assoc blob_ref -- read_only_path_string )`
+pub fn blob_file(
+    peer_item: Item,
+    blob_item: Item,
+) -> types::Sometime<'static, axiom::ItemResult> {
+    let res = (|| -> Result<(Arc<PeerHandle>, BlobRef), Error> {
+        let peer = lookup_peer_handle(&peer_item)?;
+        let blob_ref = resolve_blob_ref_for_peer(&peer, blob_item)?;
+        Ok((peer, blob_ref))
+    })();
+    let (peer, blob_ref) = match res {
+        Ok(v) => v,
+        Err(e) => return types::Sometime::Now(Err(e)),
+    };
+    types::Sometime::Future(Box::pin(async move {
+        peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
+            .await?;
+        let path = peer
+            .store
+            .lock()
+            .map_err(|_| p2p_err("store lock poisoned"))?
+            .export_blob_file(
+                &blob_ref.merkle_root,
+                if blob_ref.filename.is_empty() {
+                    None
+                } else {
+                    Some(blob_ref.filename.as_str())
+                },
+                blob_ref.key.as_ref(),
+            )
+            .map_err(db::store_err)?;
+        Ok(path.to_string_lossy().to_string().fit())
     }))
 }
 
