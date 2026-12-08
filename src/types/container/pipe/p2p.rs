@@ -461,6 +461,67 @@ fn add_kad_peer_addr_bounded(
     kad_addrs.insert(peer_id, fresh);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dial_discovered_provider(
+    swarm: &mut Swarm<SubverseBehaviour>,
+    provider: PeerId,
+    relay_hubs: &HashMap<PeerId, Multiaddr>,
+    kad_addrs: &mut HashMap<PeerId, Vec<Multiaddr>>,
+    peer_book: &HashMap<PeerId, PeerBookEntry>,
+    known_listen_addrs: &[Multiaddr],
+    allow_loopback: bool,
+    dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
+    now: tokio::time::Instant,
+) {
+    if dial_cooldowns
+        .get(&provider)
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10))
+    {
+        return;
+    }
+    let mut candidate_addrs: Vec<Multiaddr> = Vec::new();
+    if let Some(entry) = peer_book.get(&provider) {
+        candidate_addrs.extend(entry.addrs.iter().cloned());
+    }
+    if let Some(kaddrs) = kad_addrs.get(&provider) {
+        candidate_addrs.extend(kaddrs.iter().cloned());
+    }
+    for (&hub_pid, hub_base) in relay_hubs {
+        if hub_pid == provider || !swarm.is_connected(&hub_pid) {
+            continue;
+        }
+        let mut circuit = hub_base.clone();
+        if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
+            circuit.push(Protocol::P2p(hub_pid));
+        }
+        circuit.push(Protocol::P2pCircuit);
+        circuit.push(Protocol::P2p(provider));
+        add_kad_peer_addr_bounded(
+            swarm,
+            kad_addrs,
+            provider,
+            circuit.clone(),
+            allow_loopback,
+        );
+        candidate_addrs.push(circuit);
+    }
+    let dial_addrs = build_dial_addrs_for_peer(
+        provider,
+        &candidate_addrs,
+        None,
+        known_listen_addrs,
+        allow_loopback,
+    );
+    let dialed = if !dial_addrs.is_empty() {
+        dial_peer_ipv6_first(swarm, provider, dial_addrs, false).is_ok()
+    } else {
+        swarm.dial(provider).is_ok()
+    };
+    if dialed {
+        dial_cooldowns.insert(provider, now);
+    }
+}
+
 fn evaluate_volunteer_relay(
     mode: RelayServerMode,
     nat_status: &autonat::NatStatus,
@@ -2125,7 +2186,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             if relay_active {
                                 let dedicated = relay_server_mode == RelayServerMode::Always;
                                 for a in &known_listen_addrs {
-                                    if dedicated || is_global_ipv6_multiaddr(a) {
+                                    if is_routable_multiaddr(a, allow_loopback)
+                                        && (dedicated || is_global_ipv6_multiaddr(a))
+                                    {
                                         swarm.add_external_address(a.clone());
                                     }
                                 }
@@ -3133,6 +3196,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                     match event {
                         SwarmEvent::NewListenAddr { address, .. } => {
                             if relay_active
+                                && is_routable_multiaddr(&address, allow_loopback)
                                 && (relay_server_mode == RelayServerMode::Always
                                     || is_global_ipv6_multiaddr(&address))
                             {
@@ -3583,12 +3647,18 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                                                 kts,
                                                             );
                                                         }
-                                                    } else if dial_cooldowns
-                                                        .get(&provider)
-                                                        .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
-                                                    {
-                                                        dial_cooldowns.insert(provider, now);
-                                                        let _ = swarm.dial(provider);
+                                                    } else {
+                                                        dial_discovered_provider(
+                                                            &mut swarm,
+                                                            provider,
+                                                            &relay_hubs,
+                                                            &mut kad_addrs,
+                                                            &peer_book,
+                                                            &known_listen_addrs,
+                                                            allow_loopback,
+                                                            &mut dial_cooldowns,
+                                                            now,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -3608,12 +3678,18 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                                     tb.queried_empty_peers.remove(&provider);
                                                     dispatch_blob_batches(&mut swarm, &store_actor, broot, tb);
                                                 }
-                                            } else if dial_cooldowns
-                                                .get(&provider)
-                                                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
-                                            {
-                                                dial_cooldowns.insert(provider, now);
-                                                let _ = swarm.dial(provider);
+                                            } else {
+                                                dial_discovered_provider(
+                                                    &mut swarm,
+                                                    provider,
+                                                    &relay_hubs,
+                                                    &mut kad_addrs,
+                                                    &peer_book,
+                                                    &known_listen_addrs,
+                                                    allow_loopback,
+                                                    &mut dial_cooldowns,
+                                                    now,
+                                                );
                                             }
                                         }
                                     }
