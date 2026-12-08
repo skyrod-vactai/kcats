@@ -3089,7 +3089,13 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         } => {
                             let connected_nonempty = swarm.connected_peers().next().is_some();
                             let tb = tracked_blobs.entry(merkle_root).or_default();
-                            tb.queried_empty_peers.clear();
+                            let all_connected_queried = connected_nonempty
+                                && swarm
+                                    .connected_peers()
+                                    .all(|pid| tb.queried_empty_peers.contains(pid));
+                            if all_connected_queried {
+                                tb.queried_empty_peers.clear();
+                            }
                             for idx in chunk_indices {
                                 if !tb.wanted_chunks.contains(&idx) {
                                     tb.wanted_chunks.push(idx);
@@ -3674,7 +3680,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 }
                             }
                         }
-                        SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { request_id, .. })) => {
+                        SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { peer, request_id, .. })) => {
                             inflight_heads.remove(&request_id);
                             finish_failed_kv_req(&mut pending_get_records, None, request_id);
                             let mut released_chunks = false;
@@ -3686,12 +3692,20 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     }
                                 }
                             }
-                            for tb in tracked_blobs.values_mut() {
+                            let mut retry_blob_roots: Vec<Hash> = Vec::new();
+                            for (&broot, tb) in tracked_blobs.iter_mut() {
                                 if let Some(indices) = tb.inflight_chunks.remove(&request_id) {
                                     released_chunks = true;
+                                    tb.queried_empty_peers.insert(peer);
                                     for idx in indices {
                                         tb.inflight_indices.remove(&idx);
                                     }
+                                    retry_blob_roots.push(broot);
+                                }
+                            }
+                            for broot in retry_blob_roots {
+                                if let Some(tb) = tracked_blobs.get_mut(&broot) {
+                                    dispatch_blob_batches(&mut swarm, &store_actor, broot, tb);
                                 }
                             }
                             if released_chunks {

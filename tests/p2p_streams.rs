@@ -751,6 +751,7 @@ async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
     let dir = temp_dir("blob_p2p");
     let alice_db = dir.join("alice.db");
     let bob_db = dir.join("bob.db");
+    let carol_db = dir.join("carol.db");
     let plain_src = dir.join("sample.epub");
     let enc_src = dir.join("secret.bin");
 
@@ -798,7 +799,29 @@ async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
     let plain_cc: i64 = plain_ref_assoc.get(&kcats::fit!("chunk_count")).unwrap().try_fit().unwrap();
     assert_eq!(plain_cc, 3);
 
-    // 3. Peer B starts on clean DB and fetches:
+    // 2b. Peer C is an empty non-provider peer to verify multi-peer blob failover
+    std::env::set_var("KCATS_DB", carol_db.to_string_lossy().to_string());
+    let carol_prog = format!(
+        r#"
+        [[db "{carol_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-c] label
+        [peer-c] [[addrs 0] 🔍] 🤹 [carol-addr] 🔀 assign
+        "#,
+        carol_db = carol_db.display(),
+    );
+    let mut env_c = Environment::default();
+    serialize::parse_input(&mut env_c, carol_prog).unwrap();
+    env_c = axiom::eval(env_c).await;
+    let carol_res = env_c
+        .stack
+        .front()
+        .cloned()
+        .expect("carol result assoc");
+    let c_assoc = kcats::types::container::associative::Associative::try_derive(carol_res)
+        .expect("carol program should return env assoc");
+    let peer_c = c_assoc.get(&kcats::fit!("peer-c")).unwrap();
+    let carol_addr: String = c_assoc.get(&kcats::fit!("carol-addr")).unwrap().try_fit().unwrap();
+
+    // 3. Peer B starts on clean DB, connects to both non-provider Peer C and provider Peer A, and fetches:
     //    (a) Only middle chunk [5000, 5120) via blob-slice -> present_chunks == 1, complete == 🔳
     //    (b) Remaining chunks + read-only hardlink file export via blob-file
     //    (c) Blind encrypted sync (key stripped) -> complete == ✅, has_key == 🔳
@@ -806,7 +829,9 @@ async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
     std::env::set_var("KCATS_DB", bob_db.to_string_lossy().to_string());
     let bob_prog = format!(
         r#"
-        [[db "{bob_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]] [bootstrap ["{alice_addr}"]]] peer-start [peer-b] label
+        [[db "{bob_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-b] label
+        [peer-b] ["{carol_addr}" peer-connect] 🤹 🗑️
+        [peer-b] ["{alice_addr}" peer-connect] 🤹 🗑️
         {plain_ref_edn} [plain-ref] 🔀 assign
         {enc_ref_edn} [enc-ref] 🔀 assign
 
@@ -821,6 +846,7 @@ async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
         [peer-b] [peer-stop] 🤹 🗑️
         "#,
         bob_db = bob_db.display(),
+        carol_addr = carol_addr,
         alice_addr = alice_addr,
         plain_ref_edn = plain_ref.emit(),
         enc_ref_edn = enc_ref.emit(),
@@ -829,8 +855,11 @@ async fn p2p_blob_store_partial_slice_export_encryption_and_sandbox() {
     serialize::parse_input(&mut env_b, bob_prog).unwrap();
     env_b = axiom::eval(env_b).await;
 
-    // Stop Peer A cleanly too
+    // Stop Peer A & Peer C cleanly too
     let _ = kcats::types::container::pipe::p2p::peer_stop(peer_a)
+        .into_future()
+        .await;
+    let _ = kcats::types::container::pipe::p2p::peer_stop(peer_c)
         .into_future()
         .await;
 
