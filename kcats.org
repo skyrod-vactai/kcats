@@ -4376,6 +4376,47 @@ internally, to keep track of things like the stack, program, lists etc.
               .is_ok_and(|ref w| matches!(w.fit(), "modules" | "words" | "lingo"))
       }
 
+      /// Registers an in-memory `.kcats` module together with native Rust `Builtin` axioms,
+      /// attaching `[spec]`/`[doc]`/`[examples]`/`[names]` metadata from `module_src` while
+      /// preserving each axiom's `Executable::Axiom`.
+      pub fn register_module_with_axioms(
+          &mut self,
+          module_src: &str,
+          axioms: &[(&'static str, &'static crate::axiom::Builtin)],
+      ) -> Result<Namespace, Error> {
+          let canonical = edn_format::canonicalize(module_src.to_string())?;
+          let ns: Namespace = Intern::new(hash(canonical.clone()));
+
+          {
+              let words_mut = self.words.mutate();
+              for &(name, builtin) in axioms {
+                  let word: Word = WordData {
+                      data: Intern::new(name.to_string()),
+                      quoted: false,
+                      namespace: Some(ns),
+                  }
+                  .fit();
+                  let entry = Entry {
+                      definition: Executable::Axiom(builtin),
+                      examples: None,
+                      spec: None,
+                      namespace: ns,
+                      doc: None,
+                      names: Vec::new(),
+                  };
+                  words_mut.insert(word, entry);
+              }
+          }
+
+          let inserted_ns = self.words.insert_core_module(canonical)?;
+          self.modules.retain(|m| *m != inserted_ns);
+          self.modules.push(inserted_ns);
+          // Pass 1 populates `self.lingo`; pass 2 recompiles derived words against the complete `lingo`.
+          self.resolve();
+          self.resolve();
+          Ok(inserted_ns)
+      }
+
       /// Produce an [Words] map that is pre-resolved using the
       /// modules from this dictionary. Saves computation at runtime
       /// because resolution is already done.
@@ -5016,7 +5057,7 @@ internally, to keep track of things like the stack, program, lists etc.
       }
   }
 
-#+end_src
+#+end_sr
 **** Environment types
 #+begin_src rust :tangle src/types/container/environment.rs :mkdirp yes
   //! Functionality of a kcats execution environment.
@@ -5227,6 +5268,16 @@ internally, to keep track of things like the stack, program, lists etc.
           //println!("loaded module {:?}: {:?}", module, self.dictionary);
 
           self
+      }
+
+      /// Registers an in-memory `.kcats` module and native Rust `Builtin` axioms into this
+      /// environment's dictionary.
+      pub fn register_module_with_axioms(
+          &mut self,
+          module_src: &str,
+          axioms: &[(&'static str, &'static crate::axiom::Builtin)],
+      ) -> Result<dict::Namespace, Error> {
+          self.dictionary.register_module_with_axioms(module_src, axioms)
       }
   }
 
@@ -5523,7 +5574,7 @@ internally, to keep track of things like the stack, program, lists etc.
       }
   }
 
-#+end_src
+#+end_sr
 **** Hash-based object cache
 We will need to be able to fetch binary data via its hash, or a local
 name. This will supplement the database, by storing larger objects
@@ -13737,17 +13788,20 @@ Implement the =handoff= type
       }
   }
 
-  /// Appends any `kcats` `Item` to `stream_id` in `GraphStore`:
+  /// Appends any `kcats` `Item` to `stream_id` in `GraphStore` with optional content deduplication:
   /// - Associative items with `(source|source_id, relation, target|target_id)` become `Edge` events.
   /// - Other associative items become `Node` events (indexing fields for Cypher / FTS5).
   /// - Arbitrary non-associative `kcats` values (e.g. `[foo bar]`, `"hello"`, `42`) become `Value` nodes.
+  /// - When `skip_unchanged` is true, compares canonical `_kcats` EDN against `current_nodes` / `current_edges`
+  ///   and returns `Ok(None)` without appending if identical.
   /// Stores `"_kcats"` canonical EDN so `Out::Stream` round-trips exact `kcats` types losslessly.
-  pub fn append_kcats_item_to_stream(
+  pub fn append_kcats_item_to_stream_ext(
       store: &mut GraphStore,
       stream_id: &str,
       item: &Item,
       timestamp: i64,
-  ) -> Result<u64, Error> {
+      skip_unchanged: bool,
+  ) -> Result<Option<u64>, Error> {
       let kcats_edn = item.emit();
 
       if is_assoc_like(item) {
@@ -13763,7 +13817,28 @@ Implement the =handoff= type
           };
 
           if let (Some(src), Some(rel), Some(dst)) = (src_opt, rel_opt, dst_opt) {
-              let edge_id = assoc_get_str(&a, "edge_id")?;
+              let mut edge_id = assoc_get_str(&a, "edge_id")?;
+              if skip_unchanged && edge_id.is_none() {
+                  let digest = Sha256::digest(format!("{src}|{rel}|{dst}").as_bytes());
+                  let b64 = encode_b64(&digest[..16]);
+                  edge_id = Some(format!("e_{b64}"));
+              }
+              if skip_unchanged {
+                  if let Some(ref eid) = edge_id {
+                      let prev_edn: Option<String> = store
+                          .connection()
+                          .query_row(
+                              "SELECT json_extract(properties, '$._kcats') FROM current_edges WHERE _stream_id = ?1 AND edge_id = ?2 LIMIT 1",
+                              [stream_id, eid.as_str()],
+                              |r| r.get(0),
+                          )
+                          .ok()
+                          .flatten();
+                      if prev_edn.as_deref() == Some(kcats_edn.as_str()) {
+                          return Ok(None);
+                      }
+                  }
+              }
               let mut props_map = match a.get(&fit!("properties")) {
                   Some(p) => item_to_json_object(p)?,
                   None => Map::new(),
@@ -13796,22 +13871,36 @@ Implement the =handoff= type
                       timestamp,
                   )
                   .map_err(store_err)?;
-              return Ok(seq);
+              return Ok(Some(seq));
           }
 
           let node_type = assoc_get_str(&a, "type")?.unwrap_or_else(|| "Record".to_string());
           let name = assoc_get_str(&a, "name")?.unwrap_or_default();
-          let node_id = match assoc_get_str(&a, "id")? {
-              Some(explicit) => explicit,
+          let (node_id, is_ephemeral_id) = match assoc_get_str(&a, "id")? {
+              Some(explicit) => (explicit, false),
               None => {
                   if !name.is_empty() {
-                      derive_node_id(&node_type, &name)?
+                      (derive_node_id(&node_type, &name)?, false)
                   } else {
                       let next_seq = store.stream_info(stream_id).map_err(store_err)?.next_seq;
-                      format!("ev_{next_seq}")
+                      (format!("ev_{next_seq}"), true)
                   }
               }
           };
+          if skip_unchanged && !is_ephemeral_id {
+              let prev_edn: Option<String> = store
+                  .connection()
+                  .query_row(
+                      "SELECT json_extract(properties, '$._kcats') FROM current_nodes WHERE _stream_id = ?1 AND id = ?2 LIMIT 1",
+                      [stream_id, node_id.as_str()],
+                      |r| r.get(0),
+                  )
+                  .ok()
+                  .flatten();
+              if prev_edn.as_deref() == Some(kcats_edn.as_str()) {
+                  return Ok(None);
+              }
+          }
           let mut props_map = match a.get(&assoc::KeyItem::try_derive("properties")?) {
               Some(p) => item_to_json_object(p)?,
               None => Map::new(),
@@ -13824,7 +13913,7 @@ Implement the =handoff= type
               props_map.insert(key_str, item_to_json(&v)?);
           }
           props_map.insert("_kcats".to_string(), Value::String(kcats_edn));
-          return store
+          let seq = store
               .append_node_upsert(
                   stream_id,
                   &node_id,
@@ -13833,15 +13922,28 @@ Implement the =handoff= type
                   &Value::Object(props_map),
                   timestamp,
               )
-              .map_err(store_err);
+              .map_err(store_err)?;
+          return Ok(Some(seq));
       }
 
       let next_seq = store.stream_info(stream_id).map_err(store_err)?.next_seq;
       let node_id = format!("ev_{next_seq}");
       let props_val = serde_json::json!({ "_kcats": kcats_edn });
-      store
+      let seq = store
           .append_node_upsert(stream_id, &node_id, "Value", "", &props_val, timestamp)
-          .map_err(store_err)
+          .map_err(store_err)?;
+      Ok(Some(seq))
+  }
+
+  /// Appends any `kcats` `Item` to `stream_id` in `GraphStore`.
+  pub fn append_kcats_item_to_stream(
+      store: &mut GraphStore,
+      stream_id: &str,
+      item: &Item,
+      timestamp: i64,
+  ) -> Result<u64, Error> {
+      let seq = append_kcats_item_to_stream_ext(store, stream_id, item, timestamp, false)?;
+      Ok(seq.expect("skip_unchanged=false always appends"))
   }
 
   /// Converts a `StreamEvent` back into its `kcats` `Item` representation.
@@ -14387,7 +14489,7 @@ Implement the =handoff= type
       })
   }
 
-#+end_src
+#+end_sr
 ***** P2P Networking & Verifiable Stream Pipes
 #+begin_src rust :tangle src/types/container/pipe/p2p.rs :mkdirp yes
   //! Peer-to-peer stream discovery, NAT traversal, blind durability replication,
@@ -18663,6 +18765,9 @@ Implement the =handoff= type
       pub writer_lock: Arc<tokio::sync::Mutex<()>>,
       pub closed: AtomicBool,
       pub metadata: std::sync::Mutex<Option<Item>>,
+      pub batch_size: usize,
+      pub skip_unchanged: bool,
+      pub unsealed_count: AtomicUsize,
   }
 
   impl std::fmt::Debug for StreamIn {
@@ -18715,6 +18820,7 @@ Implement the =handoff= type
           // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
           if !axiom::is_truthy(&item) {
               self.closed.store(true, Ordering::Release);
+              self.unsealed_count.store(0, Ordering::Release);
               let stream_id = self.stream_id.clone();
               let peer = self.peer.clone();
               let wlock = self.writer_lock.clone();
@@ -18741,25 +18847,41 @@ Implement the =handoff= type
           let wlock = self.writer_lock.clone();
           types::Sometime::Future(Box::pin(async move {
               let _guard = wlock.lock().await;
-              let (head_opt, was_first) = {
+              let (head_opt, was_first, did_append) = {
                   let mut store = peer
                       .store
                       .lock()
                       .map_err(|_| p2p_err("store lock poisoned"))?;
                   let is_first = store
                       .stream_info(&stream_id)
-                      .map(|inf| inf.next_seq <= 1)
+                      .map(|inf| inf.next_seq == 0)
                       .unwrap_or(false);
                   let now = db::now_unix();
-                  db::append_kcats_item_to_stream(&mut store, &stream_id, &item, now)?;
-                  let h = match db::seal_stream_auto(&mut store, &stream_id, now) {
-                      Ok(h) => h,
-                      Err(e) => {
-                          let _ = store.discard_unsealed_tail(&stream_id);
-                          return Err(e);
-                      }
-                  };
-                  (h, is_first)
+                  let appended_seq = db::append_kcats_item_to_stream_ext(
+                      &mut store,
+                      &stream_id,
+                      &item,
+                      now,
+                      this.skip_unchanged,
+                  )?;
+                  if appended_seq.is_none() {
+                      (None, false, false)
+                  } else {
+                      let pending = this.unsealed_count.fetch_add(1, Ordering::AcqRel) + 1;
+                      let h = if is_first || pending >= this.batch_size.max(1) {
+                          this.unsealed_count.store(0, Ordering::Release);
+                          match db::seal_stream_auto(&mut store, &stream_id, now) {
+                              Ok(h) => h,
+                              Err(e) => {
+                                  let _ = store.discard_unsealed_tail(&stream_id);
+                                  return Err(e);
+                              }
+                          }
+                      } else {
+                          None
+                      };
+                      (h, is_first, true)
+                  }
               };
               if was_first {
                   if let Ok(mut mg) = this.metadata.lock() {
@@ -18768,7 +18890,9 @@ Implement the =handoff= type
                       }
                   }
               }
-              db::notify_local_stream(&peer.db_path, &stream_id);
+              if did_append {
+                  db::notify_local_stream(&peer.db_path, &stream_id);
+              }
               if let Some(head) = head_opt {
                   peer.notify_local_head(stream_id, head);
               }
@@ -18898,13 +19022,7 @@ Implement the =handoff= type
 
       let a = assoc::Associative::try_derive(spec_item)?;
       let secret_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let b: Bytes = v.try_fit()?;
-              Some(
-                  b.try_into()
-                      .map_err(|_| p2p_err("secret must be 32 bytes"))?,
-              )
-          }
+          Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "secret")?),
           _ => None,
       };
 
@@ -18931,10 +19049,7 @@ Implement the =handoff= type
       };
 
       let explicit_key: Option<StreamKey> = match a.get(&fit!("key")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let b: Bytes = v.try_fit()?;
-              Some(b.try_into().map_err(|_| p2p_err("key must be 32 bytes"))?)
-          }
+          Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "key")?),
           _ => derived_key,
       };
 
@@ -18970,24 +19085,12 @@ Implement the =handoff= type
       };
 
       let root_id_opt: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let b: Bytes = v.try_fit()?;
-              Some(
-                  b.try_into()
-                      .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
-              )
-          }
+          Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "root-id")?),
           _ => None,
       };
 
       let script_hash_opt: Option<[u8; 32]> = match a.get(&fit!("script-hash")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let b: Bytes = v.try_fit()?;
-              Some(
-                  b.try_into()
-                      .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
-              )
-          }
+          Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "script-hash")?),
           _ => match a.get(&fit!("lock")) {
               Some(lock_item) if axiom::is_truthy(&lock_item) => {
                   Some(db::hash_kcats_item(&lock_item))
@@ -18997,22 +19100,16 @@ Implement the =handoff= type
       };
 
       let pubkey_opt: Option<[u8; 32]> = match a.get(&fit!("pubkey")) {
-          Some(v) if axiom::is_truthy(&v) => {
-              let b: Bytes = match v {
-                  Item::Bytes(b) => *b,
-                  other => {
-                      let ka = assoc::Associative::try_derive(other)?;
-                      let pb = ka
-                          .get(&fit!("public"))
-                          .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
-                      Bytes::try_derive(pb)?
-                  }
-              };
-              Some(
-                  b.try_into()
-                      .map_err(|_| p2p_err("stream pubkey must be 32 bytes"))?,
-              )
-          }
+          Some(v) if axiom::is_truthy(&v) => match &v {
+              Item::Bytes(_) | Item::String(_) => Some(db::decode_digest_item(&v, "stream pubkey")?),
+              _ => {
+                  let ka = assoc::Associative::try_derive(v)?;
+                  let pb = ka
+                      .get(&fit!("public"))
+                      .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
+                  Some(db::decode_digest_item(&pb, "stream pubkey")?)
+              }
+          },
           _ => None,
       };
 
@@ -19392,6 +19489,9 @@ Implement the =handoff= type
                   writer_lock: wlock,
                   closed: AtomicBool::new(false),
                   metadata: std::sync::Mutex::new(existing_meta),
+                  batch_size: 1,
+                  skip_unchanged: false,
+                  unsealed_count: AtomicUsize::new(0),
               });
               return Ok(Item::StreamIn(pipe));
           }
@@ -19401,6 +19501,8 @@ Implement the =handoff= type
               encrypted: bool,
               share: bool,
               provide_dht: bool,
+              batch_size: usize,
+              skip_unchanged: bool,
               explicit_id: Option<String>,
               secret_opt: Option<[u8; 32]>,
               explicit_sk: Option<[u8; 32]>,
@@ -19417,6 +19519,8 @@ Implement the =handoff= type
                   encrypted: true,
                   share: true,
                   provide_dht: true,
+                  batch_size: 1,
+                  skip_unchanged: false,
                   explicit_id: None,
                   secret_opt: None,
                   explicit_sk: None,
@@ -19445,18 +19549,24 @@ Implement the =handoff= type
                   .get(&fit!("provide"))
                   .map(|v| axiom::is_truthy(&v))
                   .unwrap_or(sh);
+              let batch_size = match a.get(&fit!("batch-size")).or_else(|| a.get(&fit!("batch_size"))) {
+                  Some(v) if axiom::is_truthy(&v) => {
+                      let n: i64 = v.try_fit()?;
+                      n.max(1) as usize
+                  }
+                  _ => 1,
+              };
+              let skip_unchanged = a
+                  .get(&fit!("skip-unchanged"))
+                  .or_else(|| a.get(&fit!("skip_unchanged")))
+                  .map(|v| axiom::is_truthy(&v))
+                  .unwrap_or(false);
               let id_opt = match a.get(&fit!("id")) {
                   Some(v) if axiom::is_truthy(&v) => Some(String::try_derive(v)?),
                   _ => None,
               };
               let sec_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
-                  Some(v) if axiom::is_truthy(&v) => {
-                      let b: Bytes = v.try_fit()?;
-                      Some(
-                          b.try_into()
-                              .map_err(|_| p2p_err("secret must be 32 bytes"))?,
-                      )
-                  }
+                  Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "secret")?),
                   _ => None,
               };
               let sk_opt: Option<[u8; 32]> = match a.get(&fit!("signing-key")) {
@@ -19465,24 +19575,14 @@ Implement the =handoff= type
                       let sb = ka
                           .get(&fit!("secret"))
                           .ok_or_else(|| p2p_err("signing-key missing [secret]"))?;
-                      let b: Bytes = sb.try_fit()?;
-                      Some(
-                          b.try_into()
-                              .map_err(|_| p2p_err("signing secret must be 32 bytes"))?,
-                      )
+                      Some(db::decode_digest_item(&sb, "signing secret")?)
                   }
                   _ => None,
               };
               let lock_item_opt = a.get(&fit!("lock")).filter(|v| axiom::is_truthy(v));
               let lock_edn = lock_item_opt.as_ref().map(|v| v.emit());
               let script_hash = match a.get(&fit!("script-hash")) {
-                  Some(v) if axiom::is_truthy(&v) => {
-                      let b: Bytes = v.try_fit()?;
-                      Some(
-                          b.try_into()
-                              .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
-                      )
-                  }
+                  Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "script-hash")?),
                   _ => lock_item_opt.as_ref().map(db::hash_kcats_item),
               };
               let signer_edn = a
@@ -19490,13 +19590,7 @@ Implement the =handoff= type
                   .filter(|v| axiom::is_truthy(v))
                   .map(|v| v.emit());
               let root_id: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
-                  Some(v) if axiom::is_truthy(&v) => {
-                      let b: Bytes = v.try_fit()?;
-                      Some(
-                          b.try_into()
-                              .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
-                      )
-                  }
+                  Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "root-id")?),
                   _ => None,
               };
               let metadata = a.get(&fit!("metadata")).filter(|v| axiom::is_truthy(v));
@@ -19504,6 +19598,8 @@ Implement the =handoff= type
                   encrypted: enc,
                   share: sh,
                   provide_dht: prov,
+                  batch_size,
+                  skip_unchanged,
                   explicit_id: id_opt,
                   secret_opt: sec_opt,
                   explicit_sk: sk_opt,
@@ -19516,8 +19612,12 @@ Implement the =handoff= type
               }
           };
 
-          // Check if `[id "..."]` refers to an already-existing local stream (resume OR in-place signer rotation!)
-          if let Some(ref existing_id) = opts.explicit_id {
+          // Check if `[id "..."]` or derived `[secret ...]` refers to an already-existing local stream (resume OR in-place signer rotation!)
+          let resume_id_opt = opts
+              .explicit_id
+              .clone()
+              .or_else(|| opts.secret_opt.as_ref().map(|s| derive_stream_capability(s).0));
+          if let Some(ref existing_id) = resume_id_opt {
               let exists_locally = {
                   let store = peer
                       .store
@@ -19572,6 +19672,9 @@ Implement the =handoff= type
                       writer_lock: wlock,
                       closed: AtomicBool::new(false),
                       metadata: std::sync::Mutex::new(existing_meta),
+                      batch_size: opts.batch_size,
+                      skip_unchanged: opts.skip_unchanged,
+                      unsealed_count: AtomicUsize::new(0),
                   })));
               }
           }
@@ -19683,6 +19786,9 @@ Implement the =handoff= type
               writer_lock: wlock,
               closed: AtomicBool::new(false),
               metadata: std::sync::Mutex::new(initial_meta),
+              batch_size: opts.batch_size,
+              skip_unchanged: opts.skip_unchanged,
+              unsealed_count: AtomicUsize::new(0),
           })))
       }))
   }
@@ -20529,6 +20635,9 @@ Implement the =handoff= type
               writer_lock: wlock,
               closed: AtomicBool::new(false),
               metadata: std::sync::Mutex::new(root_meta),
+              batch_size: 1,
+              skip_unchanged: false,
+              unsealed_count: AtomicUsize::new(0),
           })))
       }))
   }
@@ -21693,8 +21802,9 @@ Implement the =handoff= type
               let _ = peer_stop(relay).into_future().await;
           });
       }
-  }
-#+end_src
+}
+
+#+end_sr
 * Issues
 ** INPROGRESS [#C] Use a single word for all derivation/conversion  :stdlib:
 Right now there's different words for converting bytes to string

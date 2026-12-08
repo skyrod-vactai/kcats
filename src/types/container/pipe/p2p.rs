@@ -4271,6 +4271,9 @@ pub struct StreamIn {
     pub writer_lock: Arc<tokio::sync::Mutex<()>>,
     pub closed: AtomicBool,
     pub metadata: std::sync::Mutex<Option<Item>>,
+    pub batch_size: usize,
+    pub skip_unchanged: bool,
+    pub unsealed_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for StreamIn {
@@ -4323,6 +4326,7 @@ impl StreamIn {
         // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
         if !axiom::is_truthy(&item) {
             self.closed.store(true, Ordering::Release);
+            self.unsealed_count.store(0, Ordering::Release);
             let stream_id = self.stream_id.clone();
             let peer = self.peer.clone();
             let wlock = self.writer_lock.clone();
@@ -4349,25 +4353,41 @@ impl StreamIn {
         let wlock = self.writer_lock.clone();
         types::Sometime::Future(Box::pin(async move {
             let _guard = wlock.lock().await;
-            let (head_opt, was_first) = {
+            let (head_opt, was_first, did_append) = {
                 let mut store = peer
                     .store
                     .lock()
                     .map_err(|_| p2p_err("store lock poisoned"))?;
                 let is_first = store
                     .stream_info(&stream_id)
-                    .map(|inf| inf.next_seq <= 1)
+                    .map(|inf| inf.next_seq == 0)
                     .unwrap_or(false);
                 let now = db::now_unix();
-                db::append_kcats_item_to_stream(&mut store, &stream_id, &item, now)?;
-                let h = match db::seal_stream_auto(&mut store, &stream_id, now) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let _ = store.discard_unsealed_tail(&stream_id);
-                        return Err(e);
-                    }
-                };
-                (h, is_first)
+                let appended_seq = db::append_kcats_item_to_stream_ext(
+                    &mut store,
+                    &stream_id,
+                    &item,
+                    now,
+                    this.skip_unchanged,
+                )?;
+                if appended_seq.is_none() {
+                    (None, false, false)
+                } else {
+                    let pending = this.unsealed_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    let h = if is_first || pending >= this.batch_size.max(1) {
+                        this.unsealed_count.store(0, Ordering::Release);
+                        match db::seal_stream_auto(&mut store, &stream_id, now) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = store.discard_unsealed_tail(&stream_id);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (h, is_first, true)
+                }
             };
             if was_first {
                 if let Ok(mut mg) = this.metadata.lock() {
@@ -4376,7 +4396,9 @@ impl StreamIn {
                     }
                 }
             }
-            db::notify_local_stream(&peer.db_path, &stream_id);
+            if did_append {
+                db::notify_local_stream(&peer.db_path, &stream_id);
+            }
             if let Some(head) = head_opt {
                 peer.notify_local_head(stream_id, head);
             }
@@ -4506,13 +4528,7 @@ fn ensure_stream_from_spec(
 
     let a = assoc::Associative::try_derive(spec_item)?;
     let secret_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let b: Bytes = v.try_fit()?;
-            Some(
-                b.try_into()
-                    .map_err(|_| p2p_err("secret must be 32 bytes"))?,
-            )
-        }
+        Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "secret")?),
         _ => None,
     };
 
@@ -4539,10 +4555,7 @@ fn ensure_stream_from_spec(
     };
 
     let explicit_key: Option<StreamKey> = match a.get(&fit!("key")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let b: Bytes = v.try_fit()?;
-            Some(b.try_into().map_err(|_| p2p_err("key must be 32 bytes"))?)
-        }
+        Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "key")?),
         _ => derived_key,
     };
 
@@ -4578,24 +4591,12 @@ fn ensure_stream_from_spec(
     };
 
     let root_id_opt: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let b: Bytes = v.try_fit()?;
-            Some(
-                b.try_into()
-                    .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
-            )
-        }
+        Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "root-id")?),
         _ => None,
     };
 
     let script_hash_opt: Option<[u8; 32]> = match a.get(&fit!("script-hash")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let b: Bytes = v.try_fit()?;
-            Some(
-                b.try_into()
-                    .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
-            )
-        }
+        Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "script-hash")?),
         _ => match a.get(&fit!("lock")) {
             Some(lock_item) if axiom::is_truthy(&lock_item) => {
                 Some(db::hash_kcats_item(&lock_item))
@@ -4605,22 +4606,16 @@ fn ensure_stream_from_spec(
     };
 
     let pubkey_opt: Option<[u8; 32]> = match a.get(&fit!("pubkey")) {
-        Some(v) if axiom::is_truthy(&v) => {
-            let b: Bytes = match v {
-                Item::Bytes(b) => *b,
-                other => {
-                    let ka = assoc::Associative::try_derive(other)?;
-                    let pb = ka
-                        .get(&fit!("public"))
-                        .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
-                    Bytes::try_derive(pb)?
-                }
-            };
-            Some(
-                b.try_into()
-                    .map_err(|_| p2p_err("stream pubkey must be 32 bytes"))?,
-            )
-        }
+        Some(v) if axiom::is_truthy(&v) => match &v {
+            Item::Bytes(_) | Item::String(_) => Some(db::decode_digest_item(&v, "stream pubkey")?),
+            _ => {
+                let ka = assoc::Associative::try_derive(v)?;
+                let pb = ka
+                    .get(&fit!("public"))
+                    .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
+                Some(db::decode_digest_item(&pb, "stream pubkey")?)
+            }
+        },
         _ => None,
     };
 
@@ -5000,6 +4995,9 @@ pub fn stream_open(
                 writer_lock: wlock,
                 closed: AtomicBool::new(false),
                 metadata: std::sync::Mutex::new(existing_meta),
+                batch_size: 1,
+                skip_unchanged: false,
+                unsealed_count: AtomicUsize::new(0),
             });
             return Ok(Item::StreamIn(pipe));
         }
@@ -5009,6 +5007,8 @@ pub fn stream_open(
             encrypted: bool,
             share: bool,
             provide_dht: bool,
+            batch_size: usize,
+            skip_unchanged: bool,
             explicit_id: Option<String>,
             secret_opt: Option<[u8; 32]>,
             explicit_sk: Option<[u8; 32]>,
@@ -5025,6 +5025,8 @@ pub fn stream_open(
                 encrypted: true,
                 share: true,
                 provide_dht: true,
+                batch_size: 1,
+                skip_unchanged: false,
                 explicit_id: None,
                 secret_opt: None,
                 explicit_sk: None,
@@ -5053,18 +5055,24 @@ pub fn stream_open(
                 .get(&fit!("provide"))
                 .map(|v| axiom::is_truthy(&v))
                 .unwrap_or(sh);
+            let batch_size = match a.get(&fit!("batch-size")).or_else(|| a.get(&fit!("batch_size"))) {
+                Some(v) if axiom::is_truthy(&v) => {
+                    let n: i64 = v.try_fit()?;
+                    n.max(1) as usize
+                }
+                _ => 1,
+            };
+            let skip_unchanged = a
+                .get(&fit!("skip-unchanged"))
+                .or_else(|| a.get(&fit!("skip_unchanged")))
+                .map(|v| axiom::is_truthy(&v))
+                .unwrap_or(false);
             let id_opt = match a.get(&fit!("id")) {
                 Some(v) if axiom::is_truthy(&v) => Some(String::try_derive(v)?),
                 _ => None,
             };
             let sec_opt: Option<[u8; 32]> = match a.get(&fit!("secret")) {
-                Some(v) if axiom::is_truthy(&v) => {
-                    let b: Bytes = v.try_fit()?;
-                    Some(
-                        b.try_into()
-                            .map_err(|_| p2p_err("secret must be 32 bytes"))?,
-                    )
-                }
+                Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "secret")?),
                 _ => None,
             };
             let sk_opt: Option<[u8; 32]> = match a.get(&fit!("signing-key")) {
@@ -5073,24 +5081,14 @@ pub fn stream_open(
                     let sb = ka
                         .get(&fit!("secret"))
                         .ok_or_else(|| p2p_err("signing-key missing [secret]"))?;
-                    let b: Bytes = sb.try_fit()?;
-                    Some(
-                        b.try_into()
-                            .map_err(|_| p2p_err("signing secret must be 32 bytes"))?,
-                    )
+                    Some(db::decode_digest_item(&sb, "signing secret")?)
                 }
                 _ => None,
             };
             let lock_item_opt = a.get(&fit!("lock")).filter(|v| axiom::is_truthy(v));
             let lock_edn = lock_item_opt.as_ref().map(|v| v.emit());
             let script_hash = match a.get(&fit!("script-hash")) {
-                Some(v) if axiom::is_truthy(&v) => {
-                    let b: Bytes = v.try_fit()?;
-                    Some(
-                        b.try_into()
-                            .map_err(|_| p2p_err("script-hash must be 32 bytes"))?,
-                    )
-                }
+                Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "script-hash")?),
                 _ => lock_item_opt.as_ref().map(db::hash_kcats_item),
             };
             let signer_edn = a
@@ -5098,13 +5096,7 @@ pub fn stream_open(
                 .filter(|v| axiom::is_truthy(v))
                 .map(|v| v.emit());
             let root_id: Option<[u8; 32]> = match a.get(&fit!("root-id")) {
-                Some(v) if axiom::is_truthy(&v) => {
-                    let b: Bytes = v.try_fit()?;
-                    Some(
-                        b.try_into()
-                            .map_err(|_| p2p_err("root-id must be 32 bytes"))?,
-                    )
-                }
+                Some(v) if axiom::is_truthy(&v) => Some(db::decode_digest_item(&v, "root-id")?),
                 _ => None,
             };
             let metadata = a.get(&fit!("metadata")).filter(|v| axiom::is_truthy(v));
@@ -5112,6 +5104,8 @@ pub fn stream_open(
                 encrypted: enc,
                 share: sh,
                 provide_dht: prov,
+                batch_size,
+                skip_unchanged,
                 explicit_id: id_opt,
                 secret_opt: sec_opt,
                 explicit_sk: sk_opt,
@@ -5124,8 +5118,12 @@ pub fn stream_open(
             }
         };
 
-        // Check if `[id "..."]` refers to an already-existing local stream (resume OR in-place signer rotation!)
-        if let Some(ref existing_id) = opts.explicit_id {
+        // Check if `[id "..."]` or derived `[secret ...]` refers to an already-existing local stream (resume OR in-place signer rotation!)
+        let resume_id_opt = opts
+            .explicit_id
+            .clone()
+            .or_else(|| opts.secret_opt.as_ref().map(|s| derive_stream_capability(s).0));
+        if let Some(ref existing_id) = resume_id_opt {
             let exists_locally = {
                 let store = peer
                     .store
@@ -5180,6 +5178,9 @@ pub fn stream_open(
                     writer_lock: wlock,
                     closed: AtomicBool::new(false),
                     metadata: std::sync::Mutex::new(existing_meta),
+                    batch_size: opts.batch_size,
+                    skip_unchanged: opts.skip_unchanged,
+                    unsealed_count: AtomicUsize::new(0),
                 })));
             }
         }
@@ -5291,6 +5292,9 @@ pub fn stream_open(
             writer_lock: wlock,
             closed: AtomicBool::new(false),
             metadata: std::sync::Mutex::new(initial_meta),
+            batch_size: opts.batch_size,
+            skip_unchanged: opts.skip_unchanged,
+            unsealed_count: AtomicUsize::new(0),
         })))
     }))
 }
@@ -6137,6 +6141,9 @@ pub fn root_create(
             writer_lock: wlock,
             closed: AtomicBool::new(false),
             metadata: std::sync::Mutex::new(root_meta),
+            batch_size: 1,
+            skip_unchanged: false,
+            unsealed_count: AtomicUsize::new(0),
         })))
     }))
 }

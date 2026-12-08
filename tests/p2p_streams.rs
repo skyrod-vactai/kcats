@@ -938,3 +938,181 @@ async fn parse_diff_stream_and_materialize_step_roundtrip() {
         r#"[[["x" 7]] [["y" 9]]] [["a" 10] ["c" 3]] [[upsert "c" 3] [tombstone "b"]] [["a" 1] ["c" 3]]"#
     );
 }
+
+fn host_add1(n: i64) -> Result<i64, std::convert::Infallible> {
+    Ok(n + 1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_module_with_axioms_attaches_specs_and_compiles_derived_callers() {
+    init_kcats();
+    static ADD1_FN: once_cell::sync::Lazy<&'static kcats::types::StepFn> =
+        once_cell::sync::Lazy::new(|| {
+            Box::leak(Box::new(|env: &mut Environment| {
+                let x = env.pop();
+                match i64::try_derive(x) {
+                    Ok(n) => {
+                        env.push(host_add1(n).unwrap());
+                        kcats::types::StepResult::Done
+                    }
+                    Err(e) => {
+                        env.push_err(e.into());
+                        kcats::types::StepResult::Done
+                    }
+                }
+            }))
+        });
+    static ADD1_BUILTIN: once_cell::sync::Lazy<&'static kcats::axiom::Builtin> =
+        once_cell::sync::Lazy::new(|| {
+            Box::leak(Box::new(kcats::axiom::Builtin {
+                name: "host-add1",
+                f: *ADD1_FN,
+            }))
+        });
+
+    let module_src = r#"
+    [[host-add1 [[spec [[integer] [integer]]]
+                 [doc "Adds 1 via an external Rust Builtin."]
+                 [examples [41 host-add1]]]]
+     [host-add2 [[spec [[integer] [integer]]]
+                 [doc "Derived word calling host-add1 twice."]
+                 [definition [host-add1 host-add1]]]]]
+    "#;
+
+    let mut env = Environment::default();
+    let ns = env
+        .register_module_with_axioms(module_src, &[("host-add1", *ADD1_BUILTIN)])
+        .expect("register_module_with_axioms");
+    assert!(env.dictionary.modules.contains(&ns));
+
+    let entry = env
+        .dictionary
+        .get_entry(&kcats::fit!("host-add1"))
+        .expect("host-add1 entry");
+    assert!(matches!(
+        entry.definition,
+        kcats::types::container::dictionary::Executable::Axiom(_)
+    ));
+    assert!(entry.spec.is_some());
+
+    serialize::parse_input(&mut env, "40 host-add2".to_string()).unwrap();
+    env = axiom::eval(env).await;
+    let res: i64 = env.stack.front().unwrap().clone().try_fit().unwrap();
+    assert_eq!(res, 42);
+
+    // Spec check failure on non-integer should trigger match-input-spec?
+    let mut bad_env = Environment {
+        dictionary: env.dictionary.clone(),
+        stack: Default::default(),
+        program: Default::default(),
+    };
+    serialize::parse_input(&mut bad_env, r#""bad" host-add1"#.to_string()).unwrap();
+    bad_env = axiom::eval(bad_env).await;
+    assert!(matches!(bad_env.stack.front(), Some(kcats::types::Item::Error(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_open_batch_size_skip_unchanged_secret_resume_and_string_pubkey_sync() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("batch_dedup_p2p");
+    let pub_db = dir.join("pub.db");
+    let sub_db = dir.join("sub.db");
+
+    std::env::set_var("KCATS_DB", pub_db.to_string_lossy().to_string());
+    let mut env_p = Environment::default();
+    let pub_prog = format!(
+        r#"
+        [[db "{pub_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer] label
+        [peer] [[addrs 0] 🔍] 🤹 [addr] 🔀 assign
+        [peer] [
+          [[secret #b64 "ESIzRFVmd4iZqrvM3e7_AAESIzRFVmd4iZqrvM3e7_8"]
+           [encrypted 🔳]
+           [batch-size 40]
+           [skip-unchanged ✅]
+           [metadata [[type StreamMeta] [title "BatchStream"]]]]
+          stream-open
+        ] 🤹 [s] 🔀 assign
+        [s] [1 96 1 range [👥 string "n:" 🔀 🔗 [[type Node] [name "Node"] [id 1️⃣] [v 2️⃣]] 🎒] 🚜 ▶️ [📮] 🪜 ▶️ 🔳 📮 🗑️] 🤹 🗑️
+        [s] [stream-info] 🤹 [info1] 🔀 assign
+        [peer] [
+          [[secret #b64 "ESIzRFVmd4iZqrvM3e7_AAESIzRFVmd4iZqrvM3e7_8"]
+           [encrypted 🔳]
+           [batch-size 40]
+           [skip-unchanged ✅]
+           [metadata [[type StreamMeta] [title "BatchStream"]]]]
+          stream-open
+        ] 🤹 [s2] 🔀 assign
+        [s2] [1 96 1 range [👥 string "n:" 🔀 🔗 [[type Node] [name "Node"] [id 1️⃣] [v 2️⃣]] 🎒] 🚜 ▶️ [📮] 🪜 ▶️ 🔳 📮 🗑️] 🤹 🗑️
+        [s2] [stream-info] 🤹 [info2] 🔀 assign
+        "#,
+        pub_db = pub_db.display(),
+    );
+    serialize::parse_input(&mut env_p, pub_prog).unwrap();
+    env_p = axiom::eval(env_p).await;
+
+    let p_assoc = kcats::types::container::associative::Associative::try_derive(
+        env_p.stack.front().unwrap().clone(),
+    )
+    .expect("publisher result assoc");
+    let peer_a = p_assoc
+        .get(&kcats::fit!("peer"))
+        .unwrap_or_else(|| panic!("missing peer in p_assoc: {:?}", env_p.stack.front()));
+    let pub_addr: String = p_assoc.get(&kcats::fit!("addr")).unwrap().try_fit().unwrap();
+
+    let info1 = kcats::types::container::associative::Associative::try_derive(
+        p_assoc.get(&kcats::fit!("info1")).unwrap(),
+    )
+    .unwrap();
+    let info2 = kcats::types::container::associative::Associative::try_derive(
+        p_assoc.get(&kcats::fit!("info2")).unwrap(),
+    )
+    .unwrap();
+
+    let sid: String = info1.get(&kcats::fit!("id")).unwrap().try_fit().unwrap();
+    let pk_bytes: kcats::types::Bytes = info1.get(&kcats::fit!("pubkey")).unwrap().try_fit().unwrap();
+    let pk_b64 = kcats::types::container::pipe::db::encode_stream_id_32(&pk_bytes);
+
+    let seq1: i64 = info1.get(&kcats::fit!("next-seq")).unwrap().try_fit().unwrap();
+    let ts1: i64 = info1.get(&kcats::fit!("tree-size")).unwrap().try_fit().unwrap();
+    let seq2: i64 = info2.get(&kcats::fit!("next-seq")).unwrap().try_fit().unwrap();
+    let ts2: i64 = info2.get(&kcats::fit!("tree-size")).unwrap().try_fit().unwrap();
+
+    // 1 metadata (seq 0) + 95 nodes (seq 1..=95) => next_seq == 96; batch-size 40 => chunks [0..1] (metadata), [1..41], [41..81], [81..96] => 4 chunks!
+    assert_eq!(seq1, 96, "next_seq should be 96 after 1 metadata + 95 items");
+    assert_eq!(ts1, 4, "batch-size 40 should seal 4 chunks including metadata + final flush");
+    assert_eq!(seq2, seq1, "re-opening with [secret] + [skip-unchanged] must append 0 items");
+    assert_eq!(ts2, ts1, "re-opening with [secret] + [skip-unchanged] must seal 0 extra chunks");
+
+    // Sync onto subscriber passing String Base64 pubkey!
+    std::env::set_var("KCATS_DB", sub_db.to_string_lossy().to_string());
+    let mut env_s = Environment::default();
+    let sub_prog = format!(
+        r#"
+        [[db "{sub_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-b] label
+        [peer-b] ["{pub_addr}" peer-connect] 🤹 🗑️
+        [peer-b] [[[id "{sid}"] [pubkey "{pk_b64}"] [encrypted 🔳] [timeout-ms 5000]] stream-sync] 🤹 [sync-info] 🔀 assign
+        [peer-b] [peer-stop] 🤹 🗑️
+        "#,
+        sub_db = sub_db.display(),
+    );
+    serialize::parse_input(&mut env_s, sub_prog).unwrap();
+    env_s = axiom::eval(env_s).await;
+    let _ = kcats::types::container::pipe::p2p::peer_stop(peer_a)
+        .into_future()
+        .await;
+
+    let s_assoc = kcats::types::container::associative::Associative::try_derive(
+        env_s.stack.front().unwrap().clone(),
+    )
+    .expect("subscriber result assoc");
+    let sync_info = kcats::types::container::associative::Associative::try_derive(
+        s_assoc.get(&kcats::fit!("sync-info")).unwrap(),
+    )
+    .unwrap();
+    let sub_rseq: i64 = sync_info.get(&kcats::fit!("readable-seq")).unwrap().try_fit().unwrap();
+    assert_eq!(sub_rseq, 96, "subscriber should sync all 96 events using string pubkey");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

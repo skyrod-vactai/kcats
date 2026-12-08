@@ -1292,17 +1292,20 @@ fn is_assoc_like(item: &Item) -> bool {
     }
 }
 
-/// Appends any `kcats` `Item` to `stream_id` in `GraphStore`:
+/// Appends any `kcats` `Item` to `stream_id` in `GraphStore` with optional content deduplication:
 /// - Associative items with `(source|source_id, relation, target|target_id)` become `Edge` events.
 /// - Other associative items become `Node` events (indexing fields for Cypher / FTS5).
 /// - Arbitrary non-associative `kcats` values (e.g. `[foo bar]`, `"hello"`, `42`) become `Value` nodes.
+/// - When `skip_unchanged` is true, compares canonical `_kcats` EDN against `current_nodes` / `current_edges`
+///   and returns `Ok(None)` without appending if identical.
 /// Stores `"_kcats"` canonical EDN so `Out::Stream` round-trips exact `kcats` types losslessly.
-pub fn append_kcats_item_to_stream(
+pub fn append_kcats_item_to_stream_ext(
     store: &mut GraphStore,
     stream_id: &str,
     item: &Item,
     timestamp: i64,
-) -> Result<u64, Error> {
+    skip_unchanged: bool,
+) -> Result<Option<u64>, Error> {
     let kcats_edn = item.emit();
 
     if is_assoc_like(item) {
@@ -1318,7 +1321,28 @@ pub fn append_kcats_item_to_stream(
         };
 
         if let (Some(src), Some(rel), Some(dst)) = (src_opt, rel_opt, dst_opt) {
-            let edge_id = assoc_get_str(&a, "edge_id")?;
+            let mut edge_id = assoc_get_str(&a, "edge_id")?;
+            if skip_unchanged && edge_id.is_none() {
+                let digest = Sha256::digest(format!("{src}|{rel}|{dst}").as_bytes());
+                let b64 = encode_b64(&digest[..16]);
+                edge_id = Some(format!("e_{b64}"));
+            }
+            if skip_unchanged {
+                if let Some(ref eid) = edge_id {
+                    let prev_edn: Option<String> = store
+                        .connection()
+                        .query_row(
+                            "SELECT json_extract(properties, '$._kcats') FROM current_edges WHERE _stream_id = ?1 AND edge_id = ?2 LIMIT 1",
+                            [stream_id, eid.as_str()],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if prev_edn.as_deref() == Some(kcats_edn.as_str()) {
+                        return Ok(None);
+                    }
+                }
+            }
             let mut props_map = match a.get(&fit!("properties")) {
                 Some(p) => item_to_json_object(p)?,
                 None => Map::new(),
@@ -1351,22 +1375,36 @@ pub fn append_kcats_item_to_stream(
                     timestamp,
                 )
                 .map_err(store_err)?;
-            return Ok(seq);
+            return Ok(Some(seq));
         }
 
         let node_type = assoc_get_str(&a, "type")?.unwrap_or_else(|| "Record".to_string());
         let name = assoc_get_str(&a, "name")?.unwrap_or_default();
-        let node_id = match assoc_get_str(&a, "id")? {
-            Some(explicit) => explicit,
+        let (node_id, is_ephemeral_id) = match assoc_get_str(&a, "id")? {
+            Some(explicit) => (explicit, false),
             None => {
                 if !name.is_empty() {
-                    derive_node_id(&node_type, &name)?
+                    (derive_node_id(&node_type, &name)?, false)
                 } else {
                     let next_seq = store.stream_info(stream_id).map_err(store_err)?.next_seq;
-                    format!("ev_{next_seq}")
+                    (format!("ev_{next_seq}"), true)
                 }
             }
         };
+        if skip_unchanged && !is_ephemeral_id {
+            let prev_edn: Option<String> = store
+                .connection()
+                .query_row(
+                    "SELECT json_extract(properties, '$._kcats') FROM current_nodes WHERE _stream_id = ?1 AND id = ?2 LIMIT 1",
+                    [stream_id, node_id.as_str()],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if prev_edn.as_deref() == Some(kcats_edn.as_str()) {
+                return Ok(None);
+            }
+        }
         let mut props_map = match a.get(&assoc::KeyItem::try_derive("properties")?) {
             Some(p) => item_to_json_object(p)?,
             None => Map::new(),
@@ -1379,7 +1417,7 @@ pub fn append_kcats_item_to_stream(
             props_map.insert(key_str, item_to_json(&v)?);
         }
         props_map.insert("_kcats".to_string(), Value::String(kcats_edn));
-        return store
+        let seq = store
             .append_node_upsert(
                 stream_id,
                 &node_id,
@@ -1388,15 +1426,28 @@ pub fn append_kcats_item_to_stream(
                 &Value::Object(props_map),
                 timestamp,
             )
-            .map_err(store_err);
+            .map_err(store_err)?;
+        return Ok(Some(seq));
     }
 
     let next_seq = store.stream_info(stream_id).map_err(store_err)?.next_seq;
     let node_id = format!("ev_{next_seq}");
     let props_val = serde_json::json!({ "_kcats": kcats_edn });
-    store
+    let seq = store
         .append_node_upsert(stream_id, &node_id, "Value", "", &props_val, timestamp)
-        .map_err(store_err)
+        .map_err(store_err)?;
+    Ok(Some(seq))
+}
+
+/// Appends any `kcats` `Item` to `stream_id` in `GraphStore`.
+pub fn append_kcats_item_to_stream(
+    store: &mut GraphStore,
+    stream_id: &str,
+    item: &Item,
+    timestamp: i64,
+) -> Result<u64, Error> {
+    let seq = append_kcats_item_to_stream_ext(store, stream_id, item, timestamp, false)?;
+    Ok(seq.expect("skip_unchanged=false always appends"))
 }
 
 /// Converts a `StreamEvent` back into its `kcats` `Item` representation.

@@ -207,6 +207,16 @@ impl Environment {
 
         self
     }
+
+    /// Registers an in-memory `.kcats` module and native Rust `Builtin` axioms into this
+    /// environment's dictionary.
+    pub fn register_module_with_axioms(
+        &mut self,
+        module_src: &str,
+        axioms: &[(&'static str, &'static crate::axiom::Builtin)],
+    ) -> Result<dict::Namespace, Error> {
+        self.dictionary.register_module_with_axioms(module_src, axioms)
+    }
 }
 
 impl Default for Environment {

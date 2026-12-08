@@ -276,6 +276,47 @@ impl Dictionary {
             .is_ok_and(|ref w| matches!(w.fit(), "modules" | "words" | "lingo"))
     }
 
+    /// Registers an in-memory `.kcats` module together with native Rust `Builtin` axioms,
+    /// attaching `[spec]`/`[doc]`/`[examples]`/`[names]` metadata from `module_src` while
+    /// preserving each axiom's `Executable::Axiom`.
+    pub fn register_module_with_axioms(
+        &mut self,
+        module_src: &str,
+        axioms: &[(&'static str, &'static crate::axiom::Builtin)],
+    ) -> Result<Namespace, Error> {
+        let canonical = edn_format::canonicalize(module_src.to_string())?;
+        let ns: Namespace = Intern::new(hash(canonical.clone()));
+
+        {
+            let words_mut = self.words.mutate();
+            for &(name, builtin) in axioms {
+                let word: Word = WordData {
+                    data: Intern::new(name.to_string()),
+                    quoted: false,
+                    namespace: Some(ns),
+                }
+                .fit();
+                let entry = Entry {
+                    definition: Executable::Axiom(builtin),
+                    examples: None,
+                    spec: None,
+                    namespace: ns,
+                    doc: None,
+                    names: Vec::new(),
+                };
+                words_mut.insert(word, entry);
+            }
+        }
+
+        let inserted_ns = self.words.insert_core_module(canonical)?;
+        self.modules.retain(|m| *m != inserted_ns);
+        self.modules.push(inserted_ns);
+        // Pass 1 populates `self.lingo`; pass 2 recompiles derived words against the complete `lingo`.
+        self.resolve();
+        self.resolve();
+        Ok(inserted_ns)
+    }
+
     /// Produce an [Words] map that is pre-resolved using the
     /// modules from this dictionary. Saves computation at runtime
     /// because resolution is already done.
