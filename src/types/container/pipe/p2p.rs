@@ -57,6 +57,66 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+tokio::task_local! {
+    static TASK_WRITER_ROOT: Option<String>;
+}
+
+pub fn current_scoped_writer_root() -> Option<String> {
+    TASK_WRITER_ROOT.try_with(|v| v.clone()).ok().flatten()
+}
+
+pub async fn with_scoped_writer_root<F: std::future::Future>(
+    root_id: Option<String>,
+    fut: F,
+) -> F::Output {
+    TASK_WRITER_ROOT.scope(root_id, fut).await
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub fn check_writer_root_on_store(
+    store: &GraphStore,
+    stream_id: &str,
+    active_writer_root: &str,
+) -> Result<(), Error> {
+    if let Ok(info) = store.stream_info(stream_id) {
+        if let Some(rid) = info.root_id {
+            let owner_b64 = graph_store::encode_b64(&rid);
+            if owner_b64 != active_writer_root {
+                return Err(p2p_err(format!(
+                    "write blocked: stream '{stream_id}' is owned by '{owner_b64}', active persona is '{active_writer_root}'"
+                )));
+            }
+        } else if !store
+            .persona_has_stream(active_writer_root, stream_id)
+            .map_err(db::store_err)?
+        {
+            return Err(p2p_err(format!(
+                "write blocked: stream '{stream_id}' is not owned by active persona '{active_writer_root}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_writer_root_for_stream(stream_id: &str) -> Result<(), Error> {
+    let Some(active_w) = current_scoped_writer_root() else {
+        return Ok(());
+    };
+    let Ok(db_path) = db::resolve_db_path() else {
+        return Ok(());
+    };
+    let shared = db::open_shared_store(&db_path)?;
+    let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+    check_writer_root_on_store(&store, stream_id, &active_w)
+}
+
 const RELAY_RENDEZVOUS_KEY: &[u8] = b"/subverse/relay/v2";
 const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
 const MAX_GET_PEERS_SAMPLE: usize = 16;
@@ -4399,10 +4459,12 @@ impl StreamIn {
             return types::Sometime::Now(Err(p2p_err("cannot put an Error value into a stream")));
         }
 
+        let writer_guard = current_scoped_writer_root();
+        let scoped_persona = db::current_scoped_persona_root();
+
         // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
         if !axiom::is_truthy(&item) {
-            self.closed.store(true, Ordering::Release);
-            self.unsealed_count.store(0, Ordering::Release);
+            let this = self.clone();
             let stream_id = self.stream_id.clone();
             let peer = self.peer.clone();
             let wlock = self.writer_lock.clone();
@@ -4413,6 +4475,21 @@ impl StreamIn {
                         .store
                         .lock()
                         .map_err(|_| p2p_err("store lock poisoned"))?;
+                    if let Some(ref w) = writer_guard {
+                        check_writer_root_on_store(&store, &stream_id, w)?;
+                    }
+                    if let Some(ref p) = scoped_persona {
+                        if !store
+                            .persona_has_stream(p, &stream_id)
+                            .map_err(db::store_err)?
+                        {
+                            return Err(p2p_err(format!(
+                                "stream-put: stream '{stream_id}' is not accessible to active persona"
+                            )));
+                        }
+                    }
+                    this.closed.store(true, Ordering::Release);
+                    this.unsealed_count.store(0, Ordering::Release);
                     db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
                 };
                 if let Some(head) = head_opt {
@@ -4434,6 +4511,19 @@ impl StreamIn {
                     .store
                     .lock()
                     .map_err(|_| p2p_err("store lock poisoned"))?;
+                if let Some(ref w) = writer_guard {
+                    check_writer_root_on_store(&store, &stream_id, w)?;
+                }
+                if let Some(ref p) = scoped_persona {
+                    if !store
+                        .persona_has_stream(p, &stream_id)
+                        .map_err(db::store_err)?
+                    {
+                        return Err(p2p_err(format!(
+                            "stream-put: stream '{stream_id}' is not accessible to active persona"
+                        )));
+                    }
+                }
                 let is_first = store
                     .stream_info(&stream_id)
                     .map(|inf| inf.next_seq == 0)
@@ -4554,14 +4644,26 @@ fn ensure_stream_from_spec(
     peer: &Arc<PeerHandle>,
     spec_item: Item,
 ) -> Result<StreamWatchSpec, Error> {
+    let scoped_persona = db::current_scoped_persona_root();
+
     // Shorthand: existing `StreamIn`, bare string `stream_id`, or 32-byte ID already registered in SQLite.
     if let Item::StreamIn(s) = spec_item {
-        let info = peer
+        let store = peer
             .store
             .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
-            .stream_info(&s.stream_id)
-            .map_err(db::store_err)?;
+            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let info = store.stream_info(&s.stream_id).map_err(db::store_err)?;
+        if let Some(ref p) = scoped_persona {
+            if !store
+                .persona_has_stream(p, &info.stream_id)
+                .map_err(db::store_err)?
+            {
+                return Err(p2p_err(format!(
+                    "stream '{}' is not accessible to active persona",
+                    info.stream_id
+                )));
+            }
+        }
         return Ok(StreamWatchSpec {
             stream_id: info.stream_id,
             share: false,
@@ -4574,12 +4676,22 @@ fn ensure_stream_from_spec(
             .try_into()
             .map_err(|_| p2p_err("stream id bytes must be 32 bytes"))?;
         let sid = super::structural_query::encode_b64_nopad(&arr);
-        let info = peer
+        let store = peer
             .store
             .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
-            .stream_info(&sid)
-            .map_err(db::store_err)?;
+            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let info = store.stream_info(&sid).map_err(db::store_err)?;
+        if let Some(ref p) = scoped_persona {
+            if !store
+                .persona_has_stream(p, &info.stream_id)
+                .map_err(db::store_err)?
+            {
+                return Err(p2p_err(format!(
+                    "stream '{}' is not accessible to active persona",
+                    info.stream_id
+                )));
+            }
+        }
         return Ok(StreamWatchSpec {
             stream_id: info.stream_id,
             share: false,
@@ -4588,12 +4700,22 @@ fn ensure_stream_from_spec(
         });
     }
     if let Item::String(s) = spec_item {
-        let info = peer
+        let store = peer
             .store
             .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
-            .stream_info(&s)
-            .map_err(db::store_err)?;
+            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let info = store.stream_info(&s).map_err(db::store_err)?;
+        if let Some(ref p) = scoped_persona {
+            if !store
+                .persona_has_stream(p, &info.stream_id)
+                .map_err(db::store_err)?
+            {
+                return Err(p2p_err(format!(
+                    "stream '{}' is not accessible to active persona",
+                    info.stream_id
+                )));
+            }
+        }
         return Ok(StreamWatchSpec {
             stream_id: info.stream_id,
             share: false,
@@ -4706,6 +4828,59 @@ fn ensure_stream_from_spec(
             .store
             .lock()
             .map_err(|_| p2p_err("store lock poisoned"))?;
+        if let Some(ref p) = scoped_persona {
+            let already_granted = store
+                .persona_has_stream(p, &stream_id)
+                .map_err(db::store_err)?;
+            if !already_granted {
+                if let Ok(existing) = store.stream_info(&stream_id) {
+                    if let Some(pk) = key_opt {
+                        if pk != existing.pubkey {
+                            return Err(p2p_err(format!(
+                                "stream '{stream_id}' pubkey/script-hash mismatch"
+                            )));
+                        }
+                    } else if !existing.encrypted {
+                        return Err(p2p_err(format!(
+                            "stream '{stream_id}' requires [pubkey] or [script-hash] capability"
+                        )));
+                    }
+                    let kr = store
+                        .get_keyring(&stream_id)
+                        .map_err(db::store_err)?
+                        .unwrap_or_default();
+                    if let Some(ref sec) = secret_opt {
+                        let (derived_sid, _) = derive_stream_capability(sec);
+                        if derived_sid != stream_id {
+                            return Err(p2p_err(format!(
+                                "stream '{stream_id}' [secret] does not match [id]"
+                            )));
+                        }
+                        if let Some(ref stored_sec) = kr.stream_secret {
+                            if !constant_time_eq_32(sec, stored_sec) {
+                                return Err(p2p_err(format!(
+                                    "stream '{stream_id}' capability secret mismatch"
+                                )));
+                            }
+                        }
+                    }
+                    if existing.encrypted {
+                        let provided_k = explicit_key.as_ref().ok_or_else(|| {
+                            p2p_err(format!(
+                                "encrypted stream '{stream_id}' requires [key] or [secret]"
+                            ))
+                        })?;
+                        if let Some(ref stored_k) = kr.stream_key {
+                            if !constant_time_eq_32(provided_k, stored_k) {
+                                return Err(p2p_err(format!(
+                                    "encrypted stream '{stream_id}' capability key mismatch"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let kind = explicit_kind.as_deref().unwrap_or_else(|| {
             if encrypted && explicit_key.is_none() {
                 "opaque"
@@ -4732,6 +4907,11 @@ fn ensure_stream_from_spec(
                     db::notify_local_stream(&peer.db_path, &stream_id);
                 }
             }
+        }
+        if let Some(ref p) = scoped_persona {
+            store
+                .grant_persona_stream(p, &stream_id)
+                .map_err(db::store_err)?;
         }
     }
 
@@ -5031,6 +5211,8 @@ pub fn stream_open(
         Ok(p) => p,
         Err(e) => return types::Sometime::Now(Err(e)),
     };
+    let scoped_persona = db::current_scoped_persona_root();
+    let writer_guard = current_scoped_writer_root();
 
     types::Sometime::Future(Box::pin(async move {
         // Case 1: Resume existing stream by bare string ID
@@ -5043,6 +5225,19 @@ pub fn stream_open(
                     .store
                     .lock()
                     .map_err(|_| p2p_err("store lock poisoned"))?;
+                if let Some(ref w) = writer_guard {
+                    check_writer_root_on_store(&store, &stream_id, w)?;
+                }
+                if let Some(ref p) = scoped_persona {
+                    if !store
+                        .persona_has_stream(p, &stream_id)
+                        .map_err(db::store_err)?
+                    {
+                        return Err(p2p_err(format!(
+                            "stream-open: stream '{stream_id}' is not accessible to active persona"
+                        )));
+                    }
+                }
                 let kr = store
                     .get_keyring(&stream_id)
                     .map_err(db::store_err)?
@@ -5194,6 +5389,15 @@ pub fn stream_open(
             }
         };
 
+        if let (Some(ref w), Some(ref rid)) = (&writer_guard, &opts.root_id) {
+            let requested = graph_store::encode_b64(rid);
+            if requested != *w {
+                return Err(p2p_err(format!(
+                    "write blocked: requested root-id '{requested}' does not match active persona '{w}'"
+                )));
+            }
+        }
+
         // Check if `[id "..."]` or derived `[secret ...]` refers to an already-existing local stream (resume OR in-place signer rotation!)
         let resume_id_opt = opts
             .explicit_id
@@ -5215,6 +5419,53 @@ pub fn stream_open(
                         .store
                         .lock()
                         .map_err(|_| p2p_err("store lock poisoned"))?;
+                    if let Some(ref w) = writer_guard {
+                        check_writer_root_on_store(&store, existing_id, w)?;
+                    }
+                    if let Some(ref p) = scoped_persona {
+                        if !store
+                            .persona_has_stream(p, existing_id)
+                            .map_err(db::store_err)?
+                        {
+                            let existing = store.stream_info(existing_id).map_err(db::store_err)?;
+                            let kr_check = store
+                                .get_keyring(existing_id)
+                                .map_err(db::store_err)?
+                                .unwrap_or_default();
+                            if let Some(ref stored_sec) = kr_check.stream_secret {
+                                let provided_sec = opts.secret_opt.as_ref().ok_or_else(|| {
+                                    p2p_err(format!(
+                                        "stream-open: encrypted stream '{existing_id}' requires matching [secret]"
+                                    ))
+                                })?;
+                                if !constant_time_eq_32(provided_sec, stored_sec) {
+                                    return Err(p2p_err(format!(
+                                        "stream-open: stream '{existing_id}' secret capability mismatch"
+                                    )));
+                                }
+                            } else if existing.encrypted {
+                                return Err(p2p_err(format!(
+                                    "stream-open: stream '{existing_id}' is not accessible to active persona"
+                                )));
+                            } else {
+                                let matched_pk = opts
+                                    .script_hash
+                                    .is_some_and(|sh| sh == existing.pubkey)
+                                    || opts.explicit_sk.is_some_and(|sk| {
+                                        SigningKey::from_bytes(&sk).verifying_key().to_bytes()
+                                            == existing.pubkey
+                                    });
+                                if !matched_pk {
+                                    return Err(p2p_err(format!(
+                                        "stream-open: unencrypted stream '{existing_id}' requires matching key/script-hash"
+                                    )));
+                                }
+                            }
+                            store
+                                .grant_persona_stream(p, existing_id)
+                                .map_err(db::store_err)?;
+                        }
+                    }
                     // Allow seamless in-place signer rotation (e.g. device_1 revoked -> device_2 takes over!)
                     if opts.lock_edn.is_some() || opts.signer_edn.is_some() {
                         store
@@ -5300,6 +5551,20 @@ pub fn stream_open(
             store
                 .put_script_keyring(&stream_id, Some(&lock_edn), Some(&signer_edn))
                 .map_err(db::store_err)?;
+            if let Some(ref p) = scoped_persona {
+                store
+                    .grant_persona_stream(p, &stream_id)
+                    .map_err(db::store_err)?;
+            }
+            if let Some(ref w) = writer_guard {
+                store
+                    .grant_persona_stream(w, &stream_id)
+                    .map_err(db::store_err)?;
+            } else if let Some(ref rid) = opts.root_id {
+                store
+                    .grant_persona_stream(&graph_store::encode_b64(rid), &stream_id)
+                    .map_err(db::store_err)?;
+            }
         } else {
             let sk_bytes = opts
                 .explicit_sk
@@ -5329,6 +5594,20 @@ pub fn stream_open(
                     if opts.encrypted { Some(&secret) } else { None },
                 )
                 .map_err(db::store_err)?;
+            if let Some(ref p) = scoped_persona {
+                store
+                    .grant_persona_stream(p, &stream_id)
+                    .map_err(db::store_err)?;
+            }
+            if let Some(ref w) = writer_guard {
+                store
+                    .grant_persona_stream(w, &stream_id)
+                    .map_err(db::store_err)?;
+            } else if let Some(ref rid) = opts.root_id {
+                store
+                    .grant_persona_stream(&graph_store::encode_b64(rid), &stream_id)
+                    .map_err(db::store_err)?;
+            }
         }
 
         let initial_meta = opts.metadata;
@@ -5378,6 +5657,7 @@ pub fn stream_open(
 /// `stream-info`: `( stream_pipe_or_id_str -- info_assoc )`
 /// Returns the stream's metadata & local capability fields (`id`, `pubkey`, `key`, `secret`, `tree-size`, `next-seq`).
 pub fn stream_info(target: Item) -> axiom::ItemResult {
+    let scoped_persona = db::current_scoped_persona_root();
     match target {
         Item::StreamIn(s) => {
             let store = s
@@ -5385,6 +5665,17 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
                 .store
                 .lock()
                 .map_err(|_| p2p_err("store lock poisoned"))?;
+            if let Some(ref p) = scoped_persona {
+                if !store
+                    .persona_has_stream(p, &s.stream_id)
+                    .map_err(db::store_err)?
+                {
+                    return Err(p2p_err(format!(
+                        "stream-info: stream '{}' is not accessible to active persona",
+                        s.stream_id
+                    )));
+                }
+            }
             build_stream_info_assoc(&store, &s.stream_id)
         }
         other => {
@@ -5392,6 +5683,16 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
             let db_path = db::resolve_db_path()?;
             let shared = db::open_shared_store(&db_path)?;
             let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+            if let Some(ref p) = scoped_persona {
+                if !store
+                    .persona_has_stream(p, &stream_id)
+                    .map_err(db::store_err)?
+                {
+                    return Err(p2p_err(format!(
+                        "stream-info: stream '{stream_id}' is not accessible to active persona"
+                    )));
+                }
+            }
             build_stream_info_assoc(&store, &stream_id)
         }
     }
@@ -6051,6 +6352,8 @@ pub fn root_create(
     peer_item: Item,
     root_item: Item,
 ) -> types::Sometime<'static, axiom::ItemResult> {
+    let scoped_persona = db::current_scoped_persona_root();
+    let writer_guard = current_scoped_writer_root();
     #[allow(clippy::type_complexity)]
     let parsed = (|| -> Result<
         (
@@ -6167,6 +6470,13 @@ pub fn root_create(
         };
 
         let stream_id = graph_store::encode_b64(&script_hash);
+        if let Some(ref w) = writer_guard {
+            if stream_id != *w {
+                return Err(p2p_err(format!(
+                    "write blocked: cannot create root '{stream_id}' while acting as '{w}'"
+                )));
+            }
+        }
         Ok((peer, stream_id, script_hash, lock_edn, signer_edn, preimages))
     })();
 
@@ -6199,6 +6509,14 @@ pub fn root_create(
             store
                 .put_script_keyring(&stream_id, Some(&lock_edn), Some(&signer_edn))
                 .map_err(db::store_err)?;
+            store
+                .grant_persona_stream(&stream_id, &stream_id)
+                .map_err(db::store_err)?;
+            if let Some(ref p) = scoped_persona {
+                store
+                    .grant_persona_stream(p, &stream_id)
+                    .map_err(db::store_err)?;
+            }
             db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
         };
         peer.share_stream(stream_id.clone(), true).await?;
@@ -7382,6 +7700,338 @@ mod p2p_mesh_tests {
 
             let _ = peer_stop(client).into_future().await;
             let _ = peer_stop(relay).into_future().await;
+        });
+    }
+
+    #[test]
+    fn persona_root_scoping_anti_confused_deputy_and_writer_guard() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "kcats_persona_scope_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db_path = tmp_dir.join("test.db");
+
+            let listen: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()].into_iter().collect();
+            let peer_cfg = assoc::Association::derive_iter([
+                (fit!("listen"), listen.fit()),
+                (fit!("relay-server"), "never".to_string().fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+            ])
+            .fit();
+            let peer = db::with_scoped_db_path(
+                db_path.clone(),
+                peer_start(peer_cfg).into_future(),
+            )
+            .await
+            .expect("peer_start");
+
+            let root_a_bytes = [0x11u8; 32];
+            let root_b_bytes = [0x22u8; 32];
+            let persona_a = graph_store::encode_b64(&root_a_bytes);
+            let persona_b = graph_store::encode_b64(&root_b_bytes);
+
+            let sec_a = [0xAAu8; 32];
+            let open_opts_a = assoc::Association::derive_iter([
+                (fit!("secret"), sec_a.to_vec().fit()),
+                (fit!("root-id"), root_a_bytes.to_vec().fit()),
+                (fit!("encrypted"), true.fit()),
+                (fit!("share"), false.fit()),
+            ])
+            .fit();
+            let pipe_a = db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(
+                    Some(persona_a.clone()),
+                    with_scoped_writer_root(
+                        Some(persona_a.clone()),
+                        stream_open(peer.clone(), open_opts_a).into_future(),
+                    ),
+                ),
+            )
+            .await
+            .expect("stream_open persona A");
+            let Item::StreamIn(ref pipe_a_in) = pipe_a else {
+                panic!("expected StreamIn for A");
+            };
+            let sid_a = pipe_a_in.stream_id.clone();
+
+            let sec_b = [0xBBu8; 32];
+            let open_opts_b = assoc::Association::derive_iter([
+                (fit!("secret"), sec_b.to_vec().fit()),
+                (fit!("root-id"), root_b_bytes.to_vec().fit()),
+                (fit!("encrypted"), true.fit()),
+                (fit!("share"), false.fit()),
+            ])
+            .fit();
+            let pipe_b = db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(
+                    Some(persona_b.clone()),
+                    with_scoped_writer_root(
+                        Some(persona_b.clone()),
+                        stream_open(peer.clone(), open_opts_b).into_future(),
+                    ),
+                ),
+            )
+            .await
+            .expect("stream_open persona B");
+            let Item::StreamIn(ref pipe_b_in) = pipe_b else {
+                panic!("expected StreamIn for B");
+            };
+            let sid_b = pipe_b_in.stream_id.clone();
+
+            // Write Persona A secret node and Persona B node into their own streams
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(
+                    Some(persona_a.clone()),
+                    with_scoped_writer_root(Some(persona_a.clone()), async {
+                        let note_a = assoc::Association::derive_iter([
+                            (fit!("type"), fit!("Secret")),
+                            (fit!("id"), fit!("secret_a_1")),
+                            (fit!("name"), fit!("AlphaSecretName")),
+                        ])
+                        .fit();
+                        db::graph_node(sid_a.clone().fit(), note_a).expect("graph_node A");
+                    }),
+                ),
+            )
+            .await;
+
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(
+                    Some(persona_b.clone()),
+                    with_scoped_writer_root(Some(persona_b.clone()), async {
+                        let note_b = assoc::Association::derive_iter([
+                            (fit!("type"), fit!("PublicNote")),
+                            (fit!("id"), fit!("note_b_1")),
+                            (fit!("name"), fit!("BetaNoteName")),
+                        ])
+                        .fit();
+                        db::graph_node(sid_b.clone().fit(), note_b).expect("graph_node B");
+                    }),
+                ),
+            )
+            .await;
+
+            // 1) Scoping checks: under Persona B, graph-query, cypher, graph-fts, and graph-activate
+            // must NOT return Persona A's node, whereas None (unscoped) sees both.
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(Some(persona_b.clone()), async {
+                    let cy = db::cypher(
+                        "MATCH (n:Secret) RETURN n.id AS id".to_string().fit(),
+                        coll::List::new().fit(),
+                    )
+                    .expect("cypher scoped B");
+                    assert!(
+                        !axiom::is_truthy(&cy),
+                        "Persona B cypher must not see Persona A Secret node: {cy:?}"
+                    );
+
+                    let q_pattern = crate::serialize::parse("[[n? Secret]]".to_string())
+                        .unwrap()
+                        .pop_front()
+                        .unwrap();
+                    let q_ret = crate::serialize::parse("[n?.id]".to_string())
+                        .unwrap()
+                        .pop_front()
+                        .unwrap();
+                    let gq = db::graph_query(q_pattern.clone(), q_ret.clone())
+                        .expect("graph_query B");
+                    assert!(
+                        !axiom::is_truthy(&gq),
+                        "graph-query must hide secret_a_1 under Persona B: {gq:?}"
+                    );
+
+                    let gw = db::graph_watch_at(&db_path, q_pattern, q_ret, true)
+                        .expect("graph_watch_at B");
+                    // Trigger a new Secret commit in Persona A's stream while B is watching
+                    {
+                        let peer_h = lookup_peer_handle(&peer).unwrap();
+                        let mut st = peer_h.store.lock().unwrap();
+                        let _ = st.append_node_upsert(
+                            &sid_a,
+                            "secret_a_2",
+                            "Secret",
+                            "AlphaSecretTwo",
+                            &serde_json::json!({}),
+                            db::now_unix(),
+                        );
+                    }
+                    db::notify_local_stream(&db_path, &sid_a);
+                    let gw_recv = tokio::time::timeout(
+                        Duration::from_millis(180),
+                        gw.receiver.recv_async(),
+                    )
+                    .await;
+                    assert!(
+                        gw_recv.is_err(),
+                        "graph_watch under Persona B must not receive Persona A's Secret node: {gw_recv:?}"
+                    );
+
+                    let fts = db::graph_fts("AlphaSecretName".to_string().fit(), Item::Int(10))
+                        .expect("fts B");
+                    let Item::List(fts_list) = fts else {
+                        panic!("expected list from graph_fts");
+                    };
+                    assert!(fts_list.is_empty(), "graph-fts must hide AlphaSecretName from B");
+
+                    let act = db::graph_activate(
+                        vec!["secret_a_1".to_string().fit()]
+                            .into_iter()
+                            .collect::<coll::List>()
+                            .fit(),
+                        Item::Int(2),
+                    )
+                    .expect("activate B");
+                    let Item::List(act_list) = act else {
+                        panic!("expected list from graph_activate");
+                    };
+                    assert!(act_list.is_empty(), "graph-activate must not see secret_a_1 from B");
+                }),
+            )
+            .await;
+
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(None, async {
+                    let cy = db::cypher(
+                        "MATCH (n:Secret) RETURN n.id AS id".to_string().fit(),
+                        coll::List::new().fit(),
+                    )
+                    .expect("cypher unscoped");
+                    let Item::List(l) = cy else {
+                        panic!("expected list");
+                    };
+                    assert_eq!(l.len(), 2, "unscoped query must see Secret nodes");
+                }),
+            )
+            .await;
+
+            // 2) Anti-confused-deputy: Persona B cannot access Persona A's stream via bare id,
+            // bare stream-info, or wrong key, without corrupting Persona A's keyring.
+            let info_a_orig = db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(Some(persona_a.clone()), async {
+                    stream_info(sid_a.clone().fit()).expect("stream_info A")
+                }),
+            )
+            .await;
+            let orig_entries = assoc::Associative::try_derive(info_a_orig).unwrap();
+            let key_a_item = orig_entries.get(&fit!("key")).expect("stream A key");
+            let pk_a_item = orig_entries.get(&fit!("pubkey")).expect("stream A pubkey");
+
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(Some(persona_b.clone()), async {
+                    assert!(
+                        stream_info(sid_a.clone().fit()).is_err(),
+                        "stream_info with bare sid_a under Persona B must fail"
+                    );
+                    assert!(
+                        stream_follow(peer.clone(), sid_a.clone().fit()).into_future().await.is_err(),
+                        "stream_follow with bare sid_a under Persona B must fail"
+                    );
+                    let bad_spec = assoc::Association::derive_iter([
+                        (fit!("id"), sid_a.clone().fit()),
+                        (fit!("pubkey"), pk_a_item.clone()),
+                        (fit!("key"), [0x99u8; 32].to_vec().fit()),
+                        (fit!("share"), false.fit()),
+                    ])
+                    .fit();
+                    assert!(
+                        stream_follow(peer.clone(), bad_spec).into_future().await.is_err(),
+                        "stream_follow with wrong [key] must fail"
+                    );
+                }),
+            )
+            .await;
+
+            // Persona A's original key must still match in DB!
+            let info_a_after = db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(Some(persona_a.clone()), async {
+                    stream_info(sid_a.clone().fit()).expect("stream_info A after failed attack")
+                }),
+            )
+            .await;
+            let after_entries = assoc::Associative::try_derive(info_a_after).unwrap();
+            assert_eq!(after_entries.get(&fit!("key")), Some(key_a_item.clone()));
+
+            // Passing valid [pubkey] + [key] grants Persona B capability to follow stream A.
+            let good_spec = assoc::Association::derive_iter([
+                (fit!("id"), sid_a.clone().fit()),
+                (fit!("pubkey"), pk_a_item),
+                (fit!("key"), key_a_item),
+                (fit!("share"), false.fit()),
+            ])
+            .fit();
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(Some(persona_b.clone()), async {
+                    stream_follow(peer.clone(), good_spec)
+                        .into_future()
+                        .await
+                        .expect("stream_follow with valid [key] must succeed");
+                    let info_b = stream_info(sid_a.clone().fit())
+                        .expect("stream_info succeeds after capability grant");
+                    assert!(axiom::is_truthy(&info_b));
+                }),
+            )
+            .await;
+
+            // 3) Writer guard: Persona B cannot put/close or open Persona A's stream.
+            db::with_scoped_db_path(
+                db_path.clone(),
+                db::with_scoped_persona_root(
+                    Some(persona_b.clone()),
+                    with_scoped_writer_root(Some(persona_b.clone()), async {
+                        assert!(
+                            pipe_a_in
+                                .put("forbidden payload".to_string().fit())
+                                .into_future()
+                                .await
+                                .is_err(),
+                            "TASK_WRITER_ROOT = persona B must block StreamIn::put on persona A's stream"
+                        );
+                        assert!(
+                            pipe_a_in
+                                .put(coll::List::new().fit())
+                                .into_future()
+                                .await
+                                .is_err(),
+                            "TASK_WRITER_ROOT = persona B must block closing persona A's stream"
+                        );
+                        assert!(
+                            stream_open(peer.clone(), sid_a.clone().fit())
+                                .into_future()
+                                .await
+                                .is_err(),
+                            "TASK_WRITER_ROOT = persona B must block stream_open on persona A's stream"
+                        );
+                        pipe_b_in
+                            .put("allowed payload".to_string().fit())
+                            .into_future()
+                            .await
+                            .expect("writer guard must allow Persona B's own stream");
+                    }),
+                ),
+            )
+            .await;
+
+            let _ = peer_stop(peer).into_future().await;
+            let _ = std::fs::remove_dir_all(&tmp_dir);
         });
     }
 }

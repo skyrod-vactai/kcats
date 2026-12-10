@@ -67,13 +67,26 @@ impl TaskPipe {
         let sender_bg = Arc::clone(&sender_slot);
         #[cfg(feature = "database")]
         let inherited_db = super::db::current_scoped_db_path();
+        #[cfg(feature = "database")]
+        let inherited_persona = super::db::current_scoped_persona_root();
+        #[cfg(feature = "database")]
+        let inherited_writer = super::p2p::current_scoped_writer_root();
 
         let join = tokio::spawn(async move {
             #[cfg(feature = "database")]
-            let finished = if let Some(db_p) = inherited_db {
-                super::db::with_scoped_db_path(db_p, eval(inner)).await
-            } else {
-                eval(inner).await
+            let finished = {
+                let fut = async move {
+                    if let Some(db_p) = inherited_db {
+                        super::db::with_scoped_db_path(db_p, eval(inner)).await
+                    } else {
+                        eval(inner).await
+                    }
+                };
+                super::db::with_scoped_persona_root(
+                    inherited_persona,
+                    super::p2p::with_scoped_writer_root(inherited_writer, fut),
+                )
+                .await
             };
             #[cfg(not(feature = "database"))]
             let finished = eval(inner).await;

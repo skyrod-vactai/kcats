@@ -49,12 +49,27 @@ tokio::task_local! {
     pub static TASK_DB_PATH: PathBuf;
 }
 
+tokio::task_local! {
+    pub static TASK_PERSONA_ROOT: Option<String>;
+}
+
 pub fn current_scoped_db_path() -> Option<PathBuf> {
     TASK_DB_PATH.try_with(|p| p.clone()).ok()
 }
 
 pub async fn with_scoped_db_path<F: std::future::Future>(path: PathBuf, fut: F) -> F::Output {
     TASK_DB_PATH.scope(path, fut).await
+}
+
+pub fn current_scoped_persona_root() -> Option<String> {
+    TASK_PERSONA_ROOT.try_with(|p| p.clone()).ok().flatten()
+}
+
+pub async fn with_scoped_persona_root<F: std::future::Future>(
+    persona_root: Option<String>,
+    fut: F,
+) -> F::Output {
+    TASK_PERSONA_ROOT.scope(persona_root, fut).await
 }
 
 static HEAD_VERIFIER_INIT: Once = Once::new();
@@ -814,6 +829,7 @@ fn build_compile_config(scope_spec: &Option<super::structural_query::TrustScopeS
             extra_trusted_streams: s.extra_trusted_streams.clone(),
             max_hops: s.max_hops,
         }),
+        persona_root: current_scoped_persona_root(),
         ..CompileConfig::default()
     }
 }
@@ -841,6 +857,7 @@ pub fn graph_watch_at(
 
     let compiled_feeder = compiled.clone();
     let store_feeder = Arc::clone(&shared_store);
+    let scoped_persona = current_scoped_persona_root();
     let single_alias = if unwrap_single && compiled.return_aliases.len() == 1 {
         Some(compiled.return_aliases[0].clone())
     } else {
@@ -868,7 +885,8 @@ pub fn graph_watch_at(
                                 } else {
                                     compiled_feeder.cypher.clone()
                                 };
-                                let cfg = build_compile_config(&compiled_feeder.trust_scope);
+                                let mut cfg = build_compile_config(&compiled_feeder.trust_scope);
+                                cfg.persona_root = scoped_persona.clone();
                                 match gs_execute_cypher(
                                     store.connection(),
                                     &query_str,
@@ -1033,15 +1051,12 @@ pub fn cypher(q_item: Item, params_item: Item) -> axiom::ItemResult {
     let params_map: HashMap<String, Value> = item_to_json_object(params_item)?
         .into_iter()
         .collect();
+    let scoped_persona = current_scoped_persona_root();
 
     let res = with_store(|store| {
-        gs_execute_cypher(
-            store.connection(),
-            &query,
-            &params_map,
-            CompileConfig::default(),
-        )
-        .map_err(store_err)
+        let mut cfg = CompileConfig::default();
+        cfg.persona_root = scoped_persona.clone();
+        gs_execute_cypher(store.connection(), &query, &params_map, cfg).map_err(store_err)
     })?;
 
     let mut out = coll::List::new();
@@ -1058,8 +1073,17 @@ pub fn cypher_write(stream_item: Item, q_item: Item, params_item: Item) -> axiom
     let params_map: HashMap<String, Value> = item_to_json_object(params_item)?
         .into_iter()
         .collect();
+    let scoped_persona = current_scoped_persona_root();
+    super::p2p::check_writer_root_for_stream(&stream_id)?;
 
     let res = with_store(|store| {
+        if let Some(ref p) = scoped_persona {
+            if !store.persona_has_stream(p, &stream_id).map_err(store_err)? {
+                return Err(db_err(format!(
+                    "cypher-write: stream '{stream_id}' is not accessible to active persona"
+                )));
+            }
+        }
         store
             .execute_cypher_write(&stream_id, &query, &params_map, now_unix())
             .map_err(store_err)
@@ -1079,7 +1103,12 @@ pub fn cypher_write(stream_item: Item, q_item: Item, params_item: Item) -> axiom
 pub fn graph_fts(q_item: Item, limit_item: Item) -> axiom::ItemResult {
     let query: String = q_item.try_fit()?;
     let limit: i64 = limit_item.try_fit()?;
-    let ids = with_store(|store| store.fts_search(&query).map_err(store_err))?;
+    let scoped_persona = current_scoped_persona_root();
+    let ids = with_store(|store| {
+        store
+            .fts_search_scoped(&query, scoped_persona.as_deref())
+            .map_err(store_err)
+    })?;
 
     let mut out = coll::List::new();
     for id in ids.into_iter().take(limit.max(0) as usize) {
@@ -1098,8 +1127,10 @@ pub fn graph_activate(anchors_item: Item, depth_item: Item) -> axiom::ItemResult
         anchors.push(s);
     }
 
+    let scoped_persona = current_scoped_persona_root();
     let cfg = ActivationConfig {
         max_depth: max_depth.max(1) as usize,
+        persona_root: scoped_persona,
         ..ActivationConfig::default()
     };
     let nodes = with_store(|store| {
@@ -1117,11 +1148,28 @@ pub fn graph_stream(stream_item: Item, pk_item: Item, enc_item: Item) -> axiom::
         .try_into()
         .map_err(|_| db_err("stream pubkey must be 32 bytes"))?;
     let encrypted = is_truthy(&enc_item);
+    let scoped_persona = current_scoped_persona_root();
+    super::p2p::check_writer_root_for_stream(&stream_id)?;
 
     let id = with_store(|store| {
-        store
+        if scoped_persona.is_some() {
+            if let Ok(existing) = store.stream_info(&stream_id) {
+                if existing.pubkey != pk {
+                    return Err(db_err(format!(
+                        "graph-stream: pubkey mismatch for stream '{stream_id}'"
+                    )));
+                }
+            }
+        }
+        let sid_row = store
             .ensure_stream(&stream_id, &pk, "stream", encrypted)
-            .map_err(store_err)
+            .map_err(store_err)?;
+        if let Some(ref p) = scoped_persona {
+            store
+                .grant_persona_stream(p, &stream_id)
+                .map_err(store_err)?;
+        }
+        Ok(sid_row)
     })?;
     Ok(Item::Int(id))
 }
@@ -1166,6 +1214,8 @@ fn derive_node_id(node_type: &str, name: &str) -> Result<String, Error> {
 ///   properties directly (an explicit `properties` sub-association is also accepted and merged).
 pub fn graph_node(stream_item: Item, node_item: Item) -> axiom::ItemResult {
     let stream_id: String = stream_item.try_fit()?;
+    let scoped_persona = current_scoped_persona_root();
+    super::p2p::check_writer_root_for_stream(&stream_id)?;
     let a = assoc::Associative::try_derive(node_item)?;
     let node_type = assoc_get_str(&a, "type")?.unwrap_or_else(|| "Concept".to_string());
     let name = assoc_get_str(&a, "name")?.unwrap_or_default();
@@ -1187,6 +1237,13 @@ pub fn graph_node(stream_item: Item, node_item: Item) -> axiom::ItemResult {
     let props_val = Value::Object(props_map);
 
     with_store(|store| {
+        if let Some(ref p) = scoped_persona {
+            if !store.persona_has_stream(p, &stream_id).map_err(store_err)? {
+                return Err(db_err(format!(
+                    "graph-node: stream '{stream_id}' is not accessible to active persona"
+                )));
+            }
+        }
         store
             .append_node_upsert(&stream_id, &node_id, &node_type, &name, &props_val, now_unix())
             .map_err(store_err)
@@ -1204,6 +1261,8 @@ pub fn graph_node(stream_item: Item, node_item: Item) -> axiom::ItemResult {
 /// stored directly as edge properties (an explicit `properties` sub-association is also accepted).
 pub fn graph_edge(stream_item: Item, edge_item: Item) -> axiom::ItemResult {
     let stream_id: String = stream_item.try_fit()?;
+    let scoped_persona = current_scoped_persona_root();
+    super::p2p::check_writer_root_for_stream(&stream_id)?;
     let a = assoc::Associative::try_derive(edge_item)?;
     let src = match assoc_get_str(&a, "source")? {
         Some(s) => s,
@@ -1235,6 +1294,13 @@ pub fn graph_edge(stream_item: Item, edge_item: Item) -> axiom::ItemResult {
     let props_val = Value::Object(props_map);
 
     let (seq, assigned_id) = with_store(|store| {
+        if let Some(ref p) = scoped_persona {
+            if !store.persona_has_stream(p, &stream_id).map_err(store_err)? {
+                return Err(db_err(format!(
+                    "graph-edge: stream '{stream_id}' is not accessible to active persona"
+                )));
+            }
+        }
         store
             .append_edge_upsert(
                 &stream_id,
@@ -1261,7 +1327,16 @@ pub fn graph_edge(stream_item: Item, edge_item: Item) -> axiom::ItemResult {
 pub fn graph_tombstone(stream_item: Item, node_id_item: Item) -> axiom::ItemResult {
     let stream_id: String = stream_item.try_fit()?;
     let node_id: String = node_id_item.try_fit()?;
+    let scoped_persona = current_scoped_persona_root();
+    super::p2p::check_writer_root_for_stream(&stream_id)?;
     let seq = with_store(|store| {
+        if let Some(ref p) = scoped_persona {
+            if !store.persona_has_stream(p, &stream_id).map_err(store_err)? {
+                return Err(db_err(format!(
+                    "graph-tombstone: stream '{stream_id}' is not accessible to active persona"
+                )));
+            }
+        }
         store
             .append_node_tombstone(&stream_id, &node_id, now_unix())
             .map_err(store_err)
