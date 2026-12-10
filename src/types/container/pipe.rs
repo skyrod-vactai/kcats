@@ -13,6 +13,8 @@ pub mod channel;
 #[cfg(feature = "database")]
 pub mod db;
 #[cfg(feature = "database")]
+pub mod materialize;
+#[cfg(feature = "database")]
 pub mod p2p;
 
 pub mod structural_query;

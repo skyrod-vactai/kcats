@@ -509,7 +509,7 @@ pub fn notify_local_stream(path: &Path, stream_id: &str) {
     }
 }
 
-fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
+pub(crate) fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
     let path = resolve_db_path()?;
     let shared = open_shared_store(&path)?;
     let mut guard = shared
@@ -595,7 +595,7 @@ fn item_to_json_object(item: Item) -> Result<Map<String, Value>, Error> {
     Ok(map)
 }
 
-fn key_item_to_string(k: &assoc::KeyItem) -> Result<String, Error> {
+pub(crate) fn key_item_to_string(k: &assoc::KeyItem) -> Result<String, Error> {
     match k {
         assoc::KeyItem::String(s) => Ok(s.to_string()),
         assoc::KeyItem::Word(w) => Ok(w.data.to_string()),
@@ -731,7 +731,7 @@ fn extract_signing_key(key_item: Item) -> Result<ed25519_dalek_v2_key::SigningKe
     Ok(ed25519_dalek_v2_key::SigningKey::from_bytes(&arr))
 }
 
-fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
+pub(crate) fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
     let k = assoc::KeyItem::try_derive(key)?;
     match a.get(&k) {
         Some(v) => {

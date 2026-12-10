@@ -685,6 +685,24 @@ lazy_static! {
         entries.push(("graph-node", Box::leak(Box::new(f_stack2(db::graph_node)))));
         entries.push(("graph-edge", Box::leak(Box::new(f_stack2(db::graph_edge)))));
         entries.push(("graph-tombstone", Box::leak(Box::new(f_stack2(db::graph_tombstone)))));
+        entries.push((
+            "graph-view-ensure",
+            Box::leak(Box::new(f_stack2(
+                crate::types::container::pipe::materialize::graph_view_ensure,
+            ))),
+        ));
+        entries.push((
+            "graph-view-apply",
+            Box::leak(Box::new(f_stack3(
+                crate::types::container::pipe::materialize::graph_view_apply,
+            ))),
+        ));
+        entries.push((
+            "graph-view-step",
+            Box::leak(Box::new(f_async2_push(
+                crate::types::container::pipe::materialize::graph_view_step,
+            ))),
+        ));
         entries.push(("stream-seal", Box::leak(Box::new(f_stack3(db::stream_seal)))));
         entries.push(("stream-chunk", Box::leak(Box::new(f_stack3(db::stream_chunk)))));
         entries.push(("stream-ingest", Box::leak(Box::new(f_stack3(db::stream_ingest)))));
@@ -1642,7 +1660,7 @@ fn string(i: Item) -> Result<String, Error> {
     }
 }
 
-fn get_error(env: &Environment) -> Option<Error> {
+pub(crate) fn get_error(env: &Environment) -> Option<Error> {
     env.tos().and_then(|i| match i {
         Item::Error(e) => Some(e.clone()),
         _ => None,
