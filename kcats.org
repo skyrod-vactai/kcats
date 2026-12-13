@@ -14699,6 +14699,9 @@ Implement the =handoff= type
       check_writer_root_on_store(&store, stream_id, &active_w)
   }
 
+  const SUBVERSE_KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/subverse/kad/1.0.0");
+  const SUBVERSE_STREAM_PROTOCOL: StreamProtocol = StreamProtocol::new("/subverse/stream/1.0.0");
+  const SUBVERSE_ID_PROTOCOL: &str = "/subverse/id/1.0.0";
   const RELAY_RENDEZVOUS_KEY: &[u8] = b"/subverse/relay/v2";
   const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
   const MAX_GET_PEERS_SAMPLE: usize = 16;
@@ -15267,6 +15270,39 @@ Implement the =handoff= type
       relay::Behaviour::new(peer_id, rcfg)
   }
 
+  fn peer_key_path(db_path: &Path) -> Option<PathBuf> {
+      let s = db_path.to_string_lossy();
+      if s.is_empty() || s == ":memory:" || s.starts_with('{') {
+          return None;
+      }
+      Some(PathBuf::from(format!("{s}.peer_key")))
+  }
+
+  fn load_or_create_peer_keypair(db_path: &Path) -> identity::Keypair {
+      if let Some(path) = peer_key_path(db_path) {
+          if let Ok(bytes) = std::fs::read(&path) {
+              if let Ok(kp) = identity::Keypair::from_protobuf_encoding(&bytes) {
+                  return kp;
+              }
+          }
+          let kp = identity::Keypair::generate_ed25519();
+          if let Ok(encoded) = kp.to_protobuf_encoding() {
+              if let Some(parent) = path.parent() {
+                  let _ = std::fs::create_dir_all(parent);
+              }
+              if std::fs::write(&path, encoded).is_ok() {
+                  #[cfg(unix)]
+                  {
+                      use std::os::unix::fs::PermissionsExt;
+                      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                  }
+              }
+          }
+          return kp;
+      }
+      identity::Keypair::generate_ed25519()
+  }
+
   fn peer_cache_path(db_path: &Path) -> Option<PathBuf> {
       let s = db_path.to_string_lossy();
       if s.is_empty() || s == ":memory:" || s.starts_with('{') {
@@ -15289,7 +15325,10 @@ Implement the =handoff= type
       let Some(path) = peer_cache_path(db_path) else {
           return;
       };
-      let mut entries: Vec<(&PeerId, &PeerBookEntry)> = book.iter().collect();
+      let mut entries: Vec<(&PeerId, &PeerBookEntry)> = book
+          .iter()
+          .filter(|(_, e)| e.fail_count < 4)
+          .collect();
       entries.sort_by(|a, b| b.1.last_seen.cmp(&a.1.last_seen));
       let persisted: Vec<PersistedPeerEntry> = entries
           .into_iter()
@@ -15342,12 +15381,17 @@ Implement the =handoff= type
 
       let mut changed = false;
       if book.len() >= MAX_PEER_BOOK_ENTRIES && !book.contains_key(&peer_id) {
-          if let Some(oldest) = book
+          let victim = book
               .iter()
               .filter(|(_, e)| !e.is_relay)
-              .min_by_key(|(_, e)| e.last_seen)
+              .min_by_key(|(_, e)| (std::cmp::Reverse(e.fail_count), e.last_seen))
               .map(|(p, _)| *p)
-          {
+              .or_else(|| {
+                  book.iter()
+                      .min_by_key(|(_, e)| (std::cmp::Reverse(e.fail_count), e.last_seen))
+                      .map(|(p, _)| *p)
+              });
+          if let Some(oldest) = victim {
               book.remove(&oldest);
               changed = true;
           }
@@ -16030,7 +16074,7 @@ Implement the =handoff= type
           if self.cmd_tx.send(PeerCommand::GetStatus(tx)).is_ok() {
               if let Ok((_, addrs)) = rx.await {
                   if let Ok(mut g) = self.listen_addrs.lock() {
-                      ,*g = addrs.clone();
+                      *g = addrs.clone();
                   }
                   return addrs;
               }
@@ -16462,7 +16506,11 @@ Implement the =handoff= type
               .map_err(|e| p2p_err(format!("failed to load schemas: {e}")))?;
       }
 
-      let id_keys = identity::Keypair::generate_ed25519();
+      let id_keys = if cfg.ephemeral {
+          identity::Keypair::generate_ed25519()
+      } else {
+          load_or_create_peer_keypair(&db_path)
+      };
       let local_peer_id = id_keys.public().to_peer_id();
       let enable_mdns = cfg.enable_mdns;
       let relay_server_mode = cfg.relay_server_mode;
@@ -16501,6 +16549,7 @@ Implement the =handoff= type
           .with_behaviour(|key, relay_client| {
               let peer_id = key.public().to_peer_id();
               let mut kad_cfg = kad::Config::default();
+              kad_cfg.set_protocol_names(vec![SUBVERSE_KAD_PROTOCOL]);
               kad_cfg.set_query_timeout(Duration::from_secs(15));
               let mut kad = kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), kad_cfg);
               kad.set_mode(Some(if initial_kad_server {
@@ -16555,7 +16604,7 @@ Implement the =handoff= type
 
               let stream_rr = request_response::cbor::Behaviour::new(
                   [(
-                      StreamProtocol::new("/subverse/stream/1.0.0"),
+                      SUBVERSE_STREAM_PROTOCOL,
                       ProtocolSupport::Full,
                   )],
                   request_response::Config::default()
@@ -16568,7 +16617,7 @@ Implement the =handoff= type
                   dcutr: dcutr::Behaviour::new(peer_id),
                   autonat: Toggle::from(autonat_opt),
                   identify: identify::Behaviour::new(
-                      identify::Config::new("/subverse/id/1.0.0".to_string(), key.public())
+                      identify::Config::new(SUBVERSE_ID_PROTOCOL.to_string(), key.public())
                           .with_interval(Duration::from_secs(15 * 60)),
                   ),
                   ping: ping::Behaviour::new(
@@ -17873,16 +17922,30 @@ Implement the =handoff= type
                               if !matches!(error, DialError::DialPeerConditionFalse(_))
                                   && !swarm.is_connected(&pid)
                               {
-                                  let remove_dead = if let Some(e) = peer_book.get_mut(&pid) {
+                                  let wrong_peer_id = matches!(error, DialError::WrongPeerId { .. });
+                                  let is_active_hub = relay_hubs.contains_key(&pid);
+                                  let remove_dead = if wrong_peer_id {
+                                      true
+                                  } else if let Some(e) = peer_book.get_mut(&pid) {
                                       e.fail_count = e.fail_count.saturating_add(1);
                                       e.last_dial_attempt = Some(tokio::time::Instant::now());
-                                      !e.is_relay && e.fail_count >= 6
+                                      if e.is_relay {
+                                          !is_active_hub && e.fail_count >= 8
+                                      } else {
+                                          e.fail_count >= 6
+                                      }
                                   } else {
                                       false
                                   };
                                   if remove_dead {
-                                      peer_book.remove(&pid);
-                                      peer_book_dirty = true;
+                                      if peer_book.remove(&pid).is_some() {
+                                          peer_book_dirty = true;
+                                      }
+                                      let _ = swarm.behaviour_mut().kad.remove_peer(&pid);
+                                      kad_addrs.remove(&pid);
+                                      if wrong_peer_id {
+                                          relay_hubs.remove(&pid);
+                                      }
                                   }
                               }
                           }
@@ -17971,7 +18034,7 @@ Implement the =handoff= type
                               let count = swarm.connected_peers().count();
                               peer_count_tx.send_if_modified(|v| {
                                   if *v != count {
-                                      ,*v = count;
+                                      *v = count;
                                       true
                                   } else {
                                       false
@@ -18088,7 +18151,7 @@ Implement the =handoff= type
                               let count = swarm.connected_peers().count();
                               peer_count_tx.send_if_modified(|v| {
                                   if *v != count {
-                                      ,*v = count;
+                                      *v = count;
                                       true
                                   } else {
                                       false
@@ -18103,6 +18166,20 @@ Implement the =handoff= type
                               }
                           }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
+                              let is_subverse_peer = info.protocol_version == SUBVERSE_ID_PROTOCOL
+                                  || info.protocols.iter().any(|p| {
+                                      p.as_ref() == SUBVERSE_STREAM_PROTOCOL.as_ref()
+                                          || p.as_ref() == SUBVERSE_KAD_PROTOCOL.as_ref()
+                                  });
+                              if !is_subverse_peer {
+                                  if peer_book.remove(&peer_id).is_some() {
+                                      peer_book_dirty = true;
+                                  }
+                                  let _ = swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                                  kad_addrs.remove(&peer_id);
+                                  let _ = swarm.disconnect_peer_id(peer_id);
+                                  continue;
+                              }
                               let now = tokio::time::Instant::now();
                               let supports_relay_hop = info
                                   .protocols
@@ -19019,7 +19096,7 @@ Implement the =handoff= type
               .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
           if let Some(ref m) = fetched {
               if let Ok(mut guard) = self.metadata.lock() {
-                  ,*guard = Some(m.clone());
+                  *guard = Some(m.clone());
               }
           }
           fetched
@@ -19140,7 +19217,7 @@ Implement the =handoff= type
               if was_first {
                   if let Ok(mut mg) = this.metadata.lock() {
                       if mg.is_none() {
-                          ,*mg = Some(item);
+                          *mg = Some(item);
                       }
                   }
               }
@@ -22615,6 +22692,59 @@ Implement the =handoff= type
               let _ = peer_stop(peer).into_future().await;
               let _ = std::fs::remove_dir_all(&tmp_dir);
           });
+      }
+
+      #[test]
+      fn persistent_peer_keypair_and_stale_relay_eviction() {
+          let tmp_dir = std::env::temp_dir()
+              .join(format!("kcats_p2p_key_evict_{}", uuid::Uuid::new_v4()));
+          std::fs::create_dir_all(&tmp_dir).unwrap();
+          let db_path = tmp_dir.join("node.db");
+
+          // 1. Non-ephemeral nodes persist and reload the exact same PeerId across restarts.
+          let kp1 = load_or_create_peer_keypair(&db_path);
+          let kp2 = load_or_create_peer_keypair(&db_path);
+          assert_eq!(
+              kp1.public().to_peer_id(),
+              kp2.public().to_peer_id(),
+              "persisted peer keypair should yield stable PeerId across restarts"
+          );
+
+          // 2. save_persisted_peer_book skips entries with fail_count >= 4.
+          let rt = tokio::runtime::Runtime::new().unwrap();
+          rt.block_on(async {
+              let now = tokio::time::Instant::now();
+              let mut book: HashMap<PeerId, PeerBookEntry> = HashMap::new();
+              let good_pid = identity::Keypair::generate_ed25519().public().to_peer_id();
+              let bad_pid = identity::Keypair::generate_ed25519().public().to_peer_id();
+              let addr: Multiaddr = "/ip6/2804:14c:87d0:51b5::100/tcp/41017".parse().unwrap();
+              upsert_peer_book(&mut book, good_pid, [addr.clone()], Some(true), now, false, false);
+              upsert_peer_book(&mut book, bad_pid, [addr.clone()], Some(true), now, false, false);
+              book.get_mut(&bad_pid).unwrap().fail_count = 4;
+
+              save_persisted_peer_book(&db_path, &book);
+              let loaded = load_persisted_peer_book(&db_path);
+              assert_eq!(loaded.len(), 1);
+              assert_eq!(loaded[0].peer_id, good_pid.to_string());
+
+              // 3. When book is full of relay entries, upsert_peer_book still evicts the worst relay.
+              book.clear();
+              let worst_pid = identity::Keypair::generate_ed25519().public().to_peer_id();
+              upsert_peer_book(&mut book, worst_pid, [addr.clone()], Some(true), now, false, false);
+              book.get_mut(&worst_pid).unwrap().fail_count = 7;
+              for _ in 1..MAX_PEER_BOOK_ENTRIES {
+                  let p = identity::Keypair::generate_ed25519().public().to_peer_id();
+                  upsert_peer_book(&mut book, p, [addr.clone()], Some(true), now, false, false);
+              }
+              assert_eq!(book.len(), MAX_PEER_BOOK_ENTRIES);
+              let fresh_pid = identity::Keypair::generate_ed25519().public().to_peer_id();
+              upsert_peer_book(&mut book, fresh_pid, [addr], Some(true), now, false, false);
+              assert_eq!(book.len(), MAX_PEER_BOOK_ENTRIES);
+              assert!(!book.contains_key(&worst_pid), "failing relay must be evicted when book is full");
+              assert!(book.contains_key(&fresh_pid));
+          });
+
+          let _ = std::fs::remove_dir_all(&tmp_dir);
       }
   }
 #+end_src
