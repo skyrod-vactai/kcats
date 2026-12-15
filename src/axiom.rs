@@ -1487,7 +1487,7 @@ pub fn eval_step(env: &mut Environment) -> StepResult {
                     };
                     if let Some(dfn) = definition {
                         if let Some(spec) = &dfn.spec {
-                            if let Err(e) = env.check_input_spec(&spec.0) {
+                            if let Err(e) = env.check_input_spec_in_ns(&spec.0, &dfn.namespace) {
                                 env.push_err(e);
                                 return StepResult::Done;
                             }

@@ -123,6 +123,8 @@ pub type Char = char;
 // Some static values for commonly used words
 lazy_static! {
     pub static ref S_ASSOC: Word = fit!("association");
+    pub static ref S_ASSOCIATIVE: Word = fit!("associative");
+    pub static ref S_BOOLEAN: Word = fit!("boolean");
     pub static ref S_BYTES: Word = fit!("bytes");
     pub static ref S_CHAR: Word = fit!("character");
     pub static ref S_DICTIONARY: Word = fit!("dictionary");
@@ -138,6 +140,7 @@ lazy_static! {
     pub static ref S_PIPE: Word = fit!("pipe");
     pub static ref S_PROGRAM: Word = fit!("program");
     pub static ref S_RECEPTACLE: Word = fit!("receptacle");
+    pub static ref S_SET: Word = fit!("set");
     pub static ref S_SIZED: Word = fit!("sized");
     pub static ref S_STRING: Word = fit!("string");
     pub static ref S_WORD: Word = fit!("word");

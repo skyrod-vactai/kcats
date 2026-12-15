@@ -1783,7 +1783,13 @@ pub fn identity_status(id_item: Item) -> axiom::ItemResult {
         Item::String(s) => graph_store::decode_digest_32(s.as_str()).map_err(store_err)?,
         other => {
             let a = assoc::Associative::try_derive(other)?;
-            if let Some(rid_v) = a.get(&fit!("root-id")) {
+            if let Some(addr_v) = a
+                .get(&fit!("address"))
+                .or_else(|| a.get(&fit!("root_address")))
+            {
+                let s = String::try_derive(addr_v)?;
+                graph_store::decode_digest_32(s.trim()).map_err(store_err)?
+            } else if let Some(rid_v) = a.get(&fit!("root-id")) {
                 let b: Bytes = rid_v.try_fit()?;
                 b.try_into()
                     .map_err(|_| db_err("root_id must be 32 bytes"))?
@@ -1813,7 +1819,7 @@ pub fn identity_status(id_item: Item) -> axiom::ItemResult {
                     .map_err(|_| db_err("pubkey must be 32 bytes"))?
             } else {
                 return Err(db_err(
-                    "identity-status assoc requires [root-id], [script-hash], [public], or [pubkey]",
+                    "identity-status assoc requires [address], [root-id], [script-hash], [public], or [pubkey]",
                 ));
             }
         }

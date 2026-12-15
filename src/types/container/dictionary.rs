@@ -9,6 +9,7 @@ use crate::types::container::associative::Convert;
 use crate::types::container::{self as coll, Count, Mutey};
 use crate::types::{self, Bytes, Error, Item, Word, WordData};
 use crate::{fit, list};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use core::fmt;
 use internment::Intern;
 use std::collections::HashMap;
@@ -34,11 +35,23 @@ pub struct Entry {
 impl Eq for Entry {}
 // TODO: move specs to their own module
 /// An element of a [Spec], either an input or an output. Holds the
-/// type and optional name of the input/output.
+/// primary type, optional union alternatives (`[[T1 T2 ...] name]`), and optional name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecElement {
     pub elemtype: types::Word,
+    pub union_types: Vec<types::Word>,
     pub name: Option<types::Word>,
+}
+
+impl SpecElement {
+    /// Returns all allowed type words for this slot (`union_types` if multi-type, else `[elemtype]`).
+    pub fn allowed_types(&self) -> &[types::Word] {
+        if self.union_types.is_empty() {
+            std::slice::from_ref(&self.elemtype)
+        } else {
+            &self.union_types
+        }
+    }
 }
 
 pub type StackSpec = Vec<SpecElement>;
@@ -53,6 +66,7 @@ impl TryDerive<Item> for SpecElement {
         match i {
             Item::Word(w) => Ok(SpecElement {
                 elemtype: w,
+                union_types: Vec::new(),
                 name: None,
             }),
             i => {
@@ -60,12 +74,33 @@ impl TryDerive<Item> for SpecElement {
                 if s.len() != 2 {
                     Err(Error::list_count(2))
                 } else {
-                    let t = types::Word::try_derive(s.front().unwrap().clone())?;
+                    let first = s.front().unwrap().clone();
                     let n = types::Word::try_derive(s.get(1).unwrap().clone())?;
-                    Ok(SpecElement {
-                        elemtype: t,
-                        name: Some(n),
-                    })
+                    if matches!(first, Item::List(_) | Item::Program(_)) {
+                        let ts = coll::List::try_derive(first)?;
+                        if ts.is_empty() {
+                            return Err(Error::list_count(1));
+                        }
+                        let words: Vec<types::Word> = ts
+                            .iter()
+                            .cloned()
+                            .map(types::Word::try_derive)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let elemtype = words[0];
+                        let union_types = if words.len() > 1 { words } else { Vec::new() };
+                        Ok(SpecElement {
+                            elemtype,
+                            union_types,
+                            name: Some(n),
+                        })
+                    } else {
+                        let t = types::Word::try_derive(first)?;
+                        Ok(SpecElement {
+                            elemtype: t,
+                            union_types: Vec::new(),
+                            name: Some(n),
+                        })
+                    }
                 }
             }
         }
@@ -103,7 +138,13 @@ impl TryDerive<Item> for Spec {
 
 impl Derive<SpecElement> for Item {
     fn derive(se: SpecElement) -> Item {
-        if se.name.is_some() {
+        if se.union_types.len() > 1 {
+            let union_list = Item::List(Box::new(
+                se.union_types.into_iter().map(|w| w.fit()).collect(),
+            ));
+            let name_item = se.name.unwrap_or(se.elemtype).fit();
+            crate::types::Item::List(Box::new(vec![union_list, name_item].into()))
+        } else if se.name.is_some() {
             crate::types::Item::List(Box::new(
                 vec![se.elemtype.fit(), se.name.unwrap().fit()].into(),
             ))
@@ -200,18 +241,170 @@ impl TryDerive<Item> for Namespace {
 /// Holds [Word]s and their definitions.
 pub type Words = coll::Arc<HashMap<Word, Entry>>;
 
+/// Pluggable $O(1)$ type oracle attached to a `Dictionary` so host runtimes (e.g. Subverse
+/// schemas) can validate non-core domain `[spec]` types without pulling database or schema
+/// dependencies into base `kcats`.
+pub trait TypeOracle: Send + Sync {
+    /// Runtime $O(1)$ check for non-core spec type `expected` declared in `def_module_ns`.
+    fn check_custom_type(
+        &self,
+        item: &Item,
+        expected: &types::Word,
+        def_module_ns: &Namespace,
+    ) -> bool;
+
+    /// Static subtyping distance (`0` = exact domain type, `1` = composed supertype,
+    /// `2` = association, `3` = sized/dispenser/receptacle, `4` = item, `None` = mismatch).
+    fn subtyping_distance(
+        &self,
+        actual: &types::Word,
+        expected: &types::Word,
+        actual_ns: &Namespace,
+        expected_ns: &Namespace,
+    ) -> Option<u8> {
+        let _ = (actual, expected, actual_ns, expected_ns);
+        None
+    }
+}
+
+/// Returns `true` when `w` is one of `kcats`'s unqualified built-in `[spec]` types.
+pub fn is_core_spec_type(w: &types::Word) -> bool {
+    w.namespace.is_none()
+        && matches!(
+            w.data.as_str(),
+            "item"
+                | "dispenser"
+                | "receptacle"
+                | "integer"
+                | "float"
+                | "number"
+                | "character"
+                | "bytes"
+                | "ordered"
+                | "string"
+                | "word"
+                | "boolean"
+                | "pipe"
+                | "list"
+                | "program"
+                | "set"
+                | "association"
+                | "associative"
+                | "error"
+                | "dictionary"
+                | "sized"
+                | "environment"
+        )
+}
+
+fn item_type_val_parts(item: &Item) -> Option<(Option<Namespace>, String)> {
+    match item {
+        Item::Word(w) => Some((w.namespace, w.data.to_string())),
+        Item::String(s) if !s.trim().is_empty() => Some((None, (**s).clone())),
+        _ => None,
+    }
+}
+
+fn schema_str_matches_ns(schema: &str, expected_ns: &Namespace) -> bool {
+    let trimmed = schema.trim();
+    if trimmed.as_bytes() == expected_ns.as_slice() {
+        return true;
+    }
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .is_ok_and(|bytes| bytes.as_slice() == expected_ns.as_slice())
+}
+
+/// Standalone $O(1)$ fallback check for non-core `[spec]` type words when no `TypeOracle` is
+/// attached: matches associative items whose `[type]` equals `expected` (and checks namespace /
+/// `_schema` if `expected` carries a module namespace).
+pub fn default_structural_custom_type_check(item: &Item, expected: &types::Word) -> bool {
+    let mut type_info: Option<(Option<Namespace>, String)> = None;
+    let mut explicit_schema: Option<String> = None;
+
+    match item {
+        Item::Assoc(a) => {
+            if let Some(tv) = a
+                .get(&assoc::KeyItem::Word(fit!("type")))
+                .or_else(|| a.get(&assoc::KeyItem::String("type".to_string())))
+            {
+                type_info = item_type_val_parts(tv);
+            }
+            if let Some(Item::String(s)) = a
+                .get(&assoc::KeyItem::Word(fit!("_schema")))
+                .or_else(|| a.get(&assoc::KeyItem::String("_schema".to_string())))
+            {
+                explicit_schema = Some((**s).clone());
+            }
+        }
+        Item::List(l) if !l.is_empty() && l.len() <= 64 => {
+            let Some(Item::List(first_pair)) = l.front() else {
+                return false;
+            };
+            if first_pair.len() != 2
+                || !matches!(first_pair.front(), Some(Item::Word(_) | Item::String(_)))
+            {
+                return false;
+            }
+            for el in l.iter() {
+                let Item::List(pair) = el else {
+                    return false;
+                };
+                if pair.len() != 2 {
+                    return false;
+                }
+                let k_str = match pair.front() {
+                    Some(Item::Word(w)) => w.data.as_str(),
+                    Some(Item::String(s)) => s.as_str(),
+                    _ => return false,
+                };
+                if k_str == "type" {
+                    type_info = pair.get(1).and_then(item_type_val_parts);
+                } else if k_str == "_schema" {
+                    if let Some(Item::String(s)) = pair.get(1) {
+                        explicit_schema = Some((**s).clone());
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+
+    let Some((type_ns_opt, type_name)) = type_info else {
+        return false;
+    };
+    if type_name != expected.data.as_str() {
+        return false;
+    }
+    if let Some(exp_ns) = expected.namespace {
+        let ns_match = type_ns_opt == Some(exp_ns);
+        let schema_match = explicit_schema
+            .as_deref()
+            .is_some_and(|s| schema_str_matches_ns(s, &exp_ns));
+        return ns_match || schema_match;
+    }
+    true
+}
+
 /// One of the main components of an
 /// [crate::types::container::environment::Environment]. Provides
 /// definitions of words and list of modules, which decides which
 /// definition of the same word to use (based on which module it comes
 /// from). The lingo field is a cache of which words are selected.
-#[derive(Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Dictionary {
-
     pub words: Words,
     pub lingo: Words,
     pub modules: Vec<Namespace>,
+    pub type_oracle: Option<Arc<dyn TypeOracle>>,
+}
+
+impl PartialEq for Dictionary {
+    fn eq(&self, other: &Self) -> bool {
+        self.words == other.words
+            && self.lingo == other.lingo
+            && self.modules == other.modules
+    }
 }
 
 pub static CORE_NAMESPACES: OnceLock<HashMap<&'static str, Namespace>> = OnceLock::new();
@@ -349,8 +542,13 @@ impl Dictionary {
             }
         }
 
-        fn group_by_namespace(words: &Words) -> HashMap<Namespace, Vec<(types::Word, Entry)>> {
+        self.rebuild_lingo();
+    }
 
+    /// Rebuilds the pre-resolved `lingo` lookup table from `words` and `modules` without
+    /// recompiling every derived chunk in `words`.
+    pub fn rebuild_lingo(&mut self) {
+        fn group_by_namespace(words: &Words) -> HashMap<Namespace, Vec<(types::Word, Entry)>> {
             let mut grouped: HashMap<Namespace, Vec<(types::Word, Entry)>> = HashMap::new();
 
             for (k, v) in words.iter() {
@@ -371,12 +569,10 @@ impl Dictionary {
             grouped
         }
         let by_ns = group_by_namespace(&self.words);
-        //println!("by namespace: {:?}", by_ns);
         let mut cache = Words::fresh();
         let mcache = cache.mutate();
 
         for module in self.modules.iter() {
-            //println!("Adding {:?} to cache", module);
             mcache.extend(by_ns.get(module).cloned().unwrap_or_default())
         }
 
@@ -632,6 +828,9 @@ impl coll::Join<Dictionary> for Dictionary {
     fn join(mut self, other: Self) -> Result<Self::Output, Self::Error> {
         self.words = self.words.join(other.words)?;
         self.modules.extend(other.modules);
+        if other.type_oracle.is_some() {
+            self.type_oracle = other.type_oracle;
+        }
         self.resolve();
         Ok(self)
     }
@@ -853,6 +1052,7 @@ impl TryDerive<Box<dyn Iterator<Item = Item>>> for Dictionary {
             words,
             modules,
             lingo: Default::default(),
+            type_oracle: None,
         };
         dict.resolve();
         Ok(dict)

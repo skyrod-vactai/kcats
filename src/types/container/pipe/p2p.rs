@@ -1387,6 +1387,77 @@ fn dispatch_blob_batches(
     }
 }
 
+const DHT_BACKOFF_SCHEDULE: &[Duration] = &[
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(20 * 60),
+    Duration::from_secs(60 * 60),
+];
+
+fn dht_backoff_delay(step: u8) -> Duration {
+    let idx = (step as usize).min(DHT_BACKOFF_SCHEDULE.len() - 1);
+    DHT_BACKOFF_SCHEDULE[idx]
+}
+
+fn schedule_stream_dht_and_peers(
+    stream_id: &str,
+    st: &mut TrackedStream,
+    connected: &[PeerId],
+    unsynced: &[PeerId],
+    inflight_heads: &HashMap<OutboundRequestId, (PeerId, String)>,
+    local_tree_size: u64,
+    now: tokio::time::Instant,
+    low_power_idle: bool,
+    queries_to_send: &mut Vec<(PeerId, String, u64)>,
+    dht_queries: &mut Vec<(String, [u8; 32])>,
+    next_dht_wait: &mut Option<Duration>,
+) {
+    let skip_dht = low_power_idle && st.last_dht_query.is_some();
+    let any_inflight = inflight_heads.values().any(|(_, s)| s == stream_id);
+    let waiting_direct = st.last_dht_query.is_none()
+        && (!unsynced.is_empty() || any_inflight)
+        && st
+            .watch_started_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+    if waiting_direct {
+        let rem = Duration::from_millis(500)
+            .saturating_sub(now.duration_since(st.watch_started_at.unwrap()));
+        *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
+    } else if !skip_dht {
+        match st.last_dht_query {
+            None => {
+                st.last_dht_query = Some(now);
+                st.dht_backoff_step = 0;
+                dht_queries.push((stream_id.to_string(), derive_dht_key(stream_id)));
+                let wait = dht_backoff_delay(0);
+                *next_dht_wait = Some(next_dht_wait.map_or(wait, |cur| cur.min(wait)));
+            }
+            Some(last_t) => {
+                let interval = dht_backoff_delay(st.dht_backoff_step);
+                let elapsed = now.duration_since(last_t);
+                if elapsed >= interval {
+                    st.last_dht_query = Some(now);
+                    st.dht_backoff_step =
+                        (st.dht_backoff_step + 1).min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
+                    st.synced_peers.clear();
+                    for &pid in connected {
+                        if !unsynced.contains(&pid) {
+                            queries_to_send.push((pid, stream_id.to_string(), local_tree_size));
+                        }
+                    }
+                    dht_queries.push((stream_id.to_string(), derive_dht_key(stream_id)));
+                    let next_int = dht_backoff_delay(st.dht_backoff_step);
+                    *next_dht_wait = Some(next_dht_wait.map_or(next_int, |cur| cur.min(next_int)));
+                } else {
+                    let rem = interval.saturating_sub(elapsed);
+                    *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct TrackedStream {
     shared: bool,
@@ -1398,7 +1469,8 @@ struct TrackedStream {
     has_local_head: bool,
     has_missing_chunks: bool,
     last_dht_query: Option<tokio::time::Instant>,
-    dht_backoff: Duration,
+    dht_backoff_step: u8,
+    watch_started_at: Option<tokio::time::Instant>,
     peer_chunks: HashMap<PeerId, HashSet<u64>>,
     inflight_chunks: HashMap<OutboundRequestId, (String, Vec<u64>)>,
     inflight_indices: HashSet<u64>,
@@ -2325,7 +2397,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
 
                     let mut has_missing_chunks_any = false;
                     let mut has_unsynced_connected = false;
-                    let mut has_fast_dht_retry = false;
+                    let mut next_dht_wait: Option<Duration> = None;
                     let mut fast_relay_wait: Option<Duration> = None;
 
                     if connected.is_empty() {
@@ -2567,7 +2639,13 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         let mut chunk_batches: Vec<(PeerId, String, Vec<u64>)> = Vec::new();
 
                         for (stream_id, st) in tracked.iter_mut() {
-                            if st.shared && st.provide_dht && !st.providing_started {
+                            if !connected.is_empty()
+                                && st.shared
+                                && st.provide_dht
+                                && st.has_local_head
+                                && !st.has_missing_chunks
+                                && !st.providing_started
+                            {
                                 let dht_key = RecordKey::new(&derive_dht_key(stream_id));
                                 if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                     st.providing_started = true;
@@ -2598,28 +2676,24 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 } else {
                                     0
                                 };
-                                for pid in unsynced {
+                                for &pid in &unsynced {
                                     queries_to_send.push((pid, stream_id.clone(), local_tree_size));
                                 }
 
-                                if !st.has_local_head {
-                                    let skip_dht = low_power_idle && st.last_dht_query.is_some();
-                                    if !skip_dht {
-                                        let min_interval = st.dht_backoff.max(Duration::from_secs(2));
-                                        let dht_due = st
-                                            .last_dht_query
-                                            .is_none_or(|t| now.duration_since(t) >= min_interval);
-                                        if dht_due {
-                                            st.last_dht_query = Some(now);
-                                            st.dht_backoff =
-                                                (min_interval * 2).min(Duration::from_secs(600));
-                                            dht_queries
-                                                .push((stream_id.clone(), derive_dht_key(stream_id)));
-                                        }
-                                        if st.dht_backoff < Duration::from_secs(30) {
-                                            has_fast_dht_retry = true;
-                                        }
-                                    }
+                                if !st.has_local_head && !connected.is_empty() {
+                                    schedule_stream_dht_and_peers(
+                                        stream_id,
+                                        st,
+                                        &connected,
+                                        &unsynced,
+                                        &inflight_heads,
+                                        0,
+                                        now,
+                                        low_power_idle,
+                                        &mut queries_to_send,
+                                        &mut dht_queries,
+                                        &mut next_dht_wait,
+                                    );
                                 }
                                 continue;
                             }
@@ -2636,38 +2710,15 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             };
                             st.has_local_head = local_tree_size > 0;
                             st.has_missing_chunks = !missing.is_empty();
-                            if st.has_missing_chunks {
-                                has_missing_chunks_any = true;
-                            }
 
-                            if local_tree_size == 0 || !missing.is_empty() {
-                                let min_interval = if !missing.is_empty() {
-                                    Duration::from_secs(2)
-                                } else {
-                                    st.dht_backoff.max(Duration::from_secs(2))
-                                };
-                                let dht_due = st
-                                    .last_dht_query
-                                    .is_none_or(|t| now.duration_since(t) >= min_interval);
-                                if dht_due {
-                                    st.last_dht_query = Some(now);
-                                    if missing.is_empty() {
-                                        st.dht_backoff =
-                                            (min_interval * 2).min(Duration::from_secs(600));
-                                    } else {
-                                        st.dht_backoff = Duration::from_secs(2);
-                                    }
-                                    dht_queries.push((stream_id.clone(), derive_dht_key(stream_id)));
-                                }
-                                for pid in unsynced {
-                                    queries_to_send.push((pid, stream_id.clone(), local_tree_size));
-                                }
-                            }
-
+                            let mut any_connected_provider = !st.inflight_chunks.is_empty();
                             if !missing.is_empty() {
                                 for (&pid, have_set) in &st.peer_chunks {
                                     if !connected.contains(&pid) {
                                         continue;
+                                    }
+                                    if missing.iter().any(|idx| have_set.contains(idx)) {
+                                        any_connected_provider = true;
                                     }
                                     let batch: Vec<u64> = missing
                                         .iter()
@@ -2683,6 +2734,32 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         }
                                         chunk_batches.push((pid, stream_id.clone(), batch));
                                     }
+                                }
+                            }
+                            if st.has_missing_chunks && any_connected_provider {
+                                has_missing_chunks_any = true;
+                            }
+
+                            if local_tree_size == 0 || !missing.is_empty() {
+                                for &pid in &unsynced {
+                                    queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                                }
+                                if (local_tree_size == 0 || !any_connected_provider)
+                                    && !connected.is_empty()
+                                {
+                                    schedule_stream_dht_and_peers(
+                                        stream_id,
+                                        st,
+                                        &connected,
+                                        &unsynced,
+                                        &inflight_heads,
+                                        local_tree_size,
+                                        now,
+                                        low_power_idle,
+                                        &mut queries_to_send,
+                                        &mut dht_queries,
+                                        &mut next_dht_wait,
+                                    );
                                 }
                             }
                         }
@@ -2833,7 +2910,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                         has_missing_chunks_any,
                         has_unsynced_connected,
                         false,
-                        has_fast_dht_retry,
+                        false,
                         connected.is_empty(),
                         net_snap.online,
                         !relay_hubs.is_empty()
@@ -2841,10 +2918,15 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             || !peer_book.is_empty(),
                         low_power_relay_backoff_secs,
                     );
-                    let next_delay = match fast_relay_wait {
+                    let mut next_delay = match fast_relay_wait {
                         Some(d) => base_delay.min(d.max(Duration::from_millis(100))),
                         None => base_delay,
                     };
+                    if !low_power_idle {
+                        if let Some(d) = next_dht_wait {
+                            next_delay = next_delay.min(d.max(Duration::from_millis(100)));
+                        }
+                    }
                     maint_sleep.as_mut().reset(now + next_delay);
                 }
                 cmd_opt = cmd_rx.recv() => {
@@ -3113,11 +3195,28 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             }
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
+                            let (local_tree_size, has_missing) = store_actor
+                                .lock()
+                                .ok()
+                                .map(|g| {
+                                    let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                    let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                    (ts, miss)
+                                })
+                                .unwrap_or((0, false));
+                            let has_peers = swarm.connected_peers().next().is_some();
                             let subs_to_push = {
                                 let st = tracked.entry(stream_id.clone()).or_default();
                                 st.shared = true;
                                 st.provide_dht = provide_dht;
-                                if provide_dht {
+                                st.has_local_head = local_tree_size > 0;
+                                st.has_missing_chunks = has_missing;
+                                if provide_dht
+                                    && has_peers
+                                    && st.has_local_head
+                                    && !st.has_missing_chunks
+                                    && !st.providing_started
+                                {
                                     let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                                     if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                         st.providing_started = true;
@@ -3161,24 +3260,30 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 .unwrap_or((0, false));
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                            let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
+                            let now = tokio::time::Instant::now();
                             let st = tracked.entry(stream_id.clone()).or_default();
                             st.want_sync = true;
                             st.has_local_head = local_tree_size > 0;
                             st.has_missing_chunks = has_missing;
-                            st.dht_backoff = Duration::from_secs(2);
+                            if was_watching {
+                                st.synced_peers.clear();
+                            }
+                            st.watch_started_at = Some(now);
+                            st.dht_backoff_step = 0;
+                            st.last_dht_query = None;
                             if share {
                                 st.shared = true;
                                 st.provide_dht = true;
                             }
-                            if st.provide_dht && swarm.behaviour_mut().kad.start_providing(dht_key.clone()).is_ok() {
+                            if !connected.is_empty()
+                                && st.provide_dht
+                                && st.has_local_head
+                                && !st.has_missing_chunks
+                                && !st.providing_started
+                                && swarm.behaviour_mut().kad.start_providing(dht_key).is_ok()
+                            {
                                 st.providing_started = true;
-                            }
-                            if !connected.is_empty() {
-                                st.last_dht_query = Some(tokio::time::Instant::now());
-                                let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
-                                dht_query_streams.insert(qid, stream_id.clone());
-                            } else {
-                                st.last_dht_query = None;
                             }
 
                             for pid in connected {
@@ -3190,7 +3295,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     local_tree_size,
                                 );
                             }
-                            schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
+                            schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(200));
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::UnwatchStream { stream_id, reply } => {
@@ -3200,8 +3305,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let _ = reply.send(());
                         }
                         PeerCommand::NotifyLocalHead { stream_id, head } => {
+                            let has_peers = swarm.connected_peers().next().is_some();
                             let st = tracked.entry(stream_id.clone()).or_default();
-                            if st.provide_dht && !st.providing_started {
+                            st.has_local_head = true;
+                            if has_peers
+                                && st.provide_dht
+                                && !st.has_missing_chunks
+                                && !st.providing_started
+                            {
                                 let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                                 if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                     st.providing_started = true;
@@ -3223,7 +3334,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                             let st = tracked.entry(stream_id.clone()).or_default();
-                            st.dht_backoff = Duration::from_secs(2);
+                            st.dht_backoff_step = 0;
+                            st.synced_peers.clear();
                             if !connected.is_empty() {
                                 st.last_dht_query = Some(tokio::time::Instant::now());
                                 let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
@@ -3477,19 +3589,21 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     .send_request(&peer_id, StreamWireRequest::GetPeers);
                             }
 
-                            // Start any deferred Kademlia provider announcements and query active streams on newly connected peer!
+                            // Start any deferred Kademlia provider announcements and query active streams on newly connected peer first!
                             let mut to_query = Vec::new();
                             let mut to_provide = Vec::new();
-                            let mut to_find_providers = Vec::new();
                             for (sid, st) in tracked.iter_mut() {
-                                if st.shared && st.provide_dht && !st.providing_started {
+                                if st.shared
+                                    && st.provide_dht
+                                    && st.has_local_head
+                                    && !st.has_missing_chunks
+                                    && !st.providing_started
+                                {
                                     to_provide.push(sid.clone());
-                                    st.providing_started = true;
                                 }
                                 if st.want_sync {
-                                    if st.last_dht_query.is_none() {
-                                        st.last_dht_query = Some(now);
-                                        to_find_providers.push(sid.clone());
+                                    if st.last_dht_query.is_none() && !st.has_local_head {
+                                        st.watch_started_at = Some(now);
                                     }
                                     let kts = if st.has_local_head {
                                         store_actor
@@ -3504,12 +3618,18 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 }
                             }
                             for sid in to_provide {
-                                let _ = swarm.behaviour_mut().kad.start_providing(RecordKey::new(&derive_dht_key(&sid)));
+                                if swarm
+                                    .behaviour_mut()
+                                    .kad
+                                    .start_providing(RecordKey::new(&derive_dht_key(&sid)))
+                                    .is_ok()
+                                {
+                                    if let Some(st) = tracked.get_mut(&sid) {
+                                        st.providing_started = true;
+                                    }
+                                }
                             }
-                            for sid in to_find_providers {
-                                let qid = swarm.behaviour_mut().kad.get_providers(RecordKey::new(&derive_dht_key(&sid)));
-                                dht_query_streams.insert(qid, sid);
-                            }
+                            let had_queries = !to_query.is_empty();
                             for (sid, kts) in to_query {
                                 send_get_head_dedup(
                                     &mut swarm,
@@ -3518,6 +3638,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     sid,
                                     kts,
                                 );
+                            }
+                            if had_queries {
+                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(200));
                             }
                             let blobs_to_provide: Vec<Hash> = shared_blobs
                                 .iter()
@@ -3576,6 +3699,12 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 }
                             });
                             if count == 0 {
+                                for st in tracked.values_mut() {
+                                    st.providing_started = false;
+                                }
+                                for started in shared_blobs.values_mut() {
+                                    *started = false;
+                                }
                                 low_power_relay_backoff_secs = 15;
                                 last_low_power_relay_dial = None;
                                 schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(1));
@@ -3666,6 +3795,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     }
                                 }
                             }
+                            schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(50));
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
                             current_nat_status = new;
@@ -3887,16 +4017,25 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     ) {
                                         schedule_maint_soon(
                                             maint_sleep.as_mut(),
-                                            Duration::from_millis(500),
+                                            Duration::from_millis(50),
                                         );
                                     }
                                 }
                             }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { peer, request_id, .. })) => {
-                            inflight_heads.remove(&request_id);
+                            let failed_head_sid = inflight_heads.remove(&request_id).map(|(_, sid)| sid);
                             finish_failed_kv_req(&mut pending_get_records, None, request_id);
                             let mut released_chunks = false;
+                            if let Some(sid) = failed_head_sid {
+                                if !inflight_heads.values().any(|(_, s)| s == &sid)
+                                    && tracked.get(&sid).is_some_and(|st| {
+                                        st.want_sync && !st.has_local_head && st.last_dht_query.is_none()
+                                    })
+                                {
+                                    released_chunks = true;
+                                }
+                            }
                             for st in tracked.values_mut() {
                                 if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                                     released_chunks = true;
@@ -4218,7 +4357,16 @@ fn handle_inbound_response(
 
             st.has_local_head = new_ts > 0;
             st.has_missing_chunks = !missing.is_empty();
+            if new_ts > prev_ts {
+                st.dht_backoff_step = 0;
+            }
             needs_fast_maint = st.has_missing_chunks;
+            if !st.has_local_head
+                && st.last_dht_query.is_none()
+                && !inflight_heads.values().any(|(_, s)| s == &stream_id)
+            {
+                needs_fast_maint = true;
+            }
             if new_ts != prev_ts {
                 db::notify_local_stream(db_path, &stream_id);
             }
@@ -4286,8 +4434,16 @@ fn handle_inbound_response(
             if let Some(st) = tracked.get_mut(&stream_id) {
                 st.has_local_head = new_ts > 0;
                 st.has_missing_chunks = !remaining_missing.is_empty();
+                if !chunks.is_empty() {
+                    st.dht_backoff_step = 0;
+                }
                 needs_fast_maint = st.has_missing_chunks;
-                if st.shared && st.provide_dht && !st.providing_started {
+                if st.shared
+                    && st.provide_dht
+                    && st.has_local_head
+                    && !st.has_missing_chunks
+                    && !st.providing_started
+                {
                     let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                     if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                         st.providing_started = true;
@@ -5330,6 +5486,7 @@ pub fn stream_open(
                 }
                 let h = db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?;
                 let meta = db::read_first_stream_item(&store, &stream_id);
+                let _ = store.set_stream_followed(&stream_id, true, true);
                 (h, meta)
             };
             peer.share_stream(stream_id.clone(), true).await?;
@@ -5569,6 +5726,9 @@ pub fn stream_open(
                     (h, meta)
                 };
                 if opts.share {
+                    if let Ok(store) = peer.store.lock() {
+                        let _ = store.set_stream_followed(existing_id, true, opts.provide_dht);
+                    }
                     peer.share_stream(existing_id.clone(), opts.provide_dht)
                         .await?;
                 }
@@ -5707,6 +5867,9 @@ pub fn stream_open(
         };
 
         if opts.share {
+            if let Ok(store) = peer.store.lock() {
+                let _ = store.set_stream_followed(&stream_id, true, opts.provide_dht);
+            }
             peer.share_stream(stream_id.clone(), opts.provide_dht)
                 .await?;
         }
@@ -8163,5 +8326,15 @@ mod p2p_mesh_tests {
         });
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dht_backoff_schedule_follows_15s_1m_5m_20m_1h() {
+        assert_eq!(dht_backoff_delay(0), Duration::from_secs(15));
+        assert_eq!(dht_backoff_delay(1), Duration::from_secs(60));
+        assert_eq!(dht_backoff_delay(2), Duration::from_secs(300));
+        assert_eq!(dht_backoff_delay(3), Duration::from_secs(1200));
+        assert_eq!(dht_backoff_delay(4), Duration::from_secs(3600));
+        assert_eq!(dht_backoff_delay(5), Duration::from_secs(3600));
     }
 }

@@ -233,6 +233,7 @@ Generators live on the stack (usually wrapped inside a list context and run with
   ```
 * **Modules & Sandboxing (`inscribe`, `localize`, `confine`, `dictionary`)**:
   * **CRITICAL MODULE `[spec]` ORDER**: In module word definitions (`[[word [[spec [[in1 in2 ...] [out1 ...]]] [definition [...]]]]]`), `[spec]` lists stack inputs and outputs **ToS-first** (`in1` is ToS, `in2` is 2nd, etc.), and `kcats` enforces input types at runtime!
+  * **UNION `[spec]` SLOTS**: Polymorphic named slots can list multiple allowed types (`[[[Type1 Type2 ...] param_name]]`) for $O(1)$ union validation (e.g. `[[[SubverseIdentity Stream string] target]]`), accepting an item if it matches any type in the union.
   * To inscribe a serialized module and run a program using its words:
     ```kcats
     dictionary

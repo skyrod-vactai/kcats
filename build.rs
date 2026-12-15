@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| MyError::CustomError(format!("Failed to create cache directory: {}", e)))?;
 
-    let mut cache = cache::Cache::new(cache_dir)?;
+    let mut cache = cache::Cache::new(cache_dir.clone())?;
     let core = "src/kcats/core";
     let core_path = Path::new(core);
     let stdlib = "src/kcats/stdlib";
@@ -129,6 +129,31 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let r = hash_and_cache(&mut cache, core_path, true, &mut alias_to_hash)?;
     hash_and_cache(&mut cache, stdlib_path, false, &mut alias_to_hash)?;
+
+    // Mirror current core/stdlib cache blobs into alternate local HOME cache dirs if their parent exists
+    let mut mirror_dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let p = Path::new(&home).join(".local/share/kcats/cache");
+        if p != cache_dir && p.parent().is_some_and(|par| par.exists()) {
+            mirror_dirs.push(p);
+        }
+    }
+    let alt_v = Path::new("/home/v/.local/share/kcats/cache");
+    if alt_v != cache_dir
+        && alt_v.parent().is_some_and(|par| par.exists())
+        && !mirror_dirs.iter().any(|p| p == alt_v)
+    {
+        mirror_dirs.push(alt_v.to_path_buf());
+    }
+    for mdir in mirror_dirs {
+        if std::fs::create_dir_all(&mdir).is_ok() {
+            if let Ok(mut extra_cache) = cache::Cache::new(mdir) {
+                let mut dummy = HashMap::new();
+                let _ = hash_and_cache(&mut extra_cache, core_path, false, &mut dummy);
+                let _ = hash_and_cache(&mut extra_cache, stdlib_path, false, &mut dummy);
+            }
+        }
+    }
 
     let mut module_names: Vec<&String> = r.keys().collect();
     module_names.sort();

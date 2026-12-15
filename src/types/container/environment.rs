@@ -30,6 +30,7 @@ impl Environment {
                 words: Default::default(),
                 modules: Default::default(),
                 lingo: dict::Words::fresh(),
+                type_oracle: None,
             },
             stack: Default::default(),
             program: Default::default(),
@@ -152,12 +153,24 @@ impl Environment {
     /// Returns an error if the stack doesn't match the given input
     /// spec. Gives helpful feedback where possible
     pub fn check_input_spec(&self, specs: &dict::StackSpec) -> Result<(), Error> {
+        self.check_input_spec_in_ns(specs, &dict::Namespace::default())
+    }
+
+    /// Returns an error if the stack doesn't match `specs` when evaluated in module `def_module_ns`,
+    /// delegating non-core type words to `self.dictionary.type_oracle` if attached.
+    pub fn check_input_spec_in_ns(
+        &self,
+        specs: &dict::StackSpec,
+        def_module_ns: &dict::Namespace,
+    ) -> Result<(), Error> {
         self.check_stack_depth(specs.len())?;
 
         // Fast path: check lazily without allocating
         let all_ok = specs.iter().enumerate().all(|(i, spec)| {
             let item = self.stack.get(i).unwrap();
-            check_type(item, &spec.elemtype)
+            spec.allowed_types()
+                .iter()
+                .any(|t| check_type_with_dict(item, t, &self.dictionary, def_module_ns))
         });
 
         if all_ok {
@@ -169,7 +182,10 @@ impl Environment {
                 .enumerate()
                 .map(|(i, spec)| {
                     let item = self.stack.get(i).unwrap();
-                    let pass = check_type(item, &spec.elemtype);
+                    let pass = spec
+                        .allowed_types()
+                        .iter()
+                        .any(|t| check_type_with_dict(item, t, &self.dictionary, def_module_ns));
                     Item::derive(list!(spec.clone(), list!(pass, item.clone())))
                 })
                 .collect();
@@ -229,6 +245,7 @@ impl Default for Environment {
                     words: dict::Words::builtins(),
                     modules: Default::default(),
                     lingo: dict::Words::fresh(),
+                    type_oracle: None,
                 },
                 stack: Default::default(),
                 program: Default::default(),
@@ -348,6 +365,14 @@ pub fn check_type(i: &Item, w: &Word) -> bool {
 
         (w, Item::List(_) | Item::Program(_)) if *w == *S_LIST || *w == *S_PROGRAM => true,
 
+        (w, Item::Set(_)) if *w == *S_SET => true,
+
+        (w, Item::Nothing) if *w == *S_BOOLEAN => true,
+        (w, Item::List(l)) if *w == *S_BOOLEAN && l.is_empty() => true,
+        (w, Item::Word(wd)) if *w == *S_BOOLEAN && !wd.quoted && wd.data.as_str() == "✅" => true,
+
+        (w, Item::Assoc(_) | Item::Nothing) if *w == *S_ASSOC => true,
+
         (
             w,
             Item::Dictionary(_)
@@ -357,7 +382,7 @@ pub fn check_type(i: &Item, w: &Word) -> bool {
             | Item::Words(_)
             | Item::Env(_)
             | Item::Nothing,
-        ) if *w == *S_ASSOC => true,
+        ) if *w == *S_ASSOCIATIVE => true,
 
         (w, Item::Error(_)) if *w == *S_ERROR => true,
 
@@ -386,7 +411,30 @@ pub fn check_type(i: &Item, w: &Word) -> bool {
         }
 
         (w, Item::Env(_)) if *w == *S_ENVIRONMENT => true,
-        (_, _) => false,
+        (w, i) => {
+            if !dict::is_core_spec_type(w) {
+                dict::default_structural_custom_type_check(i, w)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Dictionary-aware $O(1)$ type check: uses fast-path core type matching when `w` is a core
+/// built-in type, or delegates non-core domain type words to `dict.type_oracle` when present.
+pub fn check_type_with_dict(
+    i: &Item,
+    w: &Word,
+    dict: &dict::Dictionary,
+    def_module_ns: &dict::Namespace,
+) -> bool {
+    if dict::is_core_spec_type(w) {
+        check_type(i, w)
+    } else if let Some(ref oracle) = dict.type_oracle {
+        oracle.check_custom_type(i, w, def_module_ns)
+    } else {
+        dict::default_structural_custom_type_check(i, w)
     }
 }
 
@@ -509,5 +557,404 @@ impl coll::Join<Environment> for Environment {
     type Error = Infallible;
     fn join(self, other: Self) -> Result<Self::Output, Self::Error> {
         Ok(other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn check_type_supports_set_and_boolean() {
+        let s = Item::Set(Arc::new(HashSet::new()));
+        assert!(check_type(&s, &S_SET));
+        assert!(check_type(&s, &S_SIZED));
+        assert!(!check_type(&s, &S_LIST));
+
+        assert!(check_type(&Item::Nothing, &S_BOOLEAN));
+        assert!(check_type(&Item::Word(fit!("✅")), &S_BOOLEAN));
+        assert!(check_type(&Item::List(Box::new(coll::List::new())), &S_BOOLEAN));
+        assert!(!check_type(&Item::Int(1), &S_BOOLEAN));
+        assert!(!check_type(&Item::Word(fit!("other")), &S_BOOLEAN));
+    }
+
+    #[test]
+    fn standalone_custom_spec_type_and_namespace_checks() {
+        crate::config::configure_platform();
+        let mut env = Environment::default();
+        serialize::parse_input(
+            &mut env,
+            r#"[[type BackupOffer] [id "o1"]] association"#.to_string(),
+        )
+        .unwrap();
+        env = futures::executor::block_on(axiom::eval(env));
+        let offer_item = env.tos().unwrap().clone();
+
+        assert!(check_type(&offer_item, &fit!("BackupOffer")));
+        assert!(!check_type(&offer_item, &fit!("Shoe")));
+        assert!(!check_type(&offer_item, &fit!("quux/BackupOffer")));
+
+        let mut env2 = Environment::default();
+        serialize::parse_input(
+            &mut env2,
+            r#"[[type quux/Order] [qty 2]] association"#.to_string(),
+        )
+        .unwrap();
+        env2 = futures::executor::block_on(axiom::eval(env2));
+        let order_item = env2.tos().unwrap().clone();
+        assert!(check_type(&order_item, &fit!("quux/Order")));
+        assert!(check_type(&order_item, &fit!("Order")));
+        assert!(!check_type(&order_item, &fit!("AAAA/Order")));
+
+        let mut env3 = Environment::default();
+        serialize::parse_input(
+            &mut env3,
+            r#"[[type Order] [_schema "quux"] [qty 2]] association"#.to_string(),
+        )
+        .unwrap();
+        env3 = futures::executor::block_on(axiom::eval(env3));
+        let schema_order_item = env3.tos().unwrap().clone();
+        assert!(check_type(&schema_order_item, &fit!("quux/Order")));
+        assert!(!check_type(&schema_order_item, &fit!("AAAA/Order")));
+    }
+
+    struct RecordingOracle {
+        expected_ns: dict::Namespace,
+        seen: Arc<Mutex<Vec<(String, dict::Namespace)>>>,
+    }
+
+    impl dict::TypeOracle for RecordingOracle {
+        fn check_custom_type(
+            &self,
+            item: &Item,
+            expected: &Word,
+            def_module_ns: &dict::Namespace,
+        ) -> bool {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((expected.data.to_string(), *def_module_ns));
+            *def_module_ns == self.expected_ns
+                && dict::default_structural_custom_type_check(item, expected)
+        }
+    }
+
+    #[test]
+    fn dictionary_type_oracle_receives_def_module_namespace_during_eval() {
+        crate::config::configure_platform();
+        let mut env = Environment::default();
+        let mod_src = r#"[[accept-shoe [[spec [[[Shoe item]] [string]]] [definition [[id] 🔍]]]]]"#;
+        let mod_ns = env
+            .register_module_with_axioms(mod_src, &[])
+            .expect("register custom spec module");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        env.dictionary.type_oracle = Some(Arc::new(RecordingOracle {
+            expected_ns: mod_ns,
+            seen: seen.clone(),
+        }));
+
+        serialize::parse_input(
+            &mut env,
+            r#"[[type Shoe] [id "s-99"]] association accept-shoe"#.to_string(),
+        )
+        .unwrap();
+        let out = futures::executor::block_on(axiom::eval(env));
+        assert_eq!(out.tos(), Some(&"s-99".to_string().fit()));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("Shoe".to_string(), mod_ns)]
+        );
+
+        // Mismatched type is rejected by the oracle and produces a spec error
+        let mut bad_env = Environment::default();
+        bad_env.dictionary = out.dictionary.clone();
+        serialize::parse_input(
+            &mut bad_env,
+            r#"[[type Hat] [id "h-1"]] association accept-shoe"#.to_string(),
+        )
+        .unwrap();
+        let bad_out = futures::executor::block_on(axiom::eval(bad_env));
+        assert!(matches!(bad_out.tos(), Some(Item::Error(_))));
+    }
+
+    #[test]
+    fn union_spec_element_checks_and_roundtrips() {
+        crate::config::configure_platform();
+        let mut env = Environment::default();
+        let mod_src = r#"[[accept-union [[spec [[[[Shoe string] target]] [string]]]
+                          [definition [[string?] 🛡️ [🗑️] [[type] 🔍] ⚖️ ▶️]]]]]"#;
+        env.register_module_with_axioms(mod_src, &[])
+            .expect("register union spec module");
+
+        let spec = env
+            .dictionary
+            .get_entry(&fit!("accept-union"))
+            .and_then(|e| e.spec)
+            .expect("union spec present");
+        let roundtripped = dict::Spec::try_derive(Item::derive(spec.clone()))
+            .expect("round-trip union Spec");
+        assert_eq!(roundtripped, spec);
+        assert_eq!(roundtripped.0[0].allowed_types().len(), 2);
+
+        // Accepts [type Shoe]
+        let mut shoe_env = env.clone();
+        serialize::parse_input(
+            &mut shoe_env,
+            r#"[[type Shoe] [size 9]] association accept-union"#.to_string(),
+        )
+        .unwrap();
+        let shoe_out = futures::executor::block_on(axiom::eval(shoe_env));
+        assert_eq!(shoe_out.tos(), Some(&Item::Word(fit!("Shoe"))));
+
+        // Accepts string
+        let mut str_env = env.clone();
+        serialize::parse_input(&mut str_env, r#""air-9" accept-union"#.to_string()).unwrap();
+        let str_out = futures::executor::block_on(axiom::eval(str_env));
+        assert_eq!(str_out.tos(), Some(&"air-9".to_string().fit()));
+
+        // Rejects integer and list with match-input-spec?
+        for bad_prog in ["42 accept-union", "[1 2 3] accept-union"] {
+            let mut bad_env = env.clone();
+            serialize::parse_input(&mut bad_env, bad_prog.to_string()).unwrap();
+            let bad_out = futures::executor::block_on(axiom::eval(bad_env));
+            assert!(
+                matches!(bad_out.tos(), Some(Item::Error(_))),
+                "expected Error for `{bad_prog}`, got {:?}",
+                bad_out.tos()
+            );
+        }
+    }
+
+    #[test]
+    fn association_vs_associative_check_type() {
+        crate::config::configure_platform();
+        let env = Environment::default();
+        let assoc_t = fit!("association");
+        let associative_t = fit!("associative");
+
+        let assoc_item = Item::Assoc(Arc::new(assoc::AssociationContent::default()));
+        assert!(check_type(&assoc_item, &assoc_t));
+        assert!(check_type(&assoc_item, &associative_t));
+
+        let dict_item = Item::Dictionary(Box::new(env.dictionary.clone()));
+        let env_item = Item::Env(Box::new(env.clone()));
+        let err_item = Item::Error(Error::stack_underflow());
+        let words_item = Item::Words(env.dictionary.lingo.clone());
+
+        for trait_only in [&dict_item, &env_item, &err_item, &words_item] {
+            assert!(
+                !check_type(trait_only, &assoc_t),
+                "trait-only associative item {:?} must not match `association`",
+                trait_only
+            );
+            assert!(
+                check_type(trait_only, &associative_t),
+                "associative item {:?} must match `associative`",
+                trait_only
+            );
+        }
+    }
+
+    #[test]
+    fn spec_element_named_param_vs_union_disambiguation() {
+        let named_item = serialize::parse("[foo bar]".to_string())
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        let named = dict::SpecElement::try_derive(named_item).unwrap();
+        assert_eq!(named.elemtype, fit!("foo"));
+        assert!(named.union_types.is_empty());
+        assert_eq!(named.name, Some(fit!("bar")));
+
+        let union_item = serialize::parse("[[foo bar] target]".to_string())
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        let union_el = dict::SpecElement::try_derive(union_item).unwrap();
+        assert_eq!(union_el.elemtype, fit!("foo"));
+        assert_eq!(union_el.union_types, vec![fit!("foo"), fit!("bar")]);
+        assert_eq!(union_el.name, Some(fit!("target")));
+
+        let unnamed_union_item = serialize::parse("[[foo bar]]".to_string())
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        assert!(dict::SpecElement::try_derive(unnamed_union_item).is_err());
+    }
+
+    #[test]
+    fn all_default_dictionary_specs_roundtrip_and_have_no_type_name_collisions() {
+        crate::config::configure_platform();
+        let env = Environment::default();
+        for (word, entry) in env.dictionary.words.iter() {
+            let Some(spec) = &entry.spec else {
+                continue;
+            };
+            let roundtripped = dict::Spec::try_derive(Item::derive(spec.clone()))
+                .unwrap_or_else(|e| panic!("word {:?} spec failed roundtrip: {:?}", word, e));
+            assert_eq!(
+                &roundtripped, spec,
+                "word {:?} spec did not roundtrip identically",
+                word
+            );
+            for el in spec.0.iter().chain(spec.1.iter()) {
+                if el.union_types.is_empty() {
+                    if let Some(name) = el.name {
+                        assert!(
+                            !(dict::is_core_spec_type(&name) && name != el.elemtype),
+                            "word {:?} has suspicious SpecElement [{:?} {:?}] whose param name is a different core spec type",
+                            word,
+                            el.elemtype,
+                            name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_with_default(base: &Environment, src: &str) -> Environment {
+        let mut env = base.clone();
+        serialize::parse_input(&mut env, src.to_string()).unwrap();
+        futures::executor::block_on(axiom::eval(env))
+    }
+
+    #[test]
+    fn tightened_core_and_stdlib_union_specs_enforce_runtime_types() {
+        crate::config::configure_platform();
+        let base = Environment::default();
+
+        // xor
+        assert_eq!(eval_with_default(&base, "10 12 xor").tos(), Some(&Item::Int(6)));
+        let xor_bytes = eval_with_default(&base, r#""foo" encode "bar" encode xor"#);
+        assert!(matches!(xor_bytes.tos(), Some(Item::Bytes(_))));
+        assert!(matches!(eval_with_default(&base, "10 xor").tos(), Some(Item::Error(_))));
+        assert!(matches!(eval_with_default(&base, r#""a" "b" xor"#).tos(), Some(Item::Error(_))));
+
+        // character
+        assert_eq!(
+            eval_with_default(&base, "97 character").tos(),
+            Some(&Item::Char('a'))
+        );
+        assert_eq!(
+            eval_with_default(&base, r"\a character").tos(),
+            Some(&Item::Char('a'))
+        );
+        assert!(matches!(
+            eval_with_default(&base, r#""a" character"#).tos(),
+            Some(Item::Error(_))
+        ));
+
+        // number
+        assert_eq!(
+            eval_with_default(&base, r#""12" number"#).tos(),
+            Some(&Item::Int(12))
+        );
+        assert_eq!(
+            eval_with_default(&base, r"\a number").tos(),
+            Some(&Item::Int(97))
+        );
+        assert!(matches!(
+            eval_with_default(&base, "[1] number").tos(),
+            Some(Item::Error(_))
+        ));
+
+        // word
+        assert_eq!(
+            eval_with_default(&base, r#""foo" word"#).tos(),
+            Some(&Item::Word(fit!("foo")))
+        );
+        assert_eq!(
+            eval_with_default(&base, "[foo] word").tos(),
+            Some(&Item::Word(fit!("foo")))
+        );
+        assert!(matches!(
+            eval_with_default(&base, "42 word").tos(),
+            Some(Item::Error(_))
+        ));
+
+        // remove
+        assert_eq!(
+            eval_with_default(&base, "[1 2] 1 remove").tos(),
+            Some(&list!(Item::Int(2)).fit())
+        );
+        assert!(matches!(
+            eval_with_default(&base, r#""abc" \a remove"#).tos(),
+            Some(Item::Error(_))
+        ));
+        assert!(matches!(
+            eval_with_default(&base, r#""abc" encode 97 remove"#).tos(),
+            Some(Item::Error(_))
+        ));
+
+        // disassemble
+        assert!(matches!(
+            eval_with_default(&base, "[1 2 +] disassemble").tos(),
+            Some(Item::List(_))
+        ));
+        assert!(matches!(
+            eval_with_default(&base, "[+] 🍫 disassemble").tos(),
+            Some(Item::List(_))
+        ));
+        assert!(matches!(
+            eval_with_default(&base, "42 disassemble").tos(),
+            Some(Item::Error(_))
+        ));
+
+        // prepend
+        assert_eq!(
+            eval_with_default(&base, "[1 2] 0 prepend").tos(),
+            Some(&list!(Item::Int(0), Item::Int(1), Item::Int(2)).fit())
+        );
+        assert_eq!(
+            eval_with_default(&base, r#""oo" \f prepend"#).tos(),
+            Some(&"foo".to_string().fit())
+        );
+        assert!(matches!(
+            eval_with_default(&base, r#""oo" encode 102 prepend"#).tos(),
+            Some(Item::Error(_))
+        ));
+
+        // 🔍 / get excludes set
+        assert!(matches!(
+            eval_with_default(&base, "[1 2 3] set [0] 🔍").tos(),
+            Some(Item::Error(_))
+        ));
+
+        // assign
+        assert!(matches!(
+            eval_with_default(&base, "[[a 1]] association [b] 2 assign").tos(),
+            Some(Item::Assoc(_))
+        ));
+        assert!(matches!(
+            eval_with_default(&base, r#""abc" [0] \x assign"#).tos(),
+            Some(Item::Error(_))
+        ));
+
+        // unassign
+        assert!(matches!(
+            eval_with_default(&base, "[[a 1]] association [a] unassign").tos(),
+            Some(Item::Assoc(_))
+        ));
+        assert!(matches!(
+            eval_with_default(&base, "[[a 1]] association 1 unassign").tos(),
+            Some(Item::Error(_))
+        ));
+
+        // error
+        assert_eq!(
+            eval_with_default(&base, r#""boom" error error?"#).tos(),
+            Some(&fit!("✅"))
+        );
+        assert_eq!(
+            eval_with_default(&base, "[boom] 🍫 error error?").tos(),
+            Some(&fit!("✅"))
+        );
+        assert!(matches!(
+            eval_with_default(&base, "42 error").tos(),
+            Some(Item::Error(_))
+        ));
     }
 }

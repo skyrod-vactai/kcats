@@ -361,6 +361,8 @@ internally, to keep track of things like the stack, program, lists etc.
   // Some static values for commonly used words
   lazy_static! {
       pub static ref S_ASSOC: Word = fit!("association");
+      pub static ref S_ASSOCIATIVE: Word = fit!("associative");
+      pub static ref S_BOOLEAN: Word = fit!("boolean");
       pub static ref S_BYTES: Word = fit!("bytes");
       pub static ref S_CHAR: Word = fit!("character");
       pub static ref S_DICTIONARY: Word = fit!("dictionary");
@@ -376,6 +378,7 @@ internally, to keep track of things like the stack, program, lists etc.
       pub static ref S_PIPE: Word = fit!("pipe");
       pub static ref S_PROGRAM: Word = fit!("program");
       pub static ref S_RECEPTACLE: Word = fit!("receptacle");
+      pub static ref S_SET: Word = fit!("set");
       pub static ref S_SIZED: Word = fit!("sized");
       pub static ref S_STRING: Word = fit!("string");
       pub static ref S_WORD: Word = fit!("word");
@@ -4109,6 +4112,7 @@ internally, to keep track of things like the stack, program, lists etc.
   use crate::types::container::{self as coll, Count, Mutey};
   use crate::types::{self, Bytes, Error, Item, Word, WordData};
   use crate::{fit, list};
+  use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
   use core::fmt;
   use internment::Intern;
   use std::collections::HashMap;
@@ -4134,11 +4138,23 @@ internally, to keep track of things like the stack, program, lists etc.
   impl Eq for Entry {}
   // TODO: move specs to their own module
   /// An element of a [Spec], either an input or an output. Holds the
-  /// type and optional name of the input/output.
+  /// primary type, optional union alternatives (`[[T1 T2 ...] name]`), and optional name.
   #[derive(Debug, Clone, PartialEq)]
   pub struct SpecElement {
       pub elemtype: types::Word,
+      pub union_types: Vec<types::Word>,
       pub name: Option<types::Word>,
+  }
+
+  impl SpecElement {
+      /// Returns all allowed type words for this slot (`union_types` if multi-type, else `[elemtype]`).
+      pub fn allowed_types(&self) -> &[types::Word] {
+          if self.union_types.is_empty() {
+              std::slice::from_ref(&self.elemtype)
+          } else {
+              &self.union_types
+          }
+      }
   }
 
   pub type StackSpec = Vec<SpecElement>;
@@ -4153,6 +4169,7 @@ internally, to keep track of things like the stack, program, lists etc.
           match i {
               Item::Word(w) => Ok(SpecElement {
                   elemtype: w,
+                  union_types: Vec::new(),
                   name: None,
               }),
               i => {
@@ -4160,12 +4177,33 @@ internally, to keep track of things like the stack, program, lists etc.
                   if s.len() != 2 {
                       Err(Error::list_count(2))
                   } else {
-                      let t = types::Word::try_derive(s.front().unwrap().clone())?;
+                      let first = s.front().unwrap().clone();
                       let n = types::Word::try_derive(s.get(1).unwrap().clone())?;
-                      Ok(SpecElement {
-                          elemtype: t,
-                          name: Some(n),
-                      })
+                      if matches!(first, Item::List(_) | Item::Program(_)) {
+                          let ts = coll::List::try_derive(first)?;
+                          if ts.is_empty() {
+                              return Err(Error::list_count(1));
+                          }
+                          let words: Vec<types::Word> = ts
+                              .iter()
+                              .cloned()
+                              .map(types::Word::try_derive)
+                              .collect::<Result<Vec<_>, _>>()?;
+                          let elemtype = words[0];
+                          let union_types = if words.len() > 1 { words } else { Vec::new() };
+                          Ok(SpecElement {
+                              elemtype,
+                              union_types,
+                              name: Some(n),
+                          })
+                      } else {
+                          let t = types::Word::try_derive(first)?;
+                          Ok(SpecElement {
+                              elemtype: t,
+                              union_types: Vec::new(),
+                              name: Some(n),
+                          })
+                      }
                   }
               }
           }
@@ -4203,7 +4241,13 @@ internally, to keep track of things like the stack, program, lists etc.
 
   impl Derive<SpecElement> for Item {
       fn derive(se: SpecElement) -> Item {
-          if se.name.is_some() {
+          if se.union_types.len() > 1 {
+              let union_list = Item::List(Box::new(
+                  se.union_types.into_iter().map(|w| w.fit()).collect(),
+              ));
+              let name_item = se.name.unwrap_or(se.elemtype).fit();
+              crate::types::Item::List(Box::new(vec![union_list, name_item].into()))
+          } else if se.name.is_some() {
               crate::types::Item::List(Box::new(
                   vec![se.elemtype.fit(), se.name.unwrap().fit()].into(),
               ))
@@ -4300,18 +4344,170 @@ internally, to keep track of things like the stack, program, lists etc.
   /// Holds [Word]s and their definitions.
   pub type Words = coll::Arc<HashMap<Word, Entry>>;
 
+  /// Pluggable $O(1)$ type oracle attached to a `Dictionary` so host runtimes (e.g. Subverse
+  /// schemas) can validate non-core domain `[spec]` types without pulling database or schema
+  /// dependencies into base `kcats`.
+  pub trait TypeOracle: Send + Sync {
+      /// Runtime $O(1)$ check for non-core spec type `expected` declared in `def_module_ns`.
+      fn check_custom_type(
+          &self,
+          item: &Item,
+          expected: &types::Word,
+          def_module_ns: &Namespace,
+      ) -> bool;
+
+      /// Static subtyping distance (`0` = exact domain type, `1` = composed supertype,
+      /// `2` = association, `3` = sized/dispenser/receptacle, `4` = item, `None` = mismatch).
+      fn subtyping_distance(
+          &self,
+          actual: &types::Word,
+          expected: &types::Word,
+          actual_ns: &Namespace,
+          expected_ns: &Namespace,
+      ) -> Option<u8> {
+          let _ = (actual, expected, actual_ns, expected_ns);
+          None
+      }
+  }
+
+  /// Returns `true` when `w` is one of `kcats`'s unqualified built-in `[spec]` types.
+  pub fn is_core_spec_type(w: &types::Word) -> bool {
+      w.namespace.is_none()
+          && matches!(
+              w.data.as_str(),
+              "item"
+                  | "dispenser"
+                  | "receptacle"
+                  | "integer"
+                  | "float"
+                  | "number"
+                  | "character"
+                  | "bytes"
+                  | "ordered"
+                  | "string"
+                  | "word"
+                  | "boolean"
+                  | "pipe"
+                  | "list"
+                  | "program"
+                  | "set"
+                  | "association"
+                  | "associative"
+                  | "error"
+                  | "dictionary"
+                  | "sized"
+                  | "environment"
+          )
+  }
+
+  fn item_type_val_parts(item: &Item) -> Option<(Option<Namespace>, String)> {
+      match item {
+          Item::Word(w) => Some((w.namespace, w.data.to_string())),
+          Item::String(s) if !s.trim().is_empty() => Some((None, (**s).clone())),
+          _ => None,
+      }
+  }
+
+  fn schema_str_matches_ns(schema: &str, expected_ns: &Namespace) -> bool {
+      let trimmed = schema.trim();
+      if trimmed.as_bytes() == expected_ns.as_slice() {
+          return true;
+      }
+      URL_SAFE_NO_PAD
+          .decode(trimmed)
+          .is_ok_and(|bytes| bytes.as_slice() == expected_ns.as_slice())
+  }
+
+  /// Standalone $O(1)$ fallback check for non-core `[spec]` type words when no `TypeOracle` is
+  /// attached: matches associative items whose `[type]` equals `expected` (and checks namespace /
+  /// `_schema` if `expected` carries a module namespace).
+  pub fn default_structural_custom_type_check(item: &Item, expected: &types::Word) -> bool {
+      let mut type_info: Option<(Option<Namespace>, String)> = None;
+      let mut explicit_schema: Option<String> = None;
+
+      match item {
+          Item::Assoc(a) => {
+              if let Some(tv) = a
+                  .get(&assoc::KeyItem::Word(fit!("type")))
+                  .or_else(|| a.get(&assoc::KeyItem::String("type".to_string())))
+              {
+                  type_info = item_type_val_parts(tv);
+              }
+              if let Some(Item::String(s)) = a
+                  .get(&assoc::KeyItem::Word(fit!("_schema")))
+                  .or_else(|| a.get(&assoc::KeyItem::String("_schema".to_string())))
+              {
+                  explicit_schema = Some((**s).clone());
+              }
+          }
+          Item::List(l) if !l.is_empty() && l.len() <= 64 => {
+              let Some(Item::List(first_pair)) = l.front() else {
+                  return false;
+              };
+              if first_pair.len() != 2
+                  || !matches!(first_pair.front(), Some(Item::Word(_) | Item::String(_)))
+              {
+                  return false;
+              }
+              for el in l.iter() {
+                  let Item::List(pair) = el else {
+                      return false;
+                  };
+                  if pair.len() != 2 {
+                      return false;
+                  }
+                  let k_str = match pair.front() {
+                      Some(Item::Word(w)) => w.data.as_str(),
+                      Some(Item::String(s)) => s.as_str(),
+                      _ => return false,
+                  };
+                  if k_str == "type" {
+                      type_info = pair.get(1).and_then(item_type_val_parts);
+                  } else if k_str == "_schema" {
+                      if let Some(Item::String(s)) = pair.get(1) {
+                          explicit_schema = Some((**s).clone());
+                      }
+                  }
+              }
+          }
+          _ => return false,
+      }
+
+      let Some((type_ns_opt, type_name)) = type_info else {
+          return false;
+      };
+      if type_name != expected.data.as_str() {
+          return false;
+      }
+      if let Some(exp_ns) = expected.namespace {
+          let ns_match = type_ns_opt == Some(exp_ns);
+          let schema_match = explicit_schema
+              .as_deref()
+              .is_some_and(|s| schema_str_matches_ns(s, &exp_ns));
+          return ns_match || schema_match;
+      }
+      true
+  }
+
   /// One of the main components of an
   /// [crate::types::container::environment::Environment]. Provides
   /// definitions of words and list of modules, which decides which
   /// definition of the same word to use (based on which module it comes
   /// from). The lingo field is a cache of which words are selected.
-  #[derive(Clone, PartialEq)]
-  #[derive(Default)]
+  #[derive(Clone, Default)]
   pub struct Dictionary {
-
       pub words: Words,
       pub lingo: Words,
       pub modules: Vec<Namespace>,
+      pub type_oracle: Option<Arc<dyn TypeOracle>>,
+  }
+
+  impl PartialEq for Dictionary {
+      fn eq(&self, other: &Self) -> bool {
+          self.words == other.words
+              && self.lingo == other.lingo
+              && self.modules == other.modules
+      }
   }
 
   pub static CORE_NAMESPACES: OnceLock<HashMap<&'static str, Namespace>> = OnceLock::new();
@@ -4449,8 +4645,13 @@ internally, to keep track of things like the stack, program, lists etc.
               }
           }
 
-          fn group_by_namespace(words: &Words) -> HashMap<Namespace, Vec<(types::Word, Entry)>> {
+          self.rebuild_lingo();
+      }
 
+      /// Rebuilds the pre-resolved `lingo` lookup table from `words` and `modules` without
+      /// recompiling every derived chunk in `words`.
+      pub fn rebuild_lingo(&mut self) {
+          fn group_by_namespace(words: &Words) -> HashMap<Namespace, Vec<(types::Word, Entry)>> {
               let mut grouped: HashMap<Namespace, Vec<(types::Word, Entry)>> = HashMap::new();
 
               for (k, v) in words.iter() {
@@ -4471,12 +4672,10 @@ internally, to keep track of things like the stack, program, lists etc.
               grouped
           }
           let by_ns = group_by_namespace(&self.words);
-          //println!("by namespace: {:?}", by_ns);
           let mut cache = Words::fresh();
           let mcache = cache.mutate();
 
           for module in self.modules.iter() {
-              //println!("Adding {:?} to cache", module);
               mcache.extend(by_ns.get(module).cloned().unwrap_or_default())
           }
 
@@ -4732,6 +4931,9 @@ internally, to keep track of things like the stack, program, lists etc.
       fn join(mut self, other: Self) -> Result<Self::Output, Self::Error> {
           self.words = self.words.join(other.words)?;
           self.modules.extend(other.modules);
+          if other.type_oracle.is_some() {
+              self.type_oracle = other.type_oracle;
+          }
           self.resolve();
           Ok(self)
       }
@@ -4953,6 +5155,7 @@ internally, to keep track of things like the stack, program, lists etc.
               words,
               modules,
               lingo: Default::default(),
+              type_oracle: None,
           };
           dict.resolve();
           Ok(dict)
@@ -5092,6 +5295,7 @@ internally, to keep track of things like the stack, program, lists etc.
                   words: Default::default(),
                   modules: Default::default(),
                   lingo: dict::Words::fresh(),
+                  type_oracle: None,
               },
               stack: Default::default(),
               program: Default::default(),
@@ -5214,12 +5418,24 @@ internally, to keep track of things like the stack, program, lists etc.
       /// Returns an error if the stack doesn't match the given input
       /// spec. Gives helpful feedback where possible
       pub fn check_input_spec(&self, specs: &dict::StackSpec) -> Result<(), Error> {
+          self.check_input_spec_in_ns(specs, &dict::Namespace::default())
+      }
+
+      /// Returns an error if the stack doesn't match `specs` when evaluated in module `def_module_ns`,
+      /// delegating non-core type words to `self.dictionary.type_oracle` if attached.
+      pub fn check_input_spec_in_ns(
+          &self,
+          specs: &dict::StackSpec,
+          def_module_ns: &dict::Namespace,
+      ) -> Result<(), Error> {
           self.check_stack_depth(specs.len())?;
 
           // Fast path: check lazily without allocating
           let all_ok = specs.iter().enumerate().all(|(i, spec)| {
               let item = self.stack.get(i).unwrap();
-              check_type(item, &spec.elemtype)
+              spec.allowed_types()
+                  .iter()
+                  .any(|t| check_type_with_dict(item, t, &self.dictionary, def_module_ns))
           });
 
           if all_ok {
@@ -5231,7 +5447,10 @@ internally, to keep track of things like the stack, program, lists etc.
                   .enumerate()
                   .map(|(i, spec)| {
                       let item = self.stack.get(i).unwrap();
-                      let pass = check_type(item, &spec.elemtype);
+                      let pass = spec
+                          .allowed_types()
+                          .iter()
+                          .any(|t| check_type_with_dict(item, t, &self.dictionary, def_module_ns));
                       Item::derive(list!(spec.clone(), list!(pass, item.clone())))
                   })
                   .collect();
@@ -5291,6 +5510,7 @@ internally, to keep track of things like the stack, program, lists etc.
                       words: dict::Words::builtins(),
                       modules: Default::default(),
                       lingo: dict::Words::fresh(),
+                      type_oracle: None,
                   },
                   stack: Default::default(),
                   program: Default::default(),
@@ -5410,6 +5630,14 @@ internally, to keep track of things like the stack, program, lists etc.
 
           (w, Item::List(_) | Item::Program(_)) if *w == *S_LIST || *w == *S_PROGRAM => true,
 
+          (w, Item::Set(_)) if *w == *S_SET => true,
+
+          (w, Item::Nothing) if *w == *S_BOOLEAN => true,
+          (w, Item::List(l)) if *w == *S_BOOLEAN && l.is_empty() => true,
+          (w, Item::Word(wd)) if *w == *S_BOOLEAN && !wd.quoted && wd.data.as_str() == "✅" => true,
+
+          (w, Item::Assoc(_) | Item::Nothing) if *w == *S_ASSOC => true,
+
           (
               w,
               Item::Dictionary(_)
@@ -5419,7 +5647,7 @@ internally, to keep track of things like the stack, program, lists etc.
               | Item::Words(_)
               | Item::Env(_)
               | Item::Nothing,
-          ) if *w == *S_ASSOC => true,
+          ) if *w == *S_ASSOCIATIVE => true,
 
           (w, Item::Error(_)) if *w == *S_ERROR => true,
 
@@ -5448,7 +5676,30 @@ internally, to keep track of things like the stack, program, lists etc.
           }
 
           (w, Item::Env(_)) if *w == *S_ENVIRONMENT => true,
-          (_, _) => false,
+          (w, i) => {
+              if !dict::is_core_spec_type(w) {
+                  dict::default_structural_custom_type_check(i, w)
+              } else {
+                  false
+              }
+          }
+      }
+  }
+
+  /// Dictionary-aware $O(1)$ type check: uses fast-path core type matching when `w` is a core
+  /// built-in type, or delegates non-core domain type words to `dict.type_oracle` when present.
+  pub fn check_type_with_dict(
+      i: &Item,
+      w: &Word,
+      dict: &dict::Dictionary,
+      def_module_ns: &dict::Namespace,
+  ) -> bool {
+      if dict::is_core_spec_type(w) {
+          check_type(i, w)
+      } else if let Some(ref oracle) = dict.type_oracle {
+          oracle.check_custom_type(i, w, def_module_ns)
+      } else {
+          dict::default_structural_custom_type_check(i, w)
       }
   }
 
@@ -5571,6 +5822,405 @@ internally, to keep track of things like the stack, program, lists etc.
       type Error = Infallible;
       fn join(self, other: Self) -> Result<Self::Output, Self::Error> {
           Ok(other)
+      }
+  }
+
+  #[cfg(test)]
+  mod tests {
+      use super::*;
+      use std::collections::HashSet;
+      use std::sync::{Arc, Mutex};
+
+      #[test]
+      fn check_type_supports_set_and_boolean() {
+          let s = Item::Set(Arc::new(HashSet::new()));
+          assert!(check_type(&s, &S_SET));
+          assert!(check_type(&s, &S_SIZED));
+          assert!(!check_type(&s, &S_LIST));
+
+          assert!(check_type(&Item::Nothing, &S_BOOLEAN));
+          assert!(check_type(&Item::Word(fit!("✅")), &S_BOOLEAN));
+          assert!(check_type(&Item::List(Box::new(coll::List::new())), &S_BOOLEAN));
+          assert!(!check_type(&Item::Int(1), &S_BOOLEAN));
+          assert!(!check_type(&Item::Word(fit!("other")), &S_BOOLEAN));
+      }
+
+      #[test]
+      fn standalone_custom_spec_type_and_namespace_checks() {
+          crate::config::configure_platform();
+          let mut env = Environment::default();
+          serialize::parse_input(
+              &mut env,
+              r#"[[type BackupOffer] [id "o1"]] association"#.to_string(),
+          )
+          .unwrap();
+          env = futures::executor::block_on(axiom::eval(env));
+          let offer_item = env.tos().unwrap().clone();
+
+          assert!(check_type(&offer_item, &fit!("BackupOffer")));
+          assert!(!check_type(&offer_item, &fit!("Shoe")));
+          assert!(!check_type(&offer_item, &fit!("quux/BackupOffer")));
+
+          let mut env2 = Environment::default();
+          serialize::parse_input(
+              &mut env2,
+              r#"[[type quux/Order] [qty 2]] association"#.to_string(),
+          )
+          .unwrap();
+          env2 = futures::executor::block_on(axiom::eval(env2));
+          let order_item = env2.tos().unwrap().clone();
+          assert!(check_type(&order_item, &fit!("quux/Order")));
+          assert!(check_type(&order_item, &fit!("Order")));
+          assert!(!check_type(&order_item, &fit!("AAAA/Order")));
+
+          let mut env3 = Environment::default();
+          serialize::parse_input(
+              &mut env3,
+              r#"[[type Order] [_schema "quux"] [qty 2]] association"#.to_string(),
+          )
+          .unwrap();
+          env3 = futures::executor::block_on(axiom::eval(env3));
+          let schema_order_item = env3.tos().unwrap().clone();
+          assert!(check_type(&schema_order_item, &fit!("quux/Order")));
+          assert!(!check_type(&schema_order_item, &fit!("AAAA/Order")));
+      }
+
+      struct RecordingOracle {
+          expected_ns: dict::Namespace,
+          seen: Arc<Mutex<Vec<(String, dict::Namespace)>>>,
+      }
+
+      impl dict::TypeOracle for RecordingOracle {
+          fn check_custom_type(
+              &self,
+              item: &Item,
+              expected: &Word,
+              def_module_ns: &dict::Namespace,
+          ) -> bool {
+              self.seen
+                  .lock()
+                  .unwrap()
+                  .push((expected.data.to_string(), *def_module_ns));
+              ,*def_module_ns == self.expected_ns
+                  && dict::default_structural_custom_type_check(item, expected)
+          }
+      }
+
+      #[test]
+      fn dictionary_type_oracle_receives_def_module_namespace_during_eval() {
+          crate::config::configure_platform();
+          let mut env = Environment::default();
+          let mod_src = r#"[[accept-shoe [[spec [[[Shoe item]] [string]]] [definition [[id] 🔍]]]]]"#;
+          let mod_ns = env
+              .register_module_with_axioms(mod_src, &[])
+              .expect("register custom spec module");
+          let seen = Arc::new(Mutex::new(Vec::new()));
+          env.dictionary.type_oracle = Some(Arc::new(RecordingOracle {
+              expected_ns: mod_ns,
+              seen: seen.clone(),
+          }));
+
+          serialize::parse_input(
+              &mut env,
+              r#"[[type Shoe] [id "s-99"]] association accept-shoe"#.to_string(),
+          )
+          .unwrap();
+          let out = futures::executor::block_on(axiom::eval(env));
+          assert_eq!(out.tos(), Some(&"s-99".to_string().fit()));
+          assert_eq!(
+              seen.lock().unwrap().as_slice(),
+              &[("Shoe".to_string(), mod_ns)]
+          );
+
+          // Mismatched type is rejected by the oracle and produces a spec error
+          let mut bad_env = Environment::default();
+          bad_env.dictionary = out.dictionary.clone();
+          serialize::parse_input(
+              &mut bad_env,
+              r#"[[type Hat] [id "h-1"]] association accept-shoe"#.to_string(),
+          )
+          .unwrap();
+          let bad_out = futures::executor::block_on(axiom::eval(bad_env));
+          assert!(matches!(bad_out.tos(), Some(Item::Error(_))));
+      }
+
+      #[test]
+      fn union_spec_element_checks_and_roundtrips() {
+          crate::config::configure_platform();
+          let mut env = Environment::default();
+          let mod_src = r#"[[accept-union [[spec [[[[Shoe string] target]] [string]]]
+                            [definition [[string?] 🛡️ [🗑️] [[type] 🔍] ⚖️ ▶️]]]]]"#;
+          env.register_module_with_axioms(mod_src, &[])
+              .expect("register union spec module");
+
+          let spec = env
+              .dictionary
+              .get_entry(&fit!("accept-union"))
+              .and_then(|e| e.spec)
+              .expect("union spec present");
+          let roundtripped = dict::Spec::try_derive(Item::derive(spec.clone()))
+              .expect("round-trip union Spec");
+          assert_eq!(roundtripped, spec);
+          assert_eq!(roundtripped.0[0].allowed_types().len(), 2);
+
+          // Accepts [type Shoe]
+          let mut shoe_env = env.clone();
+          serialize::parse_input(
+              &mut shoe_env,
+              r#"[[type Shoe] [size 9]] association accept-union"#.to_string(),
+          )
+          .unwrap();
+          let shoe_out = futures::executor::block_on(axiom::eval(shoe_env));
+          assert_eq!(shoe_out.tos(), Some(&Item::Word(fit!("Shoe"))));
+
+          // Accepts string
+          let mut str_env = env.clone();
+          serialize::parse_input(&mut str_env, r#""air-9" accept-union"#.to_string()).unwrap();
+          let str_out = futures::executor::block_on(axiom::eval(str_env));
+          assert_eq!(str_out.tos(), Some(&"air-9".to_string().fit()));
+
+          // Rejects integer and list with match-input-spec?
+          for bad_prog in ["42 accept-union", "[1 2 3] accept-union"] {
+              let mut bad_env = env.clone();
+              serialize::parse_input(&mut bad_env, bad_prog.to_string()).unwrap();
+              let bad_out = futures::executor::block_on(axiom::eval(bad_env));
+              assert!(
+                  matches!(bad_out.tos(), Some(Item::Error(_))),
+                  "expected Error for `{bad_prog}`, got {:?}",
+                  bad_out.tos()
+              );
+          }
+      }
+
+      #[test]
+      fn association_vs_associative_check_type() {
+          crate::config::configure_platform();
+          let env = Environment::default();
+          let assoc_t = fit!("association");
+          let associative_t = fit!("associative");
+
+          let assoc_item = Item::Assoc(Arc::new(assoc::AssociationContent::default()));
+          assert!(check_type(&assoc_item, &assoc_t));
+          assert!(check_type(&assoc_item, &associative_t));
+
+          let dict_item = Item::Dictionary(Box::new(env.dictionary.clone()));
+          let env_item = Item::Env(Box::new(env.clone()));
+          let err_item = Item::Error(Error::stack_underflow());
+          let words_item = Item::Words(env.dictionary.lingo.clone());
+
+          for trait_only in [&dict_item, &env_item, &err_item, &words_item] {
+              assert!(
+                  !check_type(trait_only, &assoc_t),
+                  "trait-only associative item {:?} must not match `association`",
+                  trait_only
+              );
+              assert!(
+                  check_type(trait_only, &associative_t),
+                  "associative item {:?} must match `associative`",
+                  trait_only
+              );
+          }
+      }
+
+      #[test]
+      fn spec_element_named_param_vs_union_disambiguation() {
+          let named_item = serialize::parse("[foo bar]".to_string())
+              .unwrap()
+              .pop_front()
+              .unwrap();
+          let named = dict::SpecElement::try_derive(named_item).unwrap();
+          assert_eq!(named.elemtype, fit!("foo"));
+          assert!(named.union_types.is_empty());
+          assert_eq!(named.name, Some(fit!("bar")));
+
+          let union_item = serialize::parse("[[foo bar] target]".to_string())
+              .unwrap()
+              .pop_front()
+              .unwrap();
+          let union_el = dict::SpecElement::try_derive(union_item).unwrap();
+          assert_eq!(union_el.elemtype, fit!("foo"));
+          assert_eq!(union_el.union_types, vec![fit!("foo"), fit!("bar")]);
+          assert_eq!(union_el.name, Some(fit!("target")));
+
+          let unnamed_union_item = serialize::parse("[[foo bar]]".to_string())
+              .unwrap()
+              .pop_front()
+              .unwrap();
+          assert!(dict::SpecElement::try_derive(unnamed_union_item).is_err());
+      }
+
+      #[test]
+      fn all_default_dictionary_specs_roundtrip_and_have_no_type_name_collisions() {
+          crate::config::configure_platform();
+          let env = Environment::default();
+          for (word, entry) in env.dictionary.words.iter() {
+              let Some(spec) = &entry.spec else {
+                  continue;
+              };
+              let roundtripped = dict::Spec::try_derive(Item::derive(spec.clone()))
+                  .unwrap_or_else(|e| panic!("word {:?} spec failed roundtrip: {:?}", word, e));
+              assert_eq!(
+                  &roundtripped, spec,
+                  "word {:?} spec did not roundtrip identically",
+                  word
+              );
+              for el in spec.0.iter().chain(spec.1.iter()) {
+                  if el.union_types.is_empty() {
+                      if let Some(name) = el.name {
+                          assert!(
+                              !(dict::is_core_spec_type(&name) && name != el.elemtype),
+                              "word {:?} has suspicious SpecElement [{:?} {:?}] whose param name is a different core spec type",
+                              word,
+                              el.elemtype,
+                              name
+                          );
+                      }
+                  }
+              }
+          }
+      }
+
+      fn eval_with_default(base: &Environment, src: &str) -> Environment {
+          let mut env = base.clone();
+          serialize::parse_input(&mut env, src.to_string()).unwrap();
+          futures::executor::block_on(axiom::eval(env))
+      }
+
+      #[test]
+      fn tightened_core_and_stdlib_union_specs_enforce_runtime_types() {
+          crate::config::configure_platform();
+          let base = Environment::default();
+
+          // xor
+          assert_eq!(eval_with_default(&base, "10 12 xor").tos(), Some(&Item::Int(6)));
+          let xor_bytes = eval_with_default(&base, r#""foo" encode "bar" encode xor"#);
+          assert!(matches!(xor_bytes.tos(), Some(Item::Bytes(_))));
+          assert!(matches!(eval_with_default(&base, "10 xor").tos(), Some(Item::Error(_))));
+          assert!(matches!(eval_with_default(&base, r#""a" "b" xor"#).tos(), Some(Item::Error(_))));
+
+          // character
+          assert_eq!(
+              eval_with_default(&base, "97 character").tos(),
+              Some(&Item::Char('a'))
+          );
+          assert_eq!(
+              eval_with_default(&base, r"\a character").tos(),
+              Some(&Item::Char('a'))
+          );
+          assert!(matches!(
+              eval_with_default(&base, r#""a" character"#).tos(),
+              Some(Item::Error(_))
+          ));
+
+          // number
+          assert_eq!(
+              eval_with_default(&base, r#""12" number"#).tos(),
+              Some(&Item::Int(12))
+          );
+          assert_eq!(
+              eval_with_default(&base, r"\a number").tos(),
+              Some(&Item::Int(97))
+          );
+          assert!(matches!(
+              eval_with_default(&base, "[1] number").tos(),
+              Some(Item::Error(_))
+          ));
+
+          // word
+          assert_eq!(
+              eval_with_default(&base, r#""foo" word"#).tos(),
+              Some(&Item::Word(fit!("foo")))
+          );
+          assert_eq!(
+              eval_with_default(&base, "[foo] word").tos(),
+              Some(&Item::Word(fit!("foo")))
+          );
+          assert!(matches!(
+              eval_with_default(&base, "42 word").tos(),
+              Some(Item::Error(_))
+          ));
+
+          // remove
+          assert_eq!(
+              eval_with_default(&base, "[1 2] 1 remove").tos(),
+              Some(&list!(Item::Int(2)).fit())
+          );
+          assert!(matches!(
+              eval_with_default(&base, r#""abc" \a remove"#).tos(),
+              Some(Item::Error(_))
+          ));
+          assert!(matches!(
+              eval_with_default(&base, r#""abc" encode 97 remove"#).tos(),
+              Some(Item::Error(_))
+          ));
+
+          // disassemble
+          assert!(matches!(
+              eval_with_default(&base, "[1 2 +] disassemble").tos(),
+              Some(Item::List(_))
+          ));
+          assert!(matches!(
+              eval_with_default(&base, "[+] 🍫 disassemble").tos(),
+              Some(Item::List(_))
+          ));
+          assert!(matches!(
+              eval_with_default(&base, "42 disassemble").tos(),
+              Some(Item::Error(_))
+          ));
+
+          // prepend
+          assert_eq!(
+              eval_with_default(&base, "[1 2] 0 prepend").tos(),
+              Some(&list!(Item::Int(0), Item::Int(1), Item::Int(2)).fit())
+          );
+          assert_eq!(
+              eval_with_default(&base, r#""oo" \f prepend"#).tos(),
+              Some(&"foo".to_string().fit())
+          );
+          assert!(matches!(
+              eval_with_default(&base, r#""oo" encode 102 prepend"#).tos(),
+              Some(Item::Error(_))
+          ));
+
+          // 🔍 / get excludes set
+          assert!(matches!(
+              eval_with_default(&base, "[1 2 3] set [0] 🔍").tos(),
+              Some(Item::Error(_))
+          ));
+
+          // assign
+          assert!(matches!(
+              eval_with_default(&base, "[[a 1]] association [b] 2 assign").tos(),
+              Some(Item::Assoc(_))
+          ));
+          assert!(matches!(
+              eval_with_default(&base, r#""abc" [0] \x assign"#).tos(),
+              Some(Item::Error(_))
+          ));
+
+          // unassign
+          assert!(matches!(
+              eval_with_default(&base, "[[a 1]] association [a] unassign").tos(),
+              Some(Item::Assoc(_))
+          ));
+          assert!(matches!(
+              eval_with_default(&base, "[[a 1]] association 1 unassign").tos(),
+              Some(Item::Error(_))
+          ));
+
+          // error
+          assert_eq!(
+              eval_with_default(&base, r#""boom" error error?"#).tos(),
+              Some(&fit!("✅"))
+          );
+          assert_eq!(
+              eval_with_default(&base, "[boom] 🍫 error error?").tos(),
+              Some(&fit!("✅"))
+          );
+          assert!(matches!(
+              eval_with_default(&base, "42 error").tos(),
+              Some(Item::Error(_))
+          ));
       }
   }
 
@@ -8081,6 +8731,24 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           entries.push(("graph-node", Box::leak(Box::new(f_stack2(db::graph_node)))));
           entries.push(("graph-edge", Box::leak(Box::new(f_stack2(db::graph_edge)))));
           entries.push(("graph-tombstone", Box::leak(Box::new(f_stack2(db::graph_tombstone)))));
+          entries.push((
+              "graph-view-ensure",
+              Box::leak(Box::new(f_stack2(
+                  crate::types::container::pipe::materialize::graph_view_ensure,
+              ))),
+          ));
+          entries.push((
+              "graph-view-apply",
+              Box::leak(Box::new(f_stack3(
+                  crate::types::container::pipe::materialize::graph_view_apply,
+              ))),
+          ));
+          entries.push((
+              "graph-view-step",
+              Box::leak(Box::new(f_async2_push(
+                  crate::types::container::pipe::materialize::graph_view_step,
+              ))),
+          ));
           entries.push(("stream-seal", Box::leak(Box::new(f_stack3(db::stream_seal)))));
           entries.push(("stream-chunk", Box::leak(Box::new(f_stack3(db::stream_chunk)))));
           entries.push(("stream-ingest", Box::leak(Box::new(f_stack3(db::stream_ingest)))));
@@ -8865,7 +9533,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
                       };
                       if let Some(dfn) = definition {
                           if let Some(spec) = &dfn.spec {
-                              if let Err(e) = env.check_input_spec(&spec.0) {
+                              if let Err(e) = env.check_input_spec_in_ns(&spec.0, &dfn.namespace) {
                                   env.push_err(e);
                                   return StepResult::Done;
                               }
@@ -9038,7 +9706,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
       }
   }
 
-  fn get_error(env: &Environment) -> Option<Error> {
+  pub(crate) fn get_error(env: &Environment) -> Option<Error> {
       env.tos().and_then(|i| match i {
           Item::Error(e) => Some(e.clone()),
           _ => None,
@@ -13018,7 +13686,7 @@ Implement the =handoff= type
       }
   }
 
-  fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
+  pub(crate) fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
       let path = resolve_db_path()?;
       let shared = open_shared_store(&path)?;
       let mut guard = shared
@@ -13104,7 +13772,7 @@ Implement the =handoff= type
       Ok(map)
   }
 
-  fn key_item_to_string(k: &assoc::KeyItem) -> Result<String, Error> {
+  pub(crate) fn key_item_to_string(k: &assoc::KeyItem) -> Result<String, Error> {
       match k {
           assoc::KeyItem::String(s) => Ok(s.to_string()),
           assoc::KeyItem::Word(w) => Ok(w.data.to_string()),
@@ -13240,7 +13908,7 @@ Implement the =handoff= type
       Ok(ed25519_dalek_v2_key::SigningKey::from_bytes(&arr))
   }
 
-  fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
+  pub(crate) fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
       let k = assoc::KeyItem::try_derive(key)?;
       match a.get(&k) {
           Some(v) => {
@@ -14292,7 +14960,13 @@ Implement the =handoff= type
           Item::String(s) => graph_store::decode_digest_32(s.as_str()).map_err(store_err)?,
           other => {
               let a = assoc::Associative::try_derive(other)?;
-              if let Some(rid_v) = a.get(&fit!("root-id")) {
+              if let Some(addr_v) = a
+                  .get(&fit!("address"))
+                  .or_else(|| a.get(&fit!("root_address")))
+              {
+                  let s = String::try_derive(addr_v)?;
+                  graph_store::decode_digest_32(s.trim()).map_err(store_err)?
+              } else if let Some(rid_v) = a.get(&fit!("root-id")) {
                   let b: Bytes = rid_v.try_fit()?;
                   b.try_into()
                       .map_err(|_| db_err("root_id must be 32 bytes"))?
@@ -14322,7 +14996,7 @@ Implement the =handoff= type
                       .map_err(|_| db_err("pubkey must be 32 bytes"))?
               } else {
                   return Err(db_err(
-                      "identity-status assoc requires [root-id], [script-hash], [public], or [pubkey]",
+                      "identity-status assoc requires [address], [root-id], [script-hash], [public], or [pubkey]",
                   ));
               }
           }
@@ -15969,6 +16643,77 @@ Implement the =handoff= type
       }
   }
 
+  const DHT_BACKOFF_SCHEDULE: &[Duration] = &[
+      Duration::from_secs(15),
+      Duration::from_secs(60),
+      Duration::from_secs(5 * 60),
+      Duration::from_secs(20 * 60),
+      Duration::from_secs(60 * 60),
+  ];
+
+  fn dht_backoff_delay(step: u8) -> Duration {
+      let idx = (step as usize).min(DHT_BACKOFF_SCHEDULE.len() - 1);
+      DHT_BACKOFF_SCHEDULE[idx]
+  }
+
+  fn schedule_stream_dht_and_peers(
+      stream_id: &str,
+      st: &mut TrackedStream,
+      connected: &[PeerId],
+      unsynced: &[PeerId],
+      inflight_heads: &HashMap<OutboundRequestId, (PeerId, String)>,
+      local_tree_size: u64,
+      now: tokio::time::Instant,
+      low_power_idle: bool,
+      queries_to_send: &mut Vec<(PeerId, String, u64)>,
+      dht_queries: &mut Vec<(String, [u8; 32])>,
+      next_dht_wait: &mut Option<Duration>,
+  ) {
+      let skip_dht = low_power_idle && st.last_dht_query.is_some();
+      let any_inflight = inflight_heads.values().any(|(_, s)| s == stream_id);
+      let waiting_direct = st.last_dht_query.is_none()
+          && (!unsynced.is_empty() || any_inflight)
+          && st
+              .watch_started_at
+              .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+      if waiting_direct {
+          let rem = Duration::from_millis(500)
+              .saturating_sub(now.duration_since(st.watch_started_at.unwrap()));
+          *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
+      } else if !skip_dht {
+          match st.last_dht_query {
+              None => {
+                  st.last_dht_query = Some(now);
+                  st.dht_backoff_step = 0;
+                  dht_queries.push((stream_id.to_string(), derive_dht_key(stream_id)));
+                  let wait = dht_backoff_delay(0);
+                  *next_dht_wait = Some(next_dht_wait.map_or(wait, |cur| cur.min(wait)));
+              }
+              Some(last_t) => {
+                  let interval = dht_backoff_delay(st.dht_backoff_step);
+                  let elapsed = now.duration_since(last_t);
+                  if elapsed >= interval {
+                      st.last_dht_query = Some(now);
+                      st.dht_backoff_step =
+                          (st.dht_backoff_step + 1).min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
+                      st.synced_peers.clear();
+                      for &pid in connected {
+                          if !unsynced.contains(&pid) {
+                              queries_to_send.push((pid, stream_id.to_string(), local_tree_size));
+                          }
+                      }
+                      dht_queries.push((stream_id.to_string(), derive_dht_key(stream_id)));
+                      let next_int = dht_backoff_delay(st.dht_backoff_step);
+                      *next_dht_wait = Some(next_dht_wait.map_or(next_int, |cur| cur.min(next_int)));
+                  } else {
+                      let rem = interval.saturating_sub(elapsed);
+                      *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
+                  }
+              }
+          }
+      }
+  }
+
   #[derive(Default)]
   struct TrackedStream {
       shared: bool,
@@ -15980,7 +16725,8 @@ Implement the =handoff= type
       has_local_head: bool,
       has_missing_chunks: bool,
       last_dht_query: Option<tokio::time::Instant>,
-      dht_backoff: Duration,
+      dht_backoff_step: u8,
+      watch_started_at: Option<tokio::time::Instant>,
       peer_chunks: HashMap<PeerId, HashSet<u64>>,
       inflight_chunks: HashMap<OutboundRequestId, (String, Vec<u64>)>,
       inflight_indices: HashSet<u64>,
@@ -16907,7 +17653,7 @@ Implement the =handoff= type
 
                       let mut has_missing_chunks_any = false;
                       let mut has_unsynced_connected = false;
-                      let mut has_fast_dht_retry = false;
+                      let mut next_dht_wait: Option<Duration> = None;
                       let mut fast_relay_wait: Option<Duration> = None;
 
                       if connected.is_empty() {
@@ -17149,7 +17895,13 @@ Implement the =handoff= type
                           let mut chunk_batches: Vec<(PeerId, String, Vec<u64>)> = Vec::new();
 
                           for (stream_id, st) in tracked.iter_mut() {
-                              if st.shared && st.provide_dht && !st.providing_started {
+                              if !connected.is_empty()
+                                  && st.shared
+                                  && st.provide_dht
+                                  && st.has_local_head
+                                  && !st.has_missing_chunks
+                                  && !st.providing_started
+                              {
                                   let dht_key = RecordKey::new(&derive_dht_key(stream_id));
                                   if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                       st.providing_started = true;
@@ -17180,28 +17932,24 @@ Implement the =handoff= type
                                   } else {
                                       0
                                   };
-                                  for pid in unsynced {
+                                  for &pid in &unsynced {
                                       queries_to_send.push((pid, stream_id.clone(), local_tree_size));
                                   }
 
-                                  if !st.has_local_head {
-                                      let skip_dht = low_power_idle && st.last_dht_query.is_some();
-                                      if !skip_dht {
-                                          let min_interval = st.dht_backoff.max(Duration::from_secs(2));
-                                          let dht_due = st
-                                              .last_dht_query
-                                              .is_none_or(|t| now.duration_since(t) >= min_interval);
-                                          if dht_due {
-                                              st.last_dht_query = Some(now);
-                                              st.dht_backoff =
-                                                  (min_interval * 2).min(Duration::from_secs(600));
-                                              dht_queries
-                                                  .push((stream_id.clone(), derive_dht_key(stream_id)));
-                                          }
-                                          if st.dht_backoff < Duration::from_secs(30) {
-                                              has_fast_dht_retry = true;
-                                          }
-                                      }
+                                  if !st.has_local_head && !connected.is_empty() {
+                                      schedule_stream_dht_and_peers(
+                                          stream_id,
+                                          st,
+                                          &connected,
+                                          &unsynced,
+                                          &inflight_heads,
+                                          0,
+                                          now,
+                                          low_power_idle,
+                                          &mut queries_to_send,
+                                          &mut dht_queries,
+                                          &mut next_dht_wait,
+                                      );
                                   }
                                   continue;
                               }
@@ -17218,38 +17966,15 @@ Implement the =handoff= type
                               };
                               st.has_local_head = local_tree_size > 0;
                               st.has_missing_chunks = !missing.is_empty();
-                              if st.has_missing_chunks {
-                                  has_missing_chunks_any = true;
-                              }
 
-                              if local_tree_size == 0 || !missing.is_empty() {
-                                  let min_interval = if !missing.is_empty() {
-                                      Duration::from_secs(2)
-                                  } else {
-                                      st.dht_backoff.max(Duration::from_secs(2))
-                                  };
-                                  let dht_due = st
-                                      .last_dht_query
-                                      .is_none_or(|t| now.duration_since(t) >= min_interval);
-                                  if dht_due {
-                                      st.last_dht_query = Some(now);
-                                      if missing.is_empty() {
-                                          st.dht_backoff =
-                                              (min_interval * 2).min(Duration::from_secs(600));
-                                      } else {
-                                          st.dht_backoff = Duration::from_secs(2);
-                                      }
-                                      dht_queries.push((stream_id.clone(), derive_dht_key(stream_id)));
-                                  }
-                                  for pid in unsynced {
-                                      queries_to_send.push((pid, stream_id.clone(), local_tree_size));
-                                  }
-                              }
-
+                              let mut any_connected_provider = !st.inflight_chunks.is_empty();
                               if !missing.is_empty() {
                                   for (&pid, have_set) in &st.peer_chunks {
                                       if !connected.contains(&pid) {
                                           continue;
+                                      }
+                                      if missing.iter().any(|idx| have_set.contains(idx)) {
+                                          any_connected_provider = true;
                                       }
                                       let batch: Vec<u64> = missing
                                           .iter()
@@ -17265,6 +17990,32 @@ Implement the =handoff= type
                                           }
                                           chunk_batches.push((pid, stream_id.clone(), batch));
                                       }
+                                  }
+                              }
+                              if st.has_missing_chunks && any_connected_provider {
+                                  has_missing_chunks_any = true;
+                              }
+
+                              if local_tree_size == 0 || !missing.is_empty() {
+                                  for &pid in &unsynced {
+                                      queries_to_send.push((pid, stream_id.clone(), local_tree_size));
+                                  }
+                                  if (local_tree_size == 0 || !any_connected_provider)
+                                      && !connected.is_empty()
+                                  {
+                                      schedule_stream_dht_and_peers(
+                                          stream_id,
+                                          st,
+                                          &connected,
+                                          &unsynced,
+                                          &inflight_heads,
+                                          local_tree_size,
+                                          now,
+                                          low_power_idle,
+                                          &mut queries_to_send,
+                                          &mut dht_queries,
+                                          &mut next_dht_wait,
+                                      );
                                   }
                               }
                           }
@@ -17415,7 +18166,7 @@ Implement the =handoff= type
                           has_missing_chunks_any,
                           has_unsynced_connected,
                           false,
-                          has_fast_dht_retry,
+                          false,
                           connected.is_empty(),
                           net_snap.online,
                           !relay_hubs.is_empty()
@@ -17423,10 +18174,15 @@ Implement the =handoff= type
                               || !peer_book.is_empty(),
                           low_power_relay_backoff_secs,
                       );
-                      let next_delay = match fast_relay_wait {
+                      let mut next_delay = match fast_relay_wait {
                           Some(d) => base_delay.min(d.max(Duration::from_millis(100))),
                           None => base_delay,
                       };
+                      if !low_power_idle {
+                          if let Some(d) = next_dht_wait {
+                              next_delay = next_delay.min(d.max(Duration::from_millis(100)));
+                          }
+                      }
                       maint_sleep.as_mut().reset(now + next_delay);
                   }
                   cmd_opt = cmd_rx.recv() => {
@@ -17695,11 +18451,28 @@ Implement the =handoff= type
                               }
                           }
                           PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
+                              let (local_tree_size, has_missing) = store_actor
+                                  .lock()
+                                  .ok()
+                                  .map(|g| {
+                                      let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                      let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                      (ts, miss)
+                                  })
+                                  .unwrap_or((0, false));
+                              let has_peers = swarm.connected_peers().next().is_some();
                               let subs_to_push = {
                                   let st = tracked.entry(stream_id.clone()).or_default();
                                   st.shared = true;
                                   st.provide_dht = provide_dht;
-                                  if provide_dht {
+                                  st.has_local_head = local_tree_size > 0;
+                                  st.has_missing_chunks = has_missing;
+                                  if provide_dht
+                                      && has_peers
+                                      && st.has_local_head
+                                      && !st.has_missing_chunks
+                                      && !st.providing_started
+                                  {
                                       let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                                       if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                           st.providing_started = true;
@@ -17743,24 +18516,30 @@ Implement the =handoff= type
                                   .unwrap_or((0, false));
                               let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                               let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
+                              let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
+                              let now = tokio::time::Instant::now();
                               let st = tracked.entry(stream_id.clone()).or_default();
                               st.want_sync = true;
                               st.has_local_head = local_tree_size > 0;
                               st.has_missing_chunks = has_missing;
-                              st.dht_backoff = Duration::from_secs(2);
+                              if was_watching {
+                                  st.synced_peers.clear();
+                              }
+                              st.watch_started_at = Some(now);
+                              st.dht_backoff_step = 0;
+                              st.last_dht_query = None;
                               if share {
                                   st.shared = true;
                                   st.provide_dht = true;
                               }
-                              if st.provide_dht && swarm.behaviour_mut().kad.start_providing(dht_key.clone()).is_ok() {
+                              if !connected.is_empty()
+                                  && st.provide_dht
+                                  && st.has_local_head
+                                  && !st.has_missing_chunks
+                                  && !st.providing_started
+                                  && swarm.behaviour_mut().kad.start_providing(dht_key).is_ok()
+                              {
                                   st.providing_started = true;
-                              }
-                              if !connected.is_empty() {
-                                  st.last_dht_query = Some(tokio::time::Instant::now());
-                                  let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
-                                  dht_query_streams.insert(qid, stream_id.clone());
-                              } else {
-                                  st.last_dht_query = None;
                               }
 
                               for pid in connected {
@@ -17772,7 +18551,7 @@ Implement the =handoff= type
                                       local_tree_size,
                                   );
                               }
-                              schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(500));
+                              schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(200));
                               let _ = reply.send(Ok(()));
                           }
                           PeerCommand::UnwatchStream { stream_id, reply } => {
@@ -17782,8 +18561,14 @@ Implement the =handoff= type
                               let _ = reply.send(());
                           }
                           PeerCommand::NotifyLocalHead { stream_id, head } => {
+                              let has_peers = swarm.connected_peers().next().is_some();
                               let st = tracked.entry(stream_id.clone()).or_default();
-                              if st.provide_dht && !st.providing_started {
+                              st.has_local_head = true;
+                              if has_peers
+                                  && st.provide_dht
+                                  && !st.has_missing_chunks
+                                  && !st.providing_started
+                              {
                                   let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                                   if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                                       st.providing_started = true;
@@ -17805,7 +18590,8 @@ Implement the =handoff= type
                               let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                               let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                               let st = tracked.entry(stream_id.clone()).or_default();
-                              st.dht_backoff = Duration::from_secs(2);
+                              st.dht_backoff_step = 0;
+                              st.synced_peers.clear();
                               if !connected.is_empty() {
                                   st.last_dht_query = Some(tokio::time::Instant::now());
                                   let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
@@ -18059,19 +18845,21 @@ Implement the =handoff= type
                                       .send_request(&peer_id, StreamWireRequest::GetPeers);
                               }
 
-                              // Start any deferred Kademlia provider announcements and query active streams on newly connected peer!
+                              // Start any deferred Kademlia provider announcements and query active streams on newly connected peer first!
                               let mut to_query = Vec::new();
                               let mut to_provide = Vec::new();
-                              let mut to_find_providers = Vec::new();
                               for (sid, st) in tracked.iter_mut() {
-                                  if st.shared && st.provide_dht && !st.providing_started {
+                                  if st.shared
+                                      && st.provide_dht
+                                      && st.has_local_head
+                                      && !st.has_missing_chunks
+                                      && !st.providing_started
+                                  {
                                       to_provide.push(sid.clone());
-                                      st.providing_started = true;
                                   }
                                   if st.want_sync {
-                                      if st.last_dht_query.is_none() {
-                                          st.last_dht_query = Some(now);
-                                          to_find_providers.push(sid.clone());
+                                      if st.last_dht_query.is_none() && !st.has_local_head {
+                                          st.watch_started_at = Some(now);
                                       }
                                       let kts = if st.has_local_head {
                                           store_actor
@@ -18086,12 +18874,18 @@ Implement the =handoff= type
                                   }
                               }
                               for sid in to_provide {
-                                  let _ = swarm.behaviour_mut().kad.start_providing(RecordKey::new(&derive_dht_key(&sid)));
+                                  if swarm
+                                      .behaviour_mut()
+                                      .kad
+                                      .start_providing(RecordKey::new(&derive_dht_key(&sid)))
+                                      .is_ok()
+                                  {
+                                      if let Some(st) = tracked.get_mut(&sid) {
+                                          st.providing_started = true;
+                                      }
+                                  }
                               }
-                              for sid in to_find_providers {
-                                  let qid = swarm.behaviour_mut().kad.get_providers(RecordKey::new(&derive_dht_key(&sid)));
-                                  dht_query_streams.insert(qid, sid);
-                              }
+                              let had_queries = !to_query.is_empty();
                               for (sid, kts) in to_query {
                                   send_get_head_dedup(
                                       &mut swarm,
@@ -18100,6 +18894,9 @@ Implement the =handoff= type
                                       sid,
                                       kts,
                                   );
+                              }
+                              if had_queries {
+                                  schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(200));
                               }
                               let blobs_to_provide: Vec<Hash> = shared_blobs
                                   .iter()
@@ -18158,6 +18955,12 @@ Implement the =handoff= type
                                   }
                               });
                               if count == 0 {
+                                  for st in tracked.values_mut() {
+                                      st.providing_started = false;
+                                  }
+                                  for started in shared_blobs.values_mut() {
+                                      *started = false;
+                                  }
                                   low_power_relay_backoff_secs = 15;
                                   last_low_power_relay_dial = None;
                                   schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(1));
@@ -18248,6 +19051,7 @@ Implement the =handoff= type
                                       }
                                   }
                               }
+                              schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(50));
                           }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
                               current_nat_status = new;
@@ -18469,16 +19273,25 @@ Implement the =handoff= type
                                       ) {
                                           schedule_maint_soon(
                                               maint_sleep.as_mut(),
-                                              Duration::from_millis(500),
+                                              Duration::from_millis(50),
                                           );
                                       }
                                   }
                               }
                           }
                           SwarmEvent::Behaviour(SubverseBehaviourEvent::StreamRr(request_response::Event::OutboundFailure { peer, request_id, .. })) => {
-                              inflight_heads.remove(&request_id);
+                              let failed_head_sid = inflight_heads.remove(&request_id).map(|(_, sid)| sid);
                               finish_failed_kv_req(&mut pending_get_records, None, request_id);
                               let mut released_chunks = false;
+                              if let Some(sid) = failed_head_sid {
+                                  if !inflight_heads.values().any(|(_, s)| s == &sid)
+                                      && tracked.get(&sid).is_some_and(|st| {
+                                          st.want_sync && !st.has_local_head && st.last_dht_query.is_none()
+                                      })
+                                  {
+                                      released_chunks = true;
+                                  }
+                              }
                               for st in tracked.values_mut() {
                                   if let Some((_, indices)) = st.inflight_chunks.remove(&request_id) {
                                       released_chunks = true;
@@ -18800,7 +19613,16 @@ Implement the =handoff= type
 
               st.has_local_head = new_ts > 0;
               st.has_missing_chunks = !missing.is_empty();
+              if new_ts > prev_ts {
+                  st.dht_backoff_step = 0;
+              }
               needs_fast_maint = st.has_missing_chunks;
+              if !st.has_local_head
+                  && st.last_dht_query.is_none()
+                  && !inflight_heads.values().any(|(_, s)| s == &stream_id)
+              {
+                  needs_fast_maint = true;
+              }
               if new_ts != prev_ts {
                   db::notify_local_stream(db_path, &stream_id);
               }
@@ -18868,8 +19690,16 @@ Implement the =handoff= type
               if let Some(st) = tracked.get_mut(&stream_id) {
                   st.has_local_head = new_ts > 0;
                   st.has_missing_chunks = !remaining_missing.is_empty();
+                  if !chunks.is_empty() {
+                      st.dht_backoff_step = 0;
+                  }
                   needs_fast_maint = st.has_missing_chunks;
-                  if st.shared && st.provide_dht && !st.providing_started {
+                  if st.shared
+                      && st.provide_dht
+                      && st.has_local_head
+                      && !st.has_missing_chunks
+                      && !st.providing_started
+                  {
                       let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                       if swarm.behaviour_mut().kad.start_providing(dht_key).is_ok() {
                           st.providing_started = true;
@@ -19912,6 +20742,7 @@ Implement the =handoff= type
                   }
                   let h = db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?;
                   let meta = db::read_first_stream_item(&store, &stream_id);
+                  let _ = store.set_stream_followed(&stream_id, true, true);
                   (h, meta)
               };
               peer.share_stream(stream_id.clone(), true).await?;
@@ -20151,6 +20982,9 @@ Implement the =handoff= type
                       (h, meta)
                   };
                   if opts.share {
+                      if let Ok(store) = peer.store.lock() {
+                          let _ = store.set_stream_followed(existing_id, true, opts.provide_dht);
+                      }
                       peer.share_stream(existing_id.clone(), opts.provide_dht)
                           .await?;
                   }
@@ -20289,6 +21123,9 @@ Implement the =handoff= type
           };
 
           if opts.share {
+              if let Ok(store) = peer.store.lock() {
+                  let _ = store.set_stream_followed(&stream_id, true, opts.provide_dht);
+              }
               peer.share_stream(stream_id.clone(), opts.provide_dht)
                   .await?;
           }
@@ -22745,6 +23582,16 @@ Implement the =handoff= type
           });
 
           let _ = std::fs::remove_dir_all(&tmp_dir);
+      }
+
+      #[test]
+      fn dht_backoff_schedule_follows_15s_1m_5m_20m_1h() {
+          assert_eq!(dht_backoff_delay(0), Duration::from_secs(15));
+          assert_eq!(dht_backoff_delay(1), Duration::from_secs(60));
+          assert_eq!(dht_backoff_delay(2), Duration::from_secs(300));
+          assert_eq!(dht_backoff_delay(3), Duration::from_secs(1200));
+          assert_eq!(dht_backoff_delay(4), Duration::from_secs(3600));
+          assert_eq!(dht_backoff_delay(5), Duration::from_secs(3600));
       }
   }
 #+end_src
