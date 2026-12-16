@@ -13,7 +13,6 @@ use std::future;
 use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
 
@@ -228,87 +227,142 @@ impl From<flume::SendError<Item>> for error::Error {
     }
 }
 
-enum ChannelOp<T> {
-    Send(Arc<flume::Sender<T>>, T),
-    Receive(Arc<flume::Receiver<T>>),
+enum AttendOp {
+    Send(flume::Sender<Item>, Item),
+    Receive(flume::Receiver<Item>),
 }
 
-/// Given a list of pipes (channels) on top of stack, use flume's
-/// selector to choose the next ready pipe.  A pipe means it's a
-/// receive, a pipe/item pair means it's a send.
-pub fn select(i: Item) -> axiom::ItemResult {
-    let l = coll::List::try_derive(i)?;
+/// Asynchronous multi-pipe multiplexor (`attend`): takes a list of pipes (receive)
+/// or `[handoff item]` pairs (send), yields cooperatively on the async runtime, and
+/// pushes `[ready_pipe item_or_nothing]` (or `ready_pipe` for sends).
+pub fn attend(env: &mut Environment) -> types::StepResult {
+    let Some(tos) = env.stack.pop_front() else {
+        env.push_err(error::Error::stack_underflow());
+        return types::StepResult::Done;
+    };
+    let l = match coll::List::try_derive(tos) {
+        Ok(l) => l,
+        Err(e) => {
+            env.push_err(e);
+            return types::StepResult::Done;
+        }
+    };
+    if l.is_empty() {
+        env.push_err(error::Error::short_list(1));
+        return types::StepResult::Done;
+    }
     let original = l.clone();
 
-    //Create references out of any [pipe item] pairs
-    let lr = l
+    let ops = match l
         .iter()
         .cloned()
-        .map(move |i| match i {
-            Item::Handoff(p) => Ok(ChannelOp::Receive(Arc::new(p.receiver.unwrap()))),
+        .map(|i| match i {
+            Item::Handoff(p) => p
+                .receiver
+                .ok_or_else(|| pipe::closed_error(false))
+                .map(AttendOp::Receive),
 
-            // Handle timeout channels - start the timer and add receive op
+            // Start timer pipes immediately before registering receive futures.
             Item::Timer(t) => {
                 let mut t = t.clone();
                 t.start();
-                Ok(ChannelOp::Receive(Arc::new(t.receiver.unwrap())))
+                Ok(AttendOp::Receive(t.receiver.unwrap()))
             }
-            Item::Watch(w) => Ok(ChannelOp::Receive(Arc::new(w.receiver.clone()))),
-            Item::Task(t) => Ok(ChannelOp::Receive(Arc::new(t.receiver.clone()))),
+            Item::Watch(w) => Ok(AttendOp::Receive(w.receiver.clone())),
+            Item::Task(t) => Ok(AttendOp::Receive(t.receiver.clone())),
             #[cfg(feature = "database")]
-            Item::GraphWatch(g) => Ok(ChannelOp::Receive(Arc::new(g.receiver.clone()))),
+            Item::GraphWatch(g) => Ok(AttendOp::Receive(g.receiver.clone())),
             i => {
-                let l = coll::List::try_derive(i.clone())?;
-                let p = l.front();
-                let i = l.get(1);
-                match (p, i) {
-                    (Some(p), Some(i)) => match (p, i) {
-                        (Item::Handoff(p), i) => Ok(ChannelOp::Send(
-                            Arc::new(p.sender.clone().unwrap()),
-                            i.clone(),
-                        )),
-
-                        (p, _i) => Err(error::Error::expected(fit!("handoff"), p.clone())),
-                    },
+                let pair = coll::List::try_derive(i)?;
+                let p = pair.front();
+                let val = pair.get(1);
+                match (p, val) {
+                    (Some(Item::Handoff(p)), Some(val)) => p
+                        .sender
+                        .clone()
+                        .ok_or_else(|| pipe::closed_error(true))
+                        .map(|s| AttendOp::Send(s, val.clone())),
+                    (Some(p), Some(_)) => Err(error::Error::expected(fit!("handoff"), p.clone())),
                     _ => Err(error::Error::short_list(2)),
                 }
             }
         })
-        .collect::<Result<Vec<ChannelOp<Item>>, error::Error>>()?;
+        .collect::<Result<Vec<AttendOp>, error::Error>>()
+    {
+        Ok(ops) => ops,
+        Err(e) => {
+            env.push_err(e);
+            return types::StepResult::Done;
+        }
+    };
 
-    let (res, idx) = {
-        let mut selector = flume::Selector::new();
+    let mut env_owned = std::mem::replace(env, Environment::empty());
+    types::StepResult::Async(Box::pin(async move {
+        // Flush any task woken into the current Tokio worker's LIFO slot before awaiting.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::yield_now().await;
+        }
 
-        // loop over the operations and add them to the selector. Each one
-        // returns the original index in the list, so we can use that to
-        // fetch the original item from the list.
-        for (idx, item) in lr.iter().enumerate() {
-            let idx_clone = idx;
-            match item {
-                ChannelOp::Receive(r) => {
-                    selector = selector.recv(r, move |i| {
-                        (i.map(Some).map_err(error::Error::from), idx_clone)
-                    });
-                }
-                ChannelOp::Send(s, i) => {
-                    selector = selector.send(s, i.clone(), move |i| {
-                        (i.map(|_| None).map_err(error::Error::from), idx)
-                    });
+        if !ops.iter().any(|op| matches!(op, AttendOp::Send(..))) {
+            let futs: Vec<Pin<Box<dyn future::Future<Output = (Item, usize)> + Send>>> = ops
+                .into_iter()
+                .enumerate()
+                .map(|(idx, op)| match op {
+                    AttendOp::Receive(r) => {
+                        let fut: Pin<Box<dyn future::Future<Output = (Item, usize)> + Send>> =
+                            Box::pin(async move {
+                                let item = r.into_recv_async().await.unwrap_or_default();
+                                (item, idx)
+                            });
+                        fut
+                    }
+                    AttendOp::Send(..) => unreachable!(),
+                })
+                .collect();
+            let ((item, idx), _, _) = futures::future::select_all(futs).await;
+            let selected = original.get(idx).unwrap().clone();
+            let out: Item = coll::List::derive_iter(vec![selected, item]).fit();
+            env_owned.push(out);
+            return env_owned;
+        }
+
+        let run_selector = move || -> (Result<Option<Item>, error::Error>, usize) {
+            let mut selector = flume::Selector::new();
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    AttendOp::Receive(r) => {
+                        selector = selector.recv(r, move |res| match res {
+                            Ok(v) => (Ok(Some(v)), idx),
+                            Err(_) => (Ok(Some(Item::default())), idx),
+                        });
+                    }
+                    AttendOp::Send(s, i) => {
+                        selector = selector.send(s, i.clone(), move |res| {
+                            (res.map(|_| None).map_err(error::Error::from), idx)
+                        });
+                    }
                 }
             }
-        }
+            selector.wait()
+        };
 
-        selector.wait()
-    };
-    let selected = original.get(idx).unwrap().clone();
-    match res {
-        Ok(Some(i)) => {
-            let l: Item = coll::List::derive_iter(vec![selected, i]).fit();
-            Ok(l)
+        let (res, idx) = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(run_selector).await.unwrap()
+        } else {
+            run_selector()
+        };
+
+        let selected = original.get(idx).unwrap().clone();
+        match res {
+            Ok(Some(i)) => {
+                let l: Item = coll::List::derive_iter(vec![selected, i]).fit();
+                env_owned.push(l);
+            }
+            Ok(None) => env_owned.push(selected),
+            Err(e) => env_owned.push_err(e),
         }
-        Ok(None) => Ok(selected),
-        Err(e) => Err(e),
-    }
+        env_owned
+    }))
 }
 
 impl TryDerive<Item> for Handoff<Item> {

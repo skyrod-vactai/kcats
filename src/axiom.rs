@@ -490,7 +490,7 @@ lazy_static! {
         ),
         (
             "attend",
-            Box::leak(Box::new(f_stack1(crate::types::container::pipe::channel::select))),
+            Box::leak(Box::new(crate::types::container::pipe::channel::attend)),
         ),
         ("autoformat", Box::leak(Box::new(f_stack1(autoformat)))),
         ("↔️", Box::leak(Box::new(branch))),
