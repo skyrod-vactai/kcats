@@ -126,11 +126,12 @@ const MAX_GET_PEERS_SAMPLE: usize = 16;
 const MAX_PEER_BOOK_ENTRIES: usize = 512;
 const MAX_KAD_ADDRS_PER_PEER: usize = 8;
 const MAX_BOOK_ADDRS_PER_PEER: usize = 8;
-const EPHEMERAL_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const EPHEMERAL_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const SUBSCRIBER_TTL: Duration = Duration::from_secs(2 * 3600);
 const RECENT_TRANSFER_WINDOW: Duration = Duration::from_secs(10);
-const MAX_PEERS_EVICT_COOLDOWN: Duration = Duration::from_secs(120);
-const IDLE_EVICT_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_PEERS_EVICT_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_PEERS_EVICT_COOLDOWN_LOW_POWER: Duration = Duration::from_secs(600);
+const IDLE_EVICT_COOLDOWN: Duration = Duration::from_secs(300);
 const PEER_FULL_SYNC_COOLDOWN_LOW_POWER: Duration = Duration::from_secs(600);
 const PEER_FULL_SYNC_COOLDOWN_NORMAL: Duration = Duration::from_secs(120);
 const MAX_CHUNKS_RESPONSE_WIRE_BYTES: usize = 2 * 1024 * 1024;
@@ -2022,21 +2023,76 @@ fn default_dual_stack_listen_addrs() -> Vec<Multiaddr> {
     ]
 }
 
+/// On Android, binding wildcard `/ip6/::` or `/ip4/0.0.0.0` exposes secondary interfaces such as
+/// cellular `rmnet*` and carrier `ipsec*` in Identify/Kademlia, causing remote peers to dial the
+/// phone's cellular IPv6 even while on home Wi-Fi. Query the kernel's default-route source IPs
+/// (zero network I/O) and bind only those addresses when available.
+fn resolve_active_route_listen_addrs() -> Vec<Multiaddr> {
+    let mut out = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+        if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V6(v6)) = sock.local_addr() {
+                let ip = *v6.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                    if let Ok(ma) = format!("/ip6/{ip}/tcp/0").parse() {
+                        out.push(ma);
+                    }
+                    if let Ok(ma) = format!("/ip6/{ip}/udp/0/quic-v1").parse() {
+                        out.push(ma);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
+                let ip = *v4.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                    if let Ok(ma) = format!("/ip4/{ip}/tcp/0").parse() {
+                        out.push(ma);
+                    }
+                    if let Ok(ma) = format!("/ip4/{ip}/udp/0/quic-v1").parse() {
+                        out.push(ma);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        default_dual_stack_listen_addrs()
+    } else {
+        out
+    }
+}
+
+fn default_platform_listen_addrs() -> Vec<Multiaddr> {
+    if cfg!(target_os = "android") {
+        resolve_active_route_listen_addrs()
+    } else {
+        default_dual_stack_listen_addrs()
+    }
+}
+
 fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
     let mut cfg = PeerStartConfig {
         listen_addrs: Vec::new(),
         listen_explicit: false,
         bootstrap_addrs: Vec::new(),
         relay_addrs: Vec::new(),
-        enable_mdns: true,
-        relay_server_mode: RelayServerMode::Auto,
+        enable_mdns: !cfg!(target_os = "android"),
+        relay_server_mode: if cfg!(any(target_os = "android", target_os = "ios")) {
+            RelayServerMode::Never
+        } else {
+            RelayServerMode::Auto
+        },
         ephemeral: false,
         db_path: None,
         schemas: Vec::new(),
     };
 
     if !axiom::is_truthy(&item) {
-        cfg.listen_addrs = default_dual_stack_listen_addrs();
+        cfg.listen_addrs = default_platform_listen_addrs();
         return Ok(cfg);
     }
 
@@ -2090,7 +2146,7 @@ fn parse_peer_config(item: Item) -> Result<PeerStartConfig, Error> {
             }
         }
     } else if !cfg.ephemeral {
-        cfg.listen_addrs = default_dual_stack_listen_addrs();
+        cfg.listen_addrs = default_platform_listen_addrs();
     } else {
         cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     }
@@ -2268,8 +2324,8 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
         .map_err(|e| p2p_err(format!("tcp transport init failed: {e}")))?
         .with_quic_config(|mut qcfg| {
             if cfg!(target_os = "android") {
-                qcfg.keep_alive_interval = Duration::from_secs(60);
-                qcfg.max_idle_timeout = 240_000;
+                qcfg.keep_alive_interval = Duration::from_secs(90);
+                qcfg.max_idle_timeout = 300_000;
             } else {
                 qcfg.keep_alive_interval = Duration::from_secs(45);
                 qcfg.max_idle_timeout = 180_000;
@@ -2329,7 +2385,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
             };
 
             let ping_interval = if cfg!(target_os = "android") {
-                Duration::from_secs(90)
+                Duration::from_secs(120)
             } else {
                 Duration::from_secs(60)
             };
@@ -2363,10 +2419,17 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
             })
         })
         .map_err(|e| p2p_err(format!("swarm behaviour init failed: {e}")))?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(240)))
+        .with_swarm_config(|c| {
+            c.with_idle_connection_timeout(if cfg!(target_os = "android") {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(240)
+            })
+        })
         .build();
 
-    let base_listen_addrs = cfg.listen_addrs.clone();
+    let listen_explicit = cfg.listen_explicit;
+    let mut base_listen_addrs = cfg.listen_addrs.clone();
     let mut allow_loopback = ephemeral
         || base_listen_addrs.iter().any(is_loopback_multiaddr)
         || cfg.bootstrap_addrs.iter().any(is_loopback_multiaddr)
@@ -2833,7 +2896,12 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 .any(|tb| !tb.inflight_chunks.is_empty());
                         let mut disconnected_any = HashSet::new();
                         evicted_peers.retain(|_, until| now < *until);
-                        if !has_active_chunk_transfer {
+                        let evict_cooldown = if low_power_idle {
+                            MAX_PEERS_EVICT_COOLDOWN_LOW_POWER
+                        } else {
+                            MAX_PEERS_EVICT_COOLDOWN
+                        };
+                        if !has_active_chunk_transfer && !low_power_idle {
                             for &pid in &connected {
                                 if protected.contains(&pid) {
                                     continue;
@@ -2860,13 +2928,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let excess = remaining_connected.saturating_sub(max_peers);
                             for (pid, _) in evictable.into_iter().take(excess) {
                                 disconnected_any.insert(pid);
-                                evicted_peers.insert(pid, now + MAX_PEERS_EVICT_COOLDOWN);
+                                evicted_peers.insert(pid, now + evict_cooldown);
                                 let _ = swarm.disconnect_peer_id(pid);
                             }
                         }
-                        has_ephemeral_peers = connected
-                            .iter()
-                            .any(|p| !protected.contains(p) && !disconnected_any.contains(p));
+                        has_ephemeral_peers = !low_power_idle
+                            && connected
+                                .iter()
+                                .any(|p| !protected.contains(p) && !disconnected_any.contains(p));
 
                         let mut queries_to_send: Vec<(PeerId, String, u64)> = Vec::new();
                         let mut dht_queries: Vec<(String, [u8; 32])> = Vec::new();
@@ -3181,7 +3250,7 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             next_delay = next_delay.min(d.max(Duration::from_millis(100)));
                         }
                         if has_ephemeral_peers {
-                            next_delay = next_delay.min(Duration::from_secs(10));
+                            next_delay = next_delay.min(Duration::from_secs(60));
                         }
                     }
                     maint_sleep.as_mut().reset(now + next_delay);
@@ -3342,6 +3411,9 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 .collect();
                             for pid in stale_peers {
                                 let _ = swarm.disconnect_peer_id(pid);
+                            }
+                            if !listen_explicit && !ephemeral && cfg!(target_os = "android") {
+                                base_listen_addrs = resolve_active_route_listen_addrs();
                             }
                             for addr in &base_listen_addrs {
                                 if let Ok(lid) = swarm.listen_on(addr.clone()) {
@@ -3929,13 +4001,18 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                 && !is_hub_conn
                                 && !relayed_for_others_clients.contains_key(&peer_id)
                                 && !pending_head_pushes.contains_key(&peer_id)
-                                && swarm.connected_peers().count() > max_peers_c
                             {
                                 let recently_evicted = evicted_peers
                                     .get(&peer_id)
                                     .is_some_and(|until| now < *until);
-                                if !endpoint.is_dialer() || recently_evicted {
-                                    evicted_peers.insert(peer_id, now + MAX_PEERS_EVICT_COOLDOWN);
+                                let over_budget = swarm.connected_peers().count() > max_peers_c;
+                                if recently_evicted || (over_budget && !endpoint.is_dialer()) {
+                                    let cd = if low_power_idle_c {
+                                        MAX_PEERS_EVICT_COOLDOWN_LOW_POWER
+                                    } else {
+                                        MAX_PEERS_EVICT_COOLDOWN
+                                    };
+                                    evicted_peers.insert(peer_id, now + cd);
                                     let _ = swarm.disconnect_peer_id(peer_id);
                                     continue;
                                 }
@@ -4086,7 +4163,12 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                     to_provide.push(sid.clone());
                                 }
                                 if st.want_sync {
-                                    if !do_full_sync && st.has_local_head && !st.has_missing_chunks {
+                                    let skip_on_cooldown = !do_full_sync
+                                        && ((st.has_local_head && !st.has_missing_chunks)
+                                            || (low_power_idle_c
+                                                && !st.has_local_head
+                                                && st.last_dht_query.is_some()));
+                                    if skip_on_cooldown {
                                         st.synced_peers.insert(peer_id);
                                         continue;
                                     }
@@ -4607,12 +4689,14 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                                         &peer_book,
                                         &known_listen_addrs,
                                         &mut kad_addrs,
+                                        ephemeral,
                                         app_foreground,
                                         allow_loopback,
                                         &mut kv_records,
                                         &mut pending_get_records,
                                         &mut inflight_heads,
                                         &mut dial_cooldowns,
+                                        &evicted_peers,
                                         &mut recent_transfers,
                                         &mut pending_head_pushes,
                                         &mut push_dial_cooldowns,
@@ -4635,12 +4719,20 @@ async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHandle>, Error
                             let mut released_chunks = false;
                             let mut next_retry_delay: Option<Duration> = None;
                             if let Some(sid) = failed_head_sid {
-                                if !inflight_heads.values().any(|(_, s, _)| s == &sid)
-                                    && tracked.get(&sid).is_some_and(|st| {
-                                        st.want_sync && !st.has_local_head && st.last_dht_query.is_none()
-                                    })
-                                {
-                                    released_chunks = true;
+                                if let Some(st) = tracked.get_mut(&sid) {
+                                    if (st.has_local_head && !st.has_missing_chunks)
+                                        || (!st.has_local_head && st.last_dht_query.is_some())
+                                    {
+                                        // Avoid pinning maint_sleep at 500ms on repeatedly failing GetHead
+                                        st.synced_peers.insert(peer);
+                                    }
+                                    if !inflight_heads.values().any(|(_, s, _)| s == &sid)
+                                        && st.want_sync
+                                        && !st.has_local_head
+                                        && st.last_dht_query.is_none()
+                                    {
+                                        released_chunks = true;
+                                    }
                                 }
                             }
                             for st in tracked.values_mut() {
@@ -4954,12 +5046,14 @@ fn handle_inbound_response(
     peer_book: &HashMap<PeerId, PeerBookEntry>,
     known_listen_addrs: &[Multiaddr],
     kad_addrs: &mut HashMap<PeerId, Vec<Multiaddr>>,
+    ephemeral: bool,
     app_foreground: bool,
     allow_loopback: bool,
     kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
     pending_get_records: &mut HashMap<Vec<u8>, Vec<PendingKvGet>>,
     inflight_heads: &mut HashMap<OutboundRequestId, (PeerId, String, u64)>,
     dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
+    evicted_peers: &HashMap<PeerId, tokio::time::Instant>,
     recent_transfers: &mut HashMap<String, (String, u32, u64, tokio::time::Instant)>,
     pending_head_pushes: &mut HashMap<PeerId, HashMap<String, StreamHead>>,
     push_dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
@@ -5269,6 +5363,7 @@ fn handle_inbound_response(
         StreamWireResponse::Peers { peers } => {
             let now = tokio::time::Instant::now();
             let (net_snap, pow_snap) = current_platform_snapshots();
+            let low_power_idle = is_low_power_idle(ephemeral, &pow_snap, app_foreground);
             let (target_outbound, max_peers) =
                 compute_peer_budgets(&net_snap, &pow_snap, false, app_foreground);
             let current_connected = swarm.connected_peers().count();
@@ -5276,9 +5371,13 @@ fn handle_inbound_response(
                 .connected_peers()
                 .filter(|p| !relay_hubs.contains_key(p))
                 .count();
-            let mut dial_budget = target_outbound
-                .saturating_sub(non_hub_connected)
-                .min(max_peers.saturating_sub(current_connected));
+            let mut dial_budget = if low_power_idle && current_connected > 0 {
+                0
+            } else {
+                target_outbound
+                    .saturating_sub(non_hub_connected)
+                    .min(max_peers.saturating_sub(current_connected))
+            };
             if let Some(hub_base) = relay_hubs.get(&peer) {
                 let mut shuffled = peers;
                 let mut rng = rand::thread_rng();
@@ -5303,6 +5402,9 @@ fn handle_inbound_response(
                     );
                     if dial_budget > 0
                         && !swarm.is_connected(&other_pid)
+                        && !evicted_peers
+                            .get(&other_pid)
+                            .is_some_and(|until| now < *until)
                         && dial_cooldowns
                             .get(&other_pid)
                             .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(3))
@@ -9387,12 +9489,14 @@ mod p2p_mesh_tests {
                                     &peer_book_b,
                                     &[],
                                     &mut kad_addrs_b,
+                                    false,
                                     true,
                                     true,
                                     &mut kv_b,
                                     &mut pending_kv_b,
                                     &mut inflight_heads_b,
                                     &mut dial_cd_b,
+                                    &HashMap::new(),
                                     &mut recent_b,
                                     &mut pending_pushes_b,
                                     &mut push_cd_b,
@@ -9487,12 +9591,14 @@ mod p2p_mesh_tests {
                                     &peer_book_b,
                                     &[],
                                     &mut kad_addrs_b,
+                                    false,
                                     true,
                                     true,
                                     &mut kv_b,
                                     &mut pending_kv_b,
                                     &mut inflight_heads_b,
                                     &mut dial_cd_b,
+                                    &HashMap::new(),
                                     &mut recent_b,
                                     &mut pending_pushes_b,
                                     &mut push_cd_b,
@@ -9721,5 +9827,12 @@ mod p2p_mesh_tests {
             assert_eq!(ts, 0, "unfollowed stream_sync probe must be unwatched after returning");
             let _ = std::fs::remove_dir_all(&tmp_dir);
         });
+    }
+
+    #[test]
+    fn resolve_active_route_listen_addrs_returns_non_empty_valid_multiaddrs() {
+        let addrs = resolve_active_route_listen_addrs();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| !is_loopback_multiaddr(a)));
     }
 }
