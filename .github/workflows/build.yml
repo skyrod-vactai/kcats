@@ -1,0 +1,98 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag'
+        required: true
+
+jobs:
+  create_release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+          release_name: Release ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+          draft: false
+          
+  build_and_upload:
+    needs: create_release
+    name: Build and Upload
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macOS-latest]
+        
+    steps:
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        toolchain: stable
+        override: true
+
+    - name: Install Emacs (Ubuntu)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y emacs
+
+    - name: Install Emacs (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        brew install emacs
+
+    - name: Install Emacs and sqlite (Windows)
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: |
+        choco install emacs sqlite --confirm
+
+    - name: Retrieve location of sqlite
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: |
+        choco list --exact sqlite 
+
+    - name: Checkout code
+      uses: actions/checkout@v2
+
+    - name: Tangle org-mode files
+      env:
+        LANG: en_US.UTF-8
+        LC_ALL: en_US.UTF-8
+      run: emacs  --batch --load org --load tangle.el
+
+    - name: Build Unix
+      if: runner.os != 'Windows'
+      uses: actions-rs/cargo@v1
+      with:
+        command: build
+        args: --release --all-targets --features=database
+        
+    # Windows doesn't know where to find sqlite libs, need to fix that
+    # and then can use same task for all platforms
+    - name: Build Windows
+      if: runner.os == 'Windows'
+      uses: actions-rs/cargo@v1
+      with:
+        command: build
+        args: --release --all-targets 
+
+    - name: Upload Release Asset
+      if: success()
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: target/release/kcats${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        asset_name: ${{ matrix.os }}/kcats${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}    

@@ -1,0 +1,157 @@
+;; Property Graph conversion of the EAV / Datascript scratchpad examples
+;; from `kcats.org` (lines 16505–18403), using `examples/books.kcats`.
+;;
+;; Run with:
+;;   rm -f /tmp/books_demo.db* && \
+;;   KCATS_DB=/tmp/books_demo.db timeout 5s /home/v/workspace/kcats/target/release/kcats \
+;;     -f examples/books_graph.kcats
+
+[[full-name
+  [over 📏 zero? [🗑️ •🗑️] [" " 🔗 🔀 🔗] ↔️]]
+
+ [add-book-node
+  [[year title]
+   [[[type "Book"] [name 2️⃣] [year 1️⃣]] 🎒
+    "books" 🔀 graph-node]
+   🤹]]
+
+ [add-author-node
+  [[author-first author-last]
+   [["" or] 🪄 over over full-name
+    [[type "Person"] [name 1️⃣] [first_name 2️⃣] [last_name 3️⃣]] 🎒
+    "books" 🔀 graph-node]
+   🤹]]
+
+ [add-topic
+  [string [[type "Topic"] [name 1️⃣]] 🎒 "books" 🔀 graph-node
+   [[source 2️⃣] [relation "about"] [target 1️⃣]] 🎒 "books" 🔀 graph-edge]]
+
+ [ingest-book
+  [add-book-node
+   [add-author-node] 🪄
+   under [[source 1️⃣] [relation "written_by"] [target 2️⃣]] 🎒 "books" 🔀 graph-edge 🗑️
+   🔀 [subjects] 🔍 [add-topic] 🚜 ▶️ 🗑️ 🗑️]]
+
+ ;; Enrich a few authors with biographical attributes (`gender`, `country`, `birth_year`)
+ ;; so we can run the cross-entity author queries from `kcats.org:16633` & `18397`.
+ [enrich-authors
+  [[["F. Scott"  "Fitzgerald" "male"   "United States"  1896]
+    ["Jane"      "Austen"     "female" "United Kingdom" 1775]
+    ["Charlotte" "Bronte"     "female" "United Kingdom" 1816]
+    ["Leo"       "Tolstoy"    "male"   "Russia"         1828]
+    ["Charles"   "Dickens"    "male"   "United Kingdom" 1812]
+    ["Mark"      "Twain"      "male"   "United States"  1835]
+    ["George"    "Orwell"     "male"   "United Kingdom" 1903]]
+   [reverse 🍫
+    over over " " 🔗 🔀 🔗
+    [[type "Person"] [name 1️⃣] [first_name 2️⃣] [last_name 3️⃣]
+     [gender 4️⃣] [country 5️⃣] [birth_year 6️⃣]] 🎒
+    "books" 🔀 graph-node 🗑️]
+   🪜 ▶️]]
+
+ ;; Reusable constraint builder (`kcats.org:16591` — composable partial constraints!)
+ ;; Notice `[topic? Topic 1️⃣]` matches `name` by default when slot 3 is atomic.
+ [about-subject
+  [[[book? Book]
+    [topic? Topic 1️⃣]
+    [book? about topic?]] 🎒]]]
+
+[;; 0. Create stream with an Ed25519 keypair & ingest `examples/books.kcats`
+ "librarian" encode key
+ 👥 [public] 🔍 "books" 🔀 🔳 graph-stream 🗑️
+ "examples/books.kcats" file-out slurp read [ingest-book] 🪜 ▶️
+ enrich-authors
+
+ ;; Also add the Alice -> Bob relationship-with-properties example (`kcats.org:16512-16515`).
+ ;; IDs are auto-derived from `(type, name)` and returned directly by `graph-node`!
+ "books" [[type "Person"] [name "Alice"]] graph-node
+ "books" [[type "Person"] [name "Bob"]]   graph-node
+ [[source 2️⃣] [relation "knows"] [target 1️⃣] [nature "friends"] [trust 8]] 🎒
+ "books" 🔀 graph-edge 🗑️
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 1 (`kcats.org:16585` / `16660`):
+ ;; `[last_name []]` is a truthiness test (`IS NOT NULL AND <> ''`), filtering out
+ ;; Homer (who has no `last_name`), whereas `[last_name [☯️]]` would match Homer!
+ ;; -------------------------------------------------------------------------
+ "adventure" about-subject
+ [[author? Person [[last_name []]]]
+  [book? written_by author?]
+  [order-by [book?.name asc]]] 🔗
+ [[title book?.name] [author author?.last_name]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 2 (`kcats.org:16633`):
+ ;; Cross-object join filtering on author `birth_year`:
+ ;; -------------------------------------------------------------------------
+ [[book? Book]
+  [author? Person [[birth_year 1903]]]
+  [book? written_by author?]]
+ [[title book?.name] [author author?.last_name] [published book?.year]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 3 (`kcats.org:18397` — the 9-join EAV stress test!):
+ ;; Property graph: 2 edges instead of 9 EAV self-joins!
+ ;; -------------------------------------------------------------------------
+ "love" about-subject
+ [[author? Person [[gender "male"] [country "United States"]]]
+  [book? written_by author?]] 🔗
+ [[title      book?.name]
+  [first-name author?.first_name]
+  [last-name  author?.last_name]
+  [birth-year author?.birth_year]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 4 (`kcats.org:17337` — Aggregation):
+ ;; Top 5 subjects across the library by book count.
+ ;; -------------------------------------------------------------------------
+ [[book? Book]
+  [topic? Topic]
+  [book? about topic?]
+  [order-by [[count book?] desc] [topic?.name asc]]
+  [limit 5]]
+ [[subject topic?.name] [books [count distinct book?]]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 5 (Graph traversal — co-subject recommendations for "1984"):
+ ;; Uses `[seed? Book "1984"]` default name match + postfix `[where [rec?.id seed?.id = ☯️]]`.
+ ;; -------------------------------------------------------------------------
+ [[seed? Book "1984"]
+  [rec? Book]
+  [topic? Topic]
+  [seed? about topic?]
+  [rec? about topic?]
+  [where [rec?.id seed?.id = ☯️]]
+  [order-by [[count topic?] desc] [rec?.name asc]]
+  [limit 3]]
+ [[recommended rec?.name] [shared-topics [collect distinct topic?.name]]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 6 (`kcats.org:16512-16515` — First-class Edge Properties & Predicates):
+ ;; `[trust [5 >=]]` runs a postfix kcats predicate directly on the `knows` edge!
+ ;; -------------------------------------------------------------------------
+ [[a? Person "Alice"]
+  [b? Person]
+  [a? rel? knows [[trust [5 >=]]] b?]]
+ [[friend b?.name] [nature rel?.nature] [trust rel?.trust]]
+ graph-query
+
+ ;; -------------------------------------------------------------------------
+ ;; Query 7 (`kcats.org:18585` — Combinator Predicates `💯` / `📣` & `[☯️]`):
+ ;; Authors born in an even year in the 19th century (`>= 1800`, `< 1900`, `even?`).
+ ;; -------------------------------------------------------------------------
+ [[author? Person [[birth_year [[[1800 >=] [1900 <] [even?]] [▶️] 💯]]]]
+  [order-by [author?.birth_year asc]]]
+ [[author author?.name] [born author?.birth_year]]
+ graph-query
+
+ ;; Seal & sign the entire stream into a Merkle-verified chunk and return all 7 results
+ [q7-combinator-preds q6-edge-props q5-recommendations q4-top-subjects q3-us-male-love q2-born-1903 q1-adventure] label
+ 🔀 "books" 🔀 🔳 stream-seal 📏
+ [sealed-head-bytes] label 🔗]
+let ▶️
