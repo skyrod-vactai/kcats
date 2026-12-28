@@ -20303,6 +20303,10 @@ Implement the =handoff= type
               chunk_indices,
           } => {
               let resp = if let Ok(guard) = store_actor.lock() {
+                  let is_root = guard
+                      .stream_info(&stream_id)
+                      .map(|i| i.kind == "root")
+                      .unwrap_or(false);
                   let mut chunks = Vec::new();
                   let mut hist_sizes = HashSet::new();
                   let mut historical_heads = Vec::new();
@@ -20316,11 +20320,14 @@ Implement the =handoff= type
                           {
                               break;
                           }
-                          for ts in [idx + 1, c.tree_size] {
-                              if hist_sizes.insert(ts) {
-                                  if let Ok(Some(h)) = guard.head_at_tree_size(&stream_id, ts) {
-                                      historical_heads.push(h);
-                                  }
+                          if is_root && hist_sizes.insert(idx + 1) {
+                              if let Ok(Some(h)) = guard.head_at_tree_size(&stream_id, idx + 1) {
+                                  historical_heads.push(h);
+                              }
+                          }
+                          if hist_sizes.insert(c.tree_size) {
+                              if let Ok(Some(h)) = guard.head_at_tree_size(&stream_id, c.tree_size) {
+                                  historical_heads.push(h);
                               }
                           }
                           accumulated_wire_bytes = accumulated_wire_bytes.saturating_add(c_len);
@@ -20614,8 +20621,16 @@ Implement the =handoff= type
 
               let (new_ts, latest_head_to_forward, remaining_missing, ingested_indices, failed_chunks) =
                   if let Ok(mut guard) = store_actor.lock() {
+                      let is_root = guard
+                          .stream_info(&stream_id)
+                          .map(|i| i.kind == "root")
+                          .unwrap_or(false);
+                      let needed_proof_sizes: HashSet<u64> =
+                          chunks.iter().map(|c| c.tree_size).collect();
                       for h in &historical_heads {
-                          let _ = guard.verify_and_accept_head(h, None);
+                          if is_root || needed_proof_sizes.contains(&h.tree_size) {
+                              let _ = guard.verify_and_accept_head(h, None);
+                          }
                       }
                       let mut ingested = Vec::new();
                       let mut failed = Vec::new();
@@ -25270,6 +25285,172 @@ Implement the =handoff= type
           let addrs = resolve_active_route_listen_addrs();
           assert!(!addrs.is_empty());
           assert!(addrs.iter().all(|a| !is_loopback_multiaddr(a)));
+      }
+
+      #[test]
+      fn non_root_sync_skips_unused_historical_heads_while_root_preserves_them() {
+          let rt = tokio::runtime::Runtime::new().unwrap();
+          rt.block_on(async {
+              let tmp_dir = std::env::temp_dir().join(format!(
+                  "kcats_hist_heads_{}",
+                  std::time::SystemTime::now()
+                      .duration_since(std::time::UNIX_EPOCH)
+                      .unwrap()
+                      .as_nanos()
+              ));
+              std::fs::create_dir_all(&tmp_dir).unwrap();
+              let mk_peer = |name: &str| {
+                  let db_path = tmp_dir.join(format!("{name}.db"));
+                  let listen_list: coll::List =
+                      vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                          .into_iter()
+                          .collect();
+                  assoc::Association::derive_iter([
+                      (fit!("listen"), listen_list.fit()),
+                      (fit!("mdns"), false.fit()),
+                      (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+                  ])
+                  .fit()
+              };
+              let p1 = peer_start(mk_peer("p1")).into_future().await.expect("p1");
+              let p2 = peer_start(mk_peer("p2")).into_future().await.expect("p2");
+              let p2_info = peer_runtime_info(p2.clone())
+                  .into_future()
+                  .await
+                  .expect("p2_info");
+              let _ = peer_connect(p1.clone(), p2_info.listen_addrs[0].clone().fit())
+                  .into_future()
+                  .await
+                  .expect("connect");
+
+              let p1_handle = lookup_peer_handle(&p1).unwrap();
+              let p2_handle = lookup_peer_handle(&p2).unwrap();
+
+              // 1. Regular non-root stream with 5 sealed chunks -> only latest head (tree_size=5) should be verified/stored on p2.
+              let secret_s = generate_stream_secret();
+              let (sid_stream, _) = derive_stream_capability(&secret_s);
+              let sk_s = generate_signing_key();
+              let pk_s = sk_s.verifying_key().to_bytes();
+              {
+                  let mut g = p1_handle.store.lock().unwrap();
+                  g.create_stream(&sid_stream, &pk_s, "stream", false).unwrap();
+                  for i in 1..=5u64 {
+                      g.append_node_upsert(
+                          &sid_stream,
+                          &format!("n{i}"),
+                          "Note",
+                          "chat",
+                          &serde_json::json!({"i": i}),
+                          100 + i as i64,
+                      )
+                      .unwrap();
+                      let _ = g.seal_chunk(&sid_stream, &sk_s, None, 100 + i as i64).unwrap();
+                  }
+              }
+              {
+                  let g = p2_handle.store.lock().unwrap();
+                  g.create_stream(&sid_stream, &pk_s, "stream", false).unwrap();
+              }
+
+              // 2. Root stream with 3 sealed chunks -> all 3 historical heads should be sent & verified on p2.
+              let sk_r = generate_signing_key();
+              let pk_r = sk_r.verifying_key().to_bytes();
+              let pk_r_hex: String = pk_r.iter().map(|b| format!("{b:02x}")).collect();
+              let sid_root = format!("root:{pk_r_hex}");
+              {
+                  let mut g = p1_handle.store.lock().unwrap();
+                  g.create_stream(&sid_root, &pk_r, "root", false).unwrap();
+                  for i in 1..=3u64 {
+                      g.append_node_upsert(
+                          &sid_root,
+                          &format!("r{i}"),
+                          "Person",
+                          "root",
+                          &serde_json::json!({"display_name": format!("Root {i}")}),
+                          200 + i as i64,
+                      )
+                      .unwrap();
+                      let _ = g.seal_chunk(&sid_root, &sk_r, None, 200 + i as i64).unwrap();
+                  }
+              }
+              {
+                  let g = p2_handle.store.lock().unwrap();
+                  g.create_stream(&sid_root, &pk_r, "root", false).unwrap();
+              }
+
+              for sid in [&sid_stream, &sid_root] {
+                  let (tx, rx) = oneshot::channel();
+                  p1_handle
+                      .cmd_tx
+                      .send(PeerCommand::ShareStream {
+                          stream_id: sid.clone(),
+                          provide_dht: false,
+                          reply: tx,
+                      })
+                      .unwrap();
+                  rx.await.unwrap().unwrap();
+                  let (tx2, rx2) = oneshot::channel();
+                  p2_handle
+                      .cmd_tx
+                      .send(PeerCommand::WatchStream {
+                          stream_id: sid.clone(),
+                          share: false,
+                          reply: tx2,
+                      })
+                      .unwrap();
+                  rx2.await.unwrap().unwrap();
+              }
+
+              let mut synced = false;
+              for _ in 0..50 {
+                  let ok = {
+                      let g = p2_handle.store.lock().unwrap();
+                      let s_ok = g.stream_info(&sid_stream).is_ok_and(|i| i.tree_size == 5)
+                          && g.missing_chunk_indices(&sid_stream)
+                              .is_ok_and(|m| m.is_empty());
+                      let r_ok = g.stream_info(&sid_root).is_ok_and(|i| i.tree_size == 3)
+                          && g.missing_chunk_indices(&sid_root)
+                              .is_ok_and(|m| m.is_empty());
+                      s_ok && r_ok
+                  };
+                  if ok {
+                      synced = true;
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(100)).await;
+              }
+              assert!(synced, "both regular and root streams should sync completely");
+
+              {
+                  let g = p2_handle.store.lock().unwrap();
+                  let stream_head_count: i64 = g
+                      .connection()
+                      .query_row(
+                          "SELECT count(*) FROM stream_heads sh JOIN identities i ON i.id = sh.identity_id WHERE i.identifier = ?1",
+                          [&sid_stream],
+                          |r| r.get(0),
+                      )
+                      .unwrap();
+                  assert_eq!(
+                      stream_head_count, 1,
+                      "non-root stream must only verify/store the latest head needed for chunk proofs, not per-chunk historical heads"
+                  );
+                  let root_head_count: i64 = g
+                      .connection()
+                      .query_row(
+                          "SELECT count(*) FROM stream_heads sh JOIN identities i ON i.id = sh.identity_id WHERE i.identifier = ?1",
+                          [&sid_root],
+                          |r| r.get(0),
+                      )
+                      .unwrap();
+                  assert_eq!(
+                      root_head_count, 3,
+                      "root stream must preserve per-chunk historical heads for governance/revocation attribution"
+                  );
+              }
+
+              let _ = std::fs::remove_dir_all(&tmp_dir);
+          });
       }
   }
 #+end_src
