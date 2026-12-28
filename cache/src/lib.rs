@@ -72,6 +72,7 @@ pub mod cache {
         }
     }
 
+    #[allow(dead_code)]
     enum Link {
         Manual,
         Symlink,
@@ -83,10 +84,9 @@ pub mod cache {
             || cfg!(target_os = "macos")
             || cfg!(target_os = "windows")
             || cfg!(target_os = "android")
+            || cfg!(target_os = "ios")
         {
             Link::Symlink
-        } else if cfg!(target_os = "ios") {
-            Link::Manual
         } else {
             panic!("Unsupported operating system for linking");
         }
