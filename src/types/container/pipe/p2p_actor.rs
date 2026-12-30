@@ -1114,6 +1114,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         Some(d) => base_delay.min(d.max(Duration::from_millis(50))),
                         None => base_delay,
                     };
+                    if let Some(hqw) = head_queue_wait {
+                        next_delay = next_delay.min(hqw.max(Duration::from_millis(20)));
+                    }
                     if let Some(uw) = unused_socket_wait {
                         next_delay = next_delay.min(uw.max(Duration::from_millis(50)));
                     }
@@ -1843,11 +1846,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         } else {
                                             None
                                         };
+                                        let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                         swarm.behaviour_mut().stream_rr.send_request(
                                             &target_peer,
                                             StreamWireRequest::PushHead {
                                                 stream_id,
                                                 head,
+                                                from_tree_size: from_ts,
                                                 consistency_proof: cproof,
                                                 peers_sample: Vec::new(),
                                             },
@@ -2229,11 +2234,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             )
                                         })
                                         .unwrap_or_default();
+                                    let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                     swarm.behaviour_mut().stream_rr.send_request(
                                         &peer_id,
                                         StreamWireRequest::PushHead {
                                             stream_id: sid,
                                             head,
+                                            from_tree_size: from_ts,
                                             consistency_proof: cproof,
                                             peers_sample,
                                         },
@@ -3475,6 +3482,7 @@ pub(super) fn handle_inbound_request(
         StreamWireRequest::PushHead {
             stream_id,
             head,
+            from_tree_size,
             consistency_proof,
             peers_sample,
         } => {
@@ -3503,18 +3511,29 @@ pub(super) fn handle_inbound_request(
                         && lh.root_hash == head.root_hash
                         && lh.signature == head.signature
                 });
-                if !same_head
-                    && (prev_ts == 0 || consistency_proof.is_some() || head.tree_size == prev_ts)
-                {
-                    if let Err(e) = guard.verify_and_accept_head(&head, consistency_proof.as_deref())
-                    {
-                        if matches!(
-                            e,
+                let proof_base_matches = prev_ts == 0
+                    || head.tree_size <= prev_ts
+                    || (consistency_proof.is_some()
+                        && (from_tree_size == 0 || from_tree_size == prev_ts));
+                if !same_head && proof_base_matches {
+                    let eff_proof = if prev_ts > 0 && head.tree_size > prev_ts {
+                        consistency_proof.as_deref()
+                    } else {
+                        None
+                    };
+                    if let Err(e) = guard.verify_and_accept_head(&head, eff_proof) {
+                        let is_bad = match e {
                             StoreError::InvalidSignature(_)
-                                | StoreError::ForkDetected { .. }
-                                | StoreError::KeyRevoked { .. }
-                                | StoreError::IdentityDead { .. }
-                        ) {
+                            | StoreError::KeyRevoked { .. }
+                            | StoreError::IdentityDead { .. } => true,
+                            StoreError::ForkDetected { .. } => {
+                                prev_ts == 0
+                                    || head.tree_size <= prev_ts
+                                    || (from_tree_size > 0 && from_tree_size == prev_ts)
+                            }
+                            _ => false,
+                        };
+                        if is_bad {
                             bad_head_auth = true;
                         }
                     }
@@ -3866,16 +3885,27 @@ pub(super) fn handle_inbound_response(
                                     && lh.root_hash == remote_head.root_hash
                                     && lh.signature == remote_head.signature
                             });
-                            if !same_head {
-                                if let Err(e) = guard.verify_and_accept_head(
-                                    remote_head,
-                                    consistency_proof.as_deref(),
-                                ) {
+                            let proof_base_matches = prev_ts == 0
+                                || remote_head.tree_size <= prev_ts
+                                || sent_known_ts == Some(prev_ts);
+                            if !same_head && proof_base_matches {
+                                let eff_proof = if prev_ts > 0 && remote_head.tree_size > prev_ts {
+                                    consistency_proof.as_deref()
+                                } else {
+                                    None
+                                };
+                                if let Err(e) = guard.verify_and_accept_head(remote_head, eff_proof)
+                                {
                                     let is_bad = match e {
                                         StoreError::InvalidSignature(_)
-                                        | StoreError::ForkDetected { .. }
                                         | StoreError::KeyRevoked { .. }
                                         | StoreError::IdentityDead { .. } => true,
+                                        StoreError::ForkDetected { .. } => {
+                                            prev_ts == 0
+                                                || remote_head.tree_size <= prev_ts
+                                                || (consistency_proof.is_some()
+                                                    && sent_known_ts == Some(prev_ts))
+                                        }
                                         StoreError::InvalidConsistencyProof { .. } => {
                                             consistency_proof.is_some()
                                                 && sent_known_ts == Some(prev_ts)
@@ -3948,8 +3978,7 @@ pub(super) fn handle_inbound_response(
                     db::notify_local_stream(db_path, &stream_id);
                 }
                 if let Some(ref remote_head) = head {
-                    if consistency_proof.is_none()
-                        && new_ts > 0
+                    if new_ts > 0
                         && remote_head.tree_size > new_ts
                         && sent_known_ts != Some(new_ts)
                     {
@@ -4049,8 +4078,14 @@ pub(super) fn handle_inbound_response(
                 let needed_proof_sizes: HashSet<u64> =
                     chunks.iter().map(|c| c.tree_size).collect();
                 let mut bad_bytes: usize = 0;
+                let pre_chunks_ts = guard
+                    .stream_info(&stream_id)
+                    .map(|i| i.tree_size)
+                    .unwrap_or(0);
                 for h in &historical_heads {
-                    if is_root || needed_proof_sizes.contains(&h.tree_size) {
+                    if (is_root || needed_proof_sizes.contains(&h.tree_size))
+                        && (pre_chunks_ts == 0 || h.tree_size <= pre_chunks_ts)
+                    {
                         if let Err(e) = guard.verify_and_accept_head(h, None) {
                             if matches!(
                                 e,
@@ -4142,6 +4177,13 @@ pub(super) fn handle_inbound_response(
                 db::notify_local_stream(db_path, &stream_id);
             }
 
+            let ahead_chunk_indices: HashSet<u64> = chunks
+                .iter()
+                .filter(|c| c.tree_size > new_ts)
+                .map(|c| c.chunk_index)
+                .collect();
+            let mut need_fresh_head_from_peer: Option<(bool, bool)> = None;
+
             if let Some(st) = tracked.get_mut(&stream_id) {
                 if total_ingested_wire_bytes > 0 {
                     st.add_recent_bytes(total_ingested_wire_bytes, now);
@@ -4150,6 +4192,13 @@ pub(super) fn handle_inbound_response(
                     st.chunk_retry_backoff.remove(&idx);
                 }
                 for (idx, err_msg) in &failed_chunks {
+                    if ahead_chunk_indices.contains(idx) {
+                        need_fresh_head_from_peer = Some((
+                            st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS,
+                            st.shared,
+                        ));
+                        continue;
+                    }
                     let entry = st.chunk_retry_backoff.entry(*idx).or_insert(ChunkRetryState {
                         failures: 0,
                         next_retry_at: now,
@@ -4223,6 +4272,21 @@ pub(super) fn handle_inbound_response(
                         );
                     }
                 }
+            }
+
+            if let Some((want_sub, share_flag)) = need_fresh_head_from_peer {
+                queue_get_head_dedup(
+                    swarm,
+                    peer_head_queues,
+                    inflight_head_batches,
+                    peer,
+                    stream_id.clone(),
+                    new_ts,
+                    want_sub,
+                    share_flag,
+                    true,
+                );
+                needs_fast_maint = true;
             }
 
             if !ingested_indices.is_empty() {

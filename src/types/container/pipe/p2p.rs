@@ -1197,6 +1197,8 @@ pub enum StreamWireRequest {
     PushHead {
         stream_id: String,
         head: StreamHead,
+        #[serde(default)]
+        from_tree_size: u64,
         consistency_proof: Option<Vec<Hash>>,
         peers_sample: Vec<WirePeerAddr>,
     },
@@ -2445,11 +2447,13 @@ fn dispatch_or_queue_head_push(
                 .filter(|wp| wp.peer_id != sub_pid.to_string())
                 .cloned()
                 .collect();
+            let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
             swarm.behaviour_mut().stream_rr.send_request(
                 &sub_pid,
                 StreamWireRequest::PushHead {
                     stream_id: stream_id.to_string(),
                     head: head.clone(),
+                    from_tree_size: from_ts,
                     consistency_proof: cproof,
                     peers_sample: filtered_sample,
                 },
@@ -2560,9 +2564,12 @@ fn queue_get_head_dedup(
     share: bool,
     flush_if_ready: bool,
 ) {
-    let already_inflight = inflight_head_batches
-        .values()
-        .any(|(p, entries)| *p == peer_id && entries.iter().any(|e| e.stream_id == stream_id));
+    let already_inflight = inflight_head_batches.values().any(|(p, entries)| {
+        *p == peer_id
+            && entries
+                .iter()
+                .any(|e| e.stream_id == stream_id && e.known_tree_size == known_tree_size)
+    });
     if already_inflight {
         return;
     }

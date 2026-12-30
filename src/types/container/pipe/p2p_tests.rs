@@ -2943,6 +2943,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
             StreamWireRequest::PushHead {
                 stream_id: sid.clone(),
                 head: head2,
+                from_tree_size: 1,
                 consistency_proof: Some(cproof_1_to_2),
                 peers_sample: Vec::new(),
             },
@@ -3010,6 +3011,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
             StreamWireRequest::PushHead {
                 stream_id: sid.clone(),
                 head: head3,
+                from_tree_size: 2,
                 consistency_proof: Some(cproof_2_to_3),
                 peers_sample: Vec::new(),
             },
