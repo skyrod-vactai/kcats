@@ -85,6 +85,7 @@ enum ScriptJob {
         auth_script_edn: String,
         signer_prog_edn: String,
         signing_bytes: Vec<u8>,
+        compress_preimages: bool,
         reply: mpsc::SyncSender<graph_store::Result<Vec<u8>>>,
     },
     BuildDelegatedBy {
@@ -105,7 +106,7 @@ pub fn hash_kcats_item(item: &Item) -> [u8; 32] {
 const MIN_PREIMAGE_EDN_LEN: usize = 64;
 const MAX_PREIMAGE_DEPTH: usize = 8;
 const MAX_PREIMAGE_EXPAND_BYTES: usize = 512 * 1024;
-const SCRIPT_WORKER_THREADS: usize = 4;
+const SCRIPT_WORKER_THREADS: usize = 8;
 
 fn walk_collect_static_preimages(item: &Item, out: &mut HashMap<[u8; 32], String>) {
     let edn = item.emit();
@@ -484,13 +485,18 @@ static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
                             auth_script_edn,
                             signer_prog_edn,
                             signing_bytes,
+                            compress_preimages,
                             reply,
                         } => {
                             let res = (|| -> graph_store::Result<Vec<u8>> {
-                                let static_map = collect_static_preimages_from_keyring(
-                                    &auth_script_edn,
-                                    &signer_prog_edn,
-                                );
+                                let static_map = if compress_preimages {
+                                    collect_static_preimages_from_keyring(
+                                        &auth_script_edn,
+                                        &signer_prog_edn,
+                                    )
+                                } else {
+                                    HashMap::new()
+                                };
                                 let script_parsed = serialize::parse(auth_script_edn)
                                     .map_err(|e| StoreError::Crypto(format!("parse auth_script: {e:?}")))?;
                                 let script_item = script_parsed.front().cloned().ok_or_else(|| {
@@ -517,11 +523,15 @@ static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
                                         proof_item.emit()
                                     )));
                                 }
-                                let compact_script =
-                                    compress_item_with_preimages(&script_item, &static_map);
-                                let compact_proof =
-                                    compress_item_with_preimages(&proof_item, &static_map);
-                                let bundle: Item = list!(compact_script, compact_proof).fit();
+                                let bundle: Item = if compress_preimages {
+                                    let compact_script =
+                                        compress_item_with_preimages(&script_item, &static_map);
+                                    let compact_proof =
+                                        compress_item_with_preimages(&proof_item, &static_map);
+                                    list!(compact_script, compact_proof).fit()
+                                } else {
+                                    list!(script_item, proof_item).fit()
+                                };
                                 Ok(bundle.emit().into_bytes())
                             })();
                             let _ = reply.send(res);
@@ -636,12 +646,33 @@ pub fn run_script_signer(
     signer_prog_edn: &str,
     signing_bytes: &[u8],
 ) -> graph_store::Result<Vec<u8>> {
+    run_script_signer_opts(auth_script_edn, signer_prog_edn, signing_bytes, true)
+}
+
+/// Produces a self-contained `[script proof]` bundle with zero `[$preimage ...]` placeholders,
+/// suitable for standalone one-shot challenge-response signatures (e.g. QR introductions)
+/// before peers have exchanged `lock_scripts` preimages.
+pub fn run_script_signer_inline(
+    auth_script_edn: &str,
+    signer_prog_edn: &str,
+    signing_bytes: &[u8],
+) -> graph_store::Result<Vec<u8>> {
+    run_script_signer_opts(auth_script_edn, signer_prog_edn, signing_bytes, false)
+}
+
+fn run_script_signer_opts(
+    auth_script_edn: &str,
+    signer_prog_edn: &str,
+    signing_bytes: &[u8],
+    compress_preimages: bool,
+) -> graph_store::Result<Vec<u8>> {
     let (tx, rx) = mpsc::sync_channel(1);
     KCATS_SCRIPT_WORKER
         .send(ScriptJob::Sign {
             auth_script_edn: auth_script_edn.to_string(),
             signer_prog_edn: signer_prog_edn.to_string(),
             signing_bytes: signing_bytes.to_vec(),
+            compress_preimages,
             reply: tx,
         })
         .map_err(|_| StoreError::Crypto("kcats script signer worker unavailable".into()))?;

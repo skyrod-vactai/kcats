@@ -197,9 +197,7 @@ fn is_bad_auth_store_error(err: &StoreError, had_known_head_for_chunk: bool) -> 
     match err {
         StoreError::InvalidSignature(_)
         | StoreError::InvalidConsistencyProof { .. }
-        | StoreError::ForkDetected { .. }
-        | StoreError::KeyRevoked { .. }
-        | StoreError::IdentityDead { .. } => true,
+        | StoreError::ForkDetected { .. } => true,
         StoreError::InvalidInclusionProof { .. } => had_known_head_for_chunk,
         _ => false,
     }
@@ -2487,6 +2485,19 @@ fn dispatch_or_queue_head_push(
                 }
             }
         }
+        if fallback_targets.len() < max_fallback {
+            for &cand in peer_book.keys() {
+                if cand != local_peer_id
+                    && !relay_hubs.contains_key(&cand)
+                    && !fallback_targets.contains(&cand)
+                {
+                    fallback_targets.push(cand);
+                    if fallback_targets.len() >= max_fallback {
+                        break;
+                    }
+                }
+            }
+        }
         for target_pid in fallback_targets {
             if swarm.is_connected(&target_pid) {
                 let filtered_sample: Vec<WirePeerAddr> = peers_sample
@@ -2563,15 +2574,11 @@ fn dispatch_or_queue_head_push(
                 .cloned()
                 .collect();
             let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
-            let preimages = if prev_known_ts == 0 {
-                store_actor
-                    .lock()
-                    .ok()
-                    .map(|g| db::collect_head_preimages(&g, &head.signature))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let preimages = store_actor
+                .lock()
+                .ok()
+                .map(|g| db::collect_head_preimages(&g, &head.signature))
+                .unwrap_or_default();
             swarm.behaviour_mut().stream_rr.send_request(
                 &sub_pid,
                 StreamWireRequest::PushHead {

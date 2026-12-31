@@ -1807,10 +1807,54 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         PeerCommand::NotifyLocalHead { stream_id, head } => {
                             let now = tokio::time::Instant::now();
                             let has_peers = swarm.connected_peers().next().is_some();
-                            let is_writer = store_actor
-                                .lock()
-                                .ok()
-                                .is_some_and(|g| store_has_write_key(&g, &stream_id));
+                            let (is_writer, is_root_stream, root_related_peers) =
+                                if let Ok(g) = store_actor.lock() {
+                                    let mut is_root = false;
+                                    let mut related = Vec::new();
+                                    if let Ok(info) = g.stream_info(&stream_id) {
+                                        if info.kind == "root" {
+                                            is_root = true;
+                                            let root_bytes = info
+                                                .root_id
+                                                .or_else(|| db::decode_stream_id_32(&stream_id));
+                                            if let Some(rb) = root_bytes {
+                                                for (other_sid, other_st) in tracked.iter() {
+                                                    if other_sid == &stream_id {
+                                                        continue;
+                                                    }
+                                                    let same_root = g
+                                                        .stream_info(other_sid)
+                                                        .is_ok_and(|oi| oi.root_id == Some(rb));
+                                                    if same_root {
+                                                        for (&pid, sub) in &other_st.subscribers {
+                                                            if pid != local_peer_id {
+                                                                related.push((
+                                                                    pid,
+                                                                    sub.disconnected_at,
+                                                                ));
+                                                            }
+                                                        }
+                                                        for &pid in
+                                                            other_st.subscribed_upstreams.keys()
+                                                        {
+                                                            if pid != local_peer_id {
+                                                                related.push((pid, None));
+                                                            }
+                                                        }
+                                                        for &pid in &other_st.synced_peers {
+                                                            if pid != local_peer_id {
+                                                                related.push((pid, None));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (store_has_write_key(&g, &stream_id) || is_root, is_root, related)
+                                } else {
+                                    (false, false, Vec::new())
+                                };
                             let (net_s, pow_s) = current_platform_snapshots();
                             let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
                                 compute_downstream_fanout_cap(
@@ -1824,6 +1868,22 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let st = tracked.entry(stream_id.clone()).or_default();
                             st.has_local_head = true;
                             st.is_local_writer |= is_writer;
+                            if is_root_stream {
+                                st.shared = true;
+                                for (pid, disc_opt) in root_related_peers {
+                                    let is_conn = swarm.is_connected(&pid);
+                                    st.subscribers.entry(pid).or_insert_with(|| SubscriberEntry {
+                                        subscribed_at: now,
+                                        disconnected_at: if is_conn {
+                                            None
+                                        } else {
+                                            disc_opt.or(Some(now))
+                                        },
+                                        known_tree_size: 0,
+                                        shares_stream: false,
+                                    });
+                                }
+                            }
                             let eff_f_cap = if st.is_local_writer {
                                 fanout_cap_override.unwrap_or_else(|| base_f_cap.max(4))
                             } else {
@@ -1902,15 +1962,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             None
                                         };
                                         let from_ts = if cproof.is_some() { prev_kts } else { 0 };
-                                        let preimages = if prev_kts == 0 {
-                                            store_actor
-                                                .lock()
-                                                .ok()
-                                                .map(|g| db::collect_head_preimages(&g, &head.signature))
-                                                .unwrap_or_default()
-                                        } else {
-                                            Vec::new()
-                                        };
+                                        let preimages = store_actor
+                                            .lock()
+                                            .ok()
+                                            .map(|g| db::collect_head_preimages(&g, &head.signature))
+                                            .unwrap_or_default();
                                         swarm.behaviour_mut().stream_rr.send_request(
                                             &target_peer,
                                             StreamWireRequest::PushHead {
@@ -3671,9 +3727,7 @@ pub(super) fn handle_inbound_request(
                             missing_preimage_fetch = true;
                         } else {
                             let is_bad = match e {
-                                StoreError::InvalidSignature(_)
-                                | StoreError::KeyRevoked { .. }
-                                | StoreError::IdentityDead { .. } => true,
+                                StoreError::InvalidSignature(_) => true,
                                 StoreError::ForkDetected { .. } => {
                                     prev_ts == 0
                                         || head.tree_size <= prev_ts
@@ -4147,9 +4201,7 @@ pub(super) fn handle_inbound_response(
                                 if let Err(e) = guard.verify_and_accept_head(remote_head, eff_proof)
                                 {
                                     let is_bad = match e {
-                                        StoreError::InvalidSignature(_)
-                                        | StoreError::KeyRevoked { .. }
-                                        | StoreError::IdentityDead { .. } => true,
+                                        StoreError::InvalidSignature(_) => true,
                                         StoreError::ForkDetected { .. } => {
                                             prev_ts == 0
                                                 || remote_head.tree_size <= prev_ts
@@ -4373,10 +4425,7 @@ pub(super) fn handle_inbound_response(
                         if let Err(e) = guard.verify_and_accept_head(h, None) {
                             if matches!(
                                 e,
-                                StoreError::InvalidSignature(_)
-                                    | StoreError::ForkDetected { .. }
-                                    | StoreError::KeyRevoked { .. }
-                                    | StoreError::IdentityDead { .. }
+                                StoreError::InvalidSignature(_) | StoreError::ForkDetected { .. }
                             ) {
                                 bad_bytes = bad_bytes.saturating_add(1024);
                             }
@@ -4495,11 +4544,32 @@ pub(super) fn handle_inbound_response(
                         );
                     }
                 }
+                let returned_indices: HashSet<u64> =
+                    chunks.iter().map(|c| c.chunk_index).collect();
+                let prefix_truncated_after = if !chunks.is_empty() {
+                    let last_ret = requested_indices
+                        .iter()
+                        .rposition(|idx| returned_indices.contains(idx));
+                    match last_ret {
+                        Some(pos)
+                            if pos + 1 < requested_indices.len()
+                                && requested_indices[..=pos]
+                                    .iter()
+                                    .all(|idx| returned_indices.contains(idx)) =>
+                        {
+                            Some(pos)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let remaining_set: HashSet<u64> = remaining_missing.iter().copied().collect();
-                for &req_idx in &requested_indices {
-                    if remaining_set.contains(&req_idx)
-                        && !chunks.iter().any(|c| c.chunk_index == req_idx)
-                    {
+                for (pos, &req_idx) in requested_indices.iter().enumerate() {
+                    if prefix_truncated_after.is_some_and(|cut| pos > cut) {
+                        continue;
+                    }
+                    if remaining_set.contains(&req_idx) && !returned_indices.contains(&req_idx) {
                         if let Some(peer_set) = st.peer_chunks.get_mut(&peer) {
                             peer_set.remove(&req_idx);
                         }
