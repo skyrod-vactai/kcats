@@ -1308,7 +1308,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
         tracked_b.entry(sid.clone()).or_default().want_sync = true;
         let mut tracked_blobs_b: HashMap<Hash, TrackedBlob> = HashMap::new();
         let mut pre_subs_a = HashMap::new();
-        let pre_subs_b = HashMap::new();
+        let mut pre_subs_b = HashMap::new();
         let mut explorer_b = HashMap::new();
         let mut kv_a = HashMap::new();
         let mut kv_b = HashMap::new();
@@ -1406,7 +1406,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &db_b_path,
                                 &mut tracked_b,
                                 &mut tracked_blobs_b,
-                                &pre_subs_b,
+                                &mut pre_subs_b,
                                 &mut explorer_b,
                                 peer_b,
                                 &relay_hubs_b,
@@ -1419,9 +1419,11 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &peer_rtt_b,
                                 &conn_since_b,
                                 false,
+                                RelayServerMode::Never,
                                 false,
                                 true,
                                 true,
+                                None,
                                 None,
                                 &mut kv_b,
                                 &mut pending_kv_b,
@@ -1547,7 +1549,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &db_b_path,
                                 &mut tracked_b,
                                 &mut tracked_blobs_b,
-                                &pre_subs_b,
+                                &mut pre_subs_b,
                                 &mut explorer_b,
                                 peer_b,
                                 &relay_hubs_b,
@@ -1560,9 +1562,11 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &peer_rtt_b,
                                 &conn_since_b,
                                 false,
+                                RelayServerMode::Never,
                                 false,
                                 true,
                                 true,
+                                None,
                                 None,
                                 &mut kv_b,
                                 &mut pending_kv_b,
@@ -2895,6 +2899,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                                         consistency_proof: None,
                                         subscribed: true,
                                         peers: Vec::new(),
+                                        is_source: false,
                                     })
                                     .collect();
                                 let _ = stalled_swarm
@@ -2946,6 +2951,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                 from_tree_size: 1,
                 consistency_proof: Some(cproof_1_to_2),
                 peers_sample: Vec::new(),
+                is_source: false,
             },
         );
 
@@ -3014,6 +3020,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                 from_tree_size: 2,
                 consistency_proof: Some(cproof_2_to_3),
                 peers_sample: Vec::new(),
+                is_source: false,
             },
         );
 
@@ -3062,6 +3069,286 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
 
         let _ = peer_stop(good_up).into_future().await;
         let _ = peer_stop(recv_peer).into_future().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    });
+}
+
+#[test]
+fn direct_source_preempts_stale_replicas_and_unsubscribed_writer_proactively_pushes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kcats_source_preempt_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mk_peer = |name: &str| {
+            let db_path = tmp_dir.join(format!("{name}.db"));
+            let listen_list: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                    .into_iter()
+                    .collect();
+            assoc::Association::derive_iter([
+                (fit!("listen"), listen_list.fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("relay-server"), "never".to_string().fit()),
+                (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+            ])
+            .fit()
+        };
+
+        let writer = peer_start(mk_peer("writer")).into_future().await.unwrap();
+        let r1 = peer_start(mk_peer("r1")).into_future().await.unwrap();
+        let r2 = peer_start(mk_peer("r2")).into_future().await.unwrap();
+        let emitt = peer_start(mk_peer("emitt")).into_future().await.unwrap();
+
+        let writer_h = lookup_peer_handle(&writer).unwrap();
+        let r1_h = lookup_peer_handle(&r1).unwrap();
+        let r2_h = lookup_peer_handle(&r2).unwrap();
+        let emitt_h = lookup_peer_handle(&emitt).unwrap();
+
+        // Short unused_grace (500ms) so any unsubscribed socket closes quickly
+        for h in [&writer_h, &r1_h, &r2_h, &emitt_h] {
+            let (tx, rx) = oneshot::channel();
+            h.cmd_tx
+                .send(PeerCommand::SetTestMeshLimits {
+                    fanout_cap: None,
+                    max_peers: None,
+                    unused_grace: Some(Duration::from_millis(500)),
+                    trigger_explorer_churn: false,
+                    age_live_subscribers_by: None,
+                    age_offline_subscribers_by: None,
+                    reply: tx,
+                })
+                .unwrap();
+            rx.await.unwrap();
+        }
+
+        let secret = generate_stream_secret();
+        let (sid, _) = derive_stream_capability(&secret);
+        let sk = generate_signing_key();
+        let pk = sk.verifying_key().to_bytes();
+
+        let (head1, chunk0) = {
+            let mut g = writer_h.store.lock().unwrap();
+            g.create_stream(&sid, &pk, "stream", false).unwrap();
+            g.put_keyring(&sid, Some(&sk.to_bytes()), None, None).unwrap();
+            g.append_node_upsert(&sid, "m1", "Note", "dm1", &serde_json::json!({"t": 1}), 100)
+                .unwrap();
+            let _ = g.seal_chunk(&sid, &sk, None, 101).unwrap();
+            (
+                g.latest_head(&sid).unwrap().unwrap(),
+                g.reconstruct_chunk(&sid, 0, None).unwrap(),
+            )
+        };
+        writer_h.share_stream(sid.clone(), false).await.unwrap();
+
+        // Seed R1, R2, and Emitt with historical chunk 0 while Writer is NOT connected to R1/R2
+        for h in [&r1_h, &r2_h, &emitt_h] {
+            let mut g = h.store.lock().unwrap();
+            g.create_stream(&sid, &pk, "stream", false).unwrap();
+            g.verify_and_accept_head(&head1, None).unwrap();
+            g.ingest_verified_chunk(&chunk0, None).unwrap();
+        }
+        r1_h.watch_stream(sid.clone(), true).await.unwrap();
+        r2_h.watch_stream(sid.clone(), true).await.unwrap();
+        emitt_h.watch_stream(sid.clone(), false).await.unwrap();
+
+        let r1_addr = peer_runtime_info(r1.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+        let r2_addr = peer_runtime_info(r2.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+        let emitt_addr = peer_runtime_info(emitt.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+
+        // Connect R1 <-> R2 <-> Emitt while Writer is offline: R1 and R2 must NOT form an orphan upstream cycle!
+        let _ = peer_connect(r1.clone(), r2_addr.clone().fit()).into_future().await.unwrap();
+        let _ = peer_connect(emitt.clone(), r1_addr.clone().fit()).into_future().await.unwrap();
+        let _ = peer_connect(emitt.clone(), r2_addr.clone().fit()).into_future().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (tx_e0, rx_e0) = oneshot::channel();
+        emitt_h
+            .cmd_tx
+            .send(PeerCommand::DebugInspectStream {
+                stream_id: sid.clone(),
+                reply: tx_e0,
+            })
+            .unwrap();
+        let snap_e0 = rx_e0.await.unwrap();
+        assert!(
+            snap_e0.subscribed_upstreams.is_empty(),
+            "orphaned replicas with 0 upstreams must not occupy Emitt's upstream slots: {:?}",
+            snap_e0.subscribed_upstreams
+        );
+
+        // Now suppose R1 & R2 DID connect to Writer first (so R1 & R2 are valid 1st-hop relays and fill Emitt's K=2),
+        // then Writer disconnects from R1 & R2, and later Writer connects directly to Emitt BEFORE writing a new commit!
+        let writer_addr = peer_runtime_info(writer.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+        let _ = peer_connect(r1.clone(), writer_addr.clone().fit()).into_future().await.unwrap();
+        let _ = peer_connect(r2.clone(), writer_addr.clone().fit()).into_future().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = peer_connect(emitt.clone(), r1_addr.fit()).into_future().await.unwrap();
+        let _ = peer_connect(emitt.clone(), r2_addr.fit()).into_future().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (tx_s, rx_s) = oneshot::channel();
+                emitt_h
+                    .cmd_tx
+                    .send(PeerCommand::DebugInspectStream {
+                        stream_id: sid.clone(),
+                        reply: tx_s,
+                    })
+                    .unwrap();
+                if rx_s.await.unwrap().subscribed_upstreams.len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        })
+        .await
+        .expect("Emitt should subscribe to R1 and R2 once R1/R2 have live upstream");
+
+        // Writer goes offline / refreshes network (dropping R1 and R2) and ages out offline subscribers
+        let _ = peer_refresh_network(writer.clone()).into_future().await.unwrap();
+        let (tx_age, rx_age) = oneshot::channel();
+        writer_h
+            .cmd_tx
+            .send(PeerCommand::SetTestMeshLimits {
+                fanout_cap: None,
+                max_peers: None,
+                unused_grace: None,
+                trigger_explorer_churn: false,
+                age_live_subscribers_by: None,
+                age_offline_subscribers_by: Some(Duration::from_secs(3 * 3600)),
+                reply: tx_age,
+            })
+            .unwrap();
+        rx_age.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Writer wakes up and connects ONLY to Emitt (still at tree_size = 1 while user types!)
+        let _ = peer_connect(writer.clone(), emitt_addr.fit()).into_future().await.unwrap();
+
+        // Wait > unused_grace (750ms > 500ms) to prove Emitt subscribed to Writer (`is_source: true`),
+        // pruned one non-source replica back to K = 2, and kept the Writer <-> Emitt socket alive!
+        tokio::time::sleep(Duration::from_millis(750)).await;
+
+        let (tx_e1, rx_e1) = oneshot::channel();
+        emitt_h
+            .cmd_tx
+            .send(PeerCommand::DebugInspectStream {
+                stream_id: sid.clone(),
+                reply: tx_e1,
+            })
+            .unwrap();
+        let snap_e1 = rx_e1.await.unwrap();
+        assert!(
+            snap_e1.subscribed_upstreams.iter().any(|(p, _, _)| *p == writer_h.peer_id),
+            "Emitt must retain direct is_source writer over non-source replicas: {:?}",
+            snap_e1.subscribed_upstreams
+        );
+        assert!(
+            snap_e1.subscribed_upstreams.len() <= TARGET_PUSH_UPSTREAMS,
+            "Emitt must prune back to K=2 upstreams while retaining writer: {:?}",
+            snap_e1.subscribed_upstreams
+        );
+
+        // User hits Send on msg 2 and then msg 3 -> both must arrive on Emitt immediately (<2s), zero 10m stall!
+        for seq in 2..=3u64 {
+            let head_next = {
+                let mut g = writer_h.store.lock().unwrap();
+                g.append_node_upsert(
+                    &sid,
+                    &format!("m{seq}"),
+                    "Note",
+                    "dm",
+                    &serde_json::json!({"t": seq}),
+                    100 + seq as i64,
+                )
+                .unwrap();
+                let _ = g.seal_chunk(&sid, &sk, None, 101 + seq as i64).unwrap();
+                g.latest_head(&sid).unwrap().unwrap()
+            };
+            writer_h.notify_local_head(sid.clone(), head_next);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let ok = {
+                        let g = emitt_h.store.lock().unwrap();
+                        g.stream_info(&sid).is_ok_and(|i| i.tree_size == seq)
+                            && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                    };
+                    if ok {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("msg {seq} should push instantaneously from writer to Emitt"));
+        }
+
+        // Part 2: Verify proactive fallback PushHead when a local writer initially has 0 subscribers
+        // (e.g. brand-new DM stream or expired subscriber list while socket to Emitt is already open).
+        let secret2 = generate_stream_secret();
+        let (sid2, _) = derive_stream_capability(&secret2);
+        let sk2 = generate_signing_key();
+        let pk2 = sk2.verifying_key().to_bytes();
+        {
+            let g_e = emitt_h.store.lock().unwrap();
+            g_e.create_stream(&sid2, &pk2, "stream", false).unwrap();
+            let g_w = writer_h.store.lock().unwrap();
+            g_w.create_stream(&sid2, &pk2, "stream", false).unwrap();
+            g_w.put_keyring(&sid2, Some(&sk2.to_bytes()), None, None).unwrap();
+        }
+        // Emitt watches sid2 BEFORE writer shares it (writer rejects initial subscribe or has 0 subscribers)
+        emitt_h.watch_stream(sid2.clone(), false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Clear any pre-subscriptions on writer to simulate expired/lost subscriber table on writer
+        {
+            let (tx_clr, rx_clr) = oneshot::channel();
+            writer_h
+                .cmd_tx
+                .send(PeerCommand::SetTestMeshLimits {
+                    fanout_cap: None,
+                    max_peers: None,
+                    unused_grace: None,
+                    trigger_explorer_churn: false,
+                    age_live_subscribers_by: None,
+                    age_offline_subscribers_by: Some(Duration::from_secs(3 * 3600)),
+                    reply: tx_clr,
+                })
+                .unwrap();
+            rx_clr.await.unwrap();
+        }
+        let head2_1 = {
+            let mut g_w = writer_h.store.lock().unwrap();
+            g_w.append_node_upsert(&sid2, "u1", "Note", "dm", &serde_json::json!({"n": 1}), 500)
+                .unwrap();
+            let _ = g_w.seal_chunk(&sid2, &sk2, None, 501).unwrap();
+            g_w.latest_head(&sid2).unwrap().unwrap()
+        };
+        writer_h.notify_local_head(sid2.clone(), head2_1);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ok = {
+                    let g = emitt_h.store.lock().unwrap();
+                    g.stream_info(&sid2).is_ok_and(|i| i.tree_size == 1)
+                        && g.missing_chunk_indices(&sid2).is_ok_and(|m| m.is_empty())
+                };
+                if ok {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("proactive fallback PushHead should deliver chunk 1 even with 0 registered subscribers");
+
+        let _ = peer_stop(writer).into_future().await;
+        let _ = peer_stop(r1).into_future().await;
+        let _ = peer_stop(r2).into_future().await;
+        let _ = peer_stop(emitt).into_future().await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     });
 }

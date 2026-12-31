@@ -16617,6 +16617,8 @@ Implement the =handoff= type
       pub consistency_proof: Option<Vec<Hash>>,
       pub subscribed: bool,
       pub peers: Vec<WirePeerAddr>,
+      #[serde(default)]
+      pub is_source: bool,
   }
 
   #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16639,6 +16641,8 @@ Implement the =handoff= type
           from_tree_size: u64,
           consistency_proof: Option<Vec<Hash>>,
           peers_sample: Vec<WirePeerAddr>,
+          #[serde(default)]
+          is_source: bool,
       },
       Unsubscribe {
           stream_ids: Vec<String>,
@@ -17268,6 +17272,7 @@ Implement the =handoff= type
       samples: u32,
       last_pushed_tree_size: u64,
       subscribed_at: tokio::time::Instant,
+      is_source: bool,
   }
 
   #[derive(Clone, Debug)]
@@ -17465,11 +17470,12 @@ Implement the =handoff= type
                       let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                       for &pid in connected {
                           if !unsynced.contains(&pid) {
+                              let already_up = st.subscribed_upstreams.contains_key(&pid);
                               queries_to_send.push((
                                   pid,
                                   stream_id.to_string(),
                                   local_tree_size,
-                                  want_sub,
+                                  want_sub || already_up,
                                   st.shared,
                               ));
                           }
@@ -17723,13 +17729,22 @@ Implement the =handoff= type
           }
       }
       let any_measured = st.subscribed_upstreams.values().any(|u| u.samples > 0);
+      let has_source_and_nonsource = st
+          .subscribed_upstreams
+          .values()
+          .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0))
+          && st.subscribed_upstreams.values().any(|u| !u.is_source);
       let newest_age = st
           .subscribed_upstreams
           .values()
           .map(|u| now.duration_since(u.subscribed_at))
           .min()
           .unwrap_or(Duration::ZERO);
-      if !any_measured && !force_if_unmeasured && newest_age < Duration::from_secs(15) {
+      if !any_measured
+          && !force_if_unmeasured
+          && !has_source_and_nonsource
+          && newest_age < Duration::from_secs(15)
+      {
           return;
       }
       let now_ms = now_unix_ms();
@@ -17738,19 +17753,27 @@ Implement the =handoff= type
               .subscribed_upstreams
               .iter()
               .max_by(|(pa, ua), (pb, ub)| {
-                  let lag_a = if ua.samples > 0 {
-                      ua.ema_lag_ms
-                  } else {
-                      peer_rtt_ms.get(pa).copied().unwrap_or(250) as f64
-                  };
-                  let lag_b = if ub.samples > 0 {
-                      ub.ema_lag_ms
-                  } else {
-                      peer_rtt_ms.get(pb).copied().unwrap_or(250) as f64
-                  };
-                  lag_a
-                      .partial_cmp(&lag_b)
-                      .unwrap_or(std::cmp::Ordering::Equal)
+                  let healthy_source_a =
+                      ua.is_source && !(ua.samples > 0 && ua.ema_lag_ms >= 800.0);
+                  let healthy_source_b =
+                      ub.is_source && !(ub.samples > 0 && ub.ema_lag_ms >= 800.0);
+                  (!healthy_source_a)
+                      .cmp(&(!healthy_source_b))
+                      .then_with(|| {
+                          let lag_a = if ua.samples > 0 {
+                              ua.ema_lag_ms
+                          } else {
+                              peer_rtt_ms.get(pa).copied().unwrap_or(250) as f64
+                          };
+                          let lag_b = if ub.samples > 0 {
+                              ub.ema_lag_ms
+                          } else {
+                              peer_rtt_ms.get(pb).copied().unwrap_or(250) as f64
+                          };
+                          lag_a
+                              .partial_cmp(&lag_b)
+                              .unwrap_or(std::cmp::Ordering::Equal)
+                      })
                       .then_with(|| {
                           let sa = peer_book
                               .get(pa)
@@ -17836,6 +17859,7 @@ Implement the =handoff= type
       stream_id: &str,
       head: &StreamHead,
       exclude_peer: Option<PeerId>,
+      allow_unsubscribed_fallback: bool,
       local_peer_id: PeerId,
       relay_hubs: &HashMap<PeerId, Multiaddr>,
       kad_addrs: &mut HashMap<PeerId, Vec<Multiaddr>>,
@@ -17846,10 +17870,8 @@ Implement the =handoff= type
       push_dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
   ) {
       let now = tokio::time::Instant::now();
+      let is_source = st.is_local_writer || (st.shared && !st.want_sync);
       st.retain_active_subscribers(now);
-      if st.subscribers.is_empty() {
-          return;
-      }
       let peers_sample = sample_pex_peers(
           st,
           None,
@@ -17858,6 +17880,88 @@ Implement the =handoff= type
           kad_addrs,
           allow_loopback,
       );
+      if st.subscribers.is_empty() {
+          if !allow_unsubscribed_fallback || exclude_peer.is_some() || !is_source {
+              return;
+          }
+          let max_fallback = TARGET_PUSH_UPSTREAMS.max(4);
+          let mut fallback_targets: Vec<PeerId> = Vec::new();
+          for &cand in &st.known_swarm_peers {
+              if cand != local_peer_id
+                  && swarm.is_connected(&cand)
+                  && !fallback_targets.contains(&cand)
+              {
+                  fallback_targets.push(cand);
+                  if fallback_targets.len() >= max_fallback {
+                      break;
+                  }
+              }
+          }
+          if fallback_targets.len() < max_fallback {
+              let mut other_conn: Vec<PeerId> = swarm
+                  .connected_peers()
+                  .copied()
+                  .filter(|p| {
+                      ,*p != local_peer_id
+                          && !relay_hubs.contains_key(p)
+                          && !fallback_targets.contains(p)
+                  })
+                  .collect();
+              other_conn.truncate(max_fallback - fallback_targets.len());
+              fallback_targets.extend(other_conn);
+          }
+          if fallback_targets.len() < max_fallback {
+              for &cand in &st.known_swarm_peers {
+                  if cand != local_peer_id && !fallback_targets.contains(&cand) {
+                      fallback_targets.push(cand);
+                      if fallback_targets.len() >= max_fallback {
+                          break;
+                      }
+                  }
+              }
+          }
+          for target_pid in fallback_targets {
+              if swarm.is_connected(&target_pid) {
+                  let filtered_sample: Vec<WirePeerAddr> = peers_sample
+                      .iter()
+                      .filter(|wp| wp.peer_id != target_pid.to_string())
+                      .cloned()
+                      .collect();
+                  swarm.behaviour_mut().stream_rr.send_request(
+                      &target_pid,
+                      StreamWireRequest::PushHead {
+                          stream_id: stream_id.to_string(),
+                          head: head.clone(),
+                          from_tree_size: 0,
+                          consistency_proof: None,
+                          peers_sample: filtered_sample,
+                          is_source: true,
+                      },
+                  );
+              } else {
+                  pending_head_pushes
+                      .entry(target_pid)
+                      .or_default()
+                      .insert(stream_id.to_string(), head.clone());
+                  let cooled = push_dial_cooldowns
+                      .get(&target_pid)
+                      .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                  if cooled {
+                      push_dial_cooldowns.insert(target_pid, now);
+                      dial_peer_with_relays(
+                          swarm,
+                          target_pid,
+                          relay_hubs,
+                          kad_addrs,
+                          peer_book,
+                          known_listen_addrs,
+                          allow_loopback,
+                      );
+                  }
+              }
+          }
+          return;
+      }
       let subs: Vec<(PeerId, u64)> = st
           .subscribers
           .iter()
@@ -17894,6 +17998,7 @@ Implement the =handoff= type
                       from_tree_size: from_ts,
                       consistency_proof: cproof,
                       peers_sample: filtered_sample,
+                      is_source,
                   },
               );
           } else {
@@ -19791,21 +19896,27 @@ Implement the =handoff= type
                               } else {
                                   0
                               };
-                              let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                              let has_direct_source = st
+                                  .subscribed_upstreams
+                                  .values()
+                                  .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                              let need_topup = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                              let want_sub = need_topup || !has_direct_source;
                               for &pid in &unsynced {
                                   let probe_sub =
                                       explorer_probe_peers.get(stream_id).copied() == Some(pid);
+                                  let already_up = st.subscribed_upstreams.contains_key(&pid);
                                   queries_to_send.push((
                                       pid,
                                       stream_id.clone(),
                                       local_tree_size,
-                                      want_sub || probe_sub,
+                                      want_sub || probe_sub || already_up,
                                       st.shared,
                                   ));
                               }
 
                               // Top up K = 2 push upstreams from PEX/DHT if below target
-                              if want_sub
+                              if need_topup
                                   && !low_power_idle
                                   && st
                                       .last_upstream_topup
@@ -19828,9 +19939,47 @@ Implement the =handoff= type
                                           added += 1;
                                       }
                                   }
-                                  if added == 0 && st.known_swarm_peers.is_empty() && st.last_dht_query.is_none() {
-                                      st.last_dht_query = Some(now);
-                                      dht_queries.push((stream_id.clone(), derive_dht_key(stream_id)));
+                                  if added == 0
+                                      && st.subscribed_upstreams.is_empty()
+                                      && !active_connected.is_empty()
+                                  {
+                                      match st.last_dht_query {
+                                          None => {
+                                              st.last_dht_query = Some(now);
+                                              st.dht_backoff_step = 0;
+                                              dht_queries.push((
+                                                  stream_id.clone(),
+                                                  derive_dht_key(stream_id),
+                                              ));
+                                              let wait = dht_backoff_delay(0);
+                                              next_dht_wait =
+                                                  Some(next_dht_wait.map_or(wait, |cur| cur.min(wait)));
+                                          }
+                                          Some(last_t) => {
+                                              let interval = dht_backoff_delay(st.dht_backoff_step);
+                                              let elapsed = now.duration_since(last_t);
+                                              if elapsed >= interval {
+                                                  st.last_dht_query = Some(now);
+                                                  st.dht_backoff_step = (st.dht_backoff_step + 1)
+                                                      .min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
+                                                  dht_queries.push((
+                                                      stream_id.clone(),
+                                                      derive_dht_key(stream_id),
+                                                  ));
+                                                  let next_int =
+                                                      dht_backoff_delay(st.dht_backoff_step);
+                                                  next_dht_wait = Some(
+                                                      next_dht_wait
+                                                          .map_or(next_int, |cur| cur.min(next_int)),
+                                                  );
+                                              } else {
+                                                  let rem = interval.saturating_sub(elapsed);
+                                                  next_dht_wait = Some(
+                                                      next_dht_wait.map_or(rem, |cur| cur.min(rem)),
+                                                  );
+                                              }
+                                          }
+                                      }
                                   }
                               }
 
@@ -20601,6 +20750,7 @@ Implement the =handoff= type
                                           &stream_id,
                                           head,
                                           None,
+                                          eff_f_cap > 0,
                                           local_peer_id,
                                           &relay_hubs,
                                           &mut kad_addrs,
@@ -20661,14 +20811,16 @@ Implement the =handoff= type
                               } else {
                                   base_f_cap
                               };
-                              promote_pre_subscriptions(
-                                  &swarm,
-                                  &mut pre_subscriptions,
-                                  &stream_id,
-                                  st,
-                                  eff_f_cap,
-                                  now,
-                              );
+                              if st.is_local_writer || !st.subscribed_upstreams.is_empty() {
+                                  promote_pre_subscriptions(
+                                      &swarm,
+                                      &mut pre_subscriptions,
+                                      &stream_id,
+                                      st,
+                                      eff_f_cap,
+                                      now,
+                                  );
+                              }
                               if !connected.is_empty()
                                   && st.provide_dht
                                   && st.has_local_head
@@ -20679,9 +20831,16 @@ Implement the =handoff= type
                                   st.providing_started = true;
                               }
 
-                              let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                              let has_direct_source = st
+                                  .subscribed_upstreams
+                                  .values()
+                                  .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                              let want_sub =
+                                  st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS || !has_direct_source;
                               let share_flag = st.shared;
                               for pid in connected {
+                                  let sub_for_pid =
+                                      want_sub || st.subscribed_upstreams.contains_key(&pid);
                                   queue_get_head_dedup(
                                       &mut swarm,
                                       &mut peer_head_queues,
@@ -20689,7 +20848,7 @@ Implement the =handoff= type
                                       pid,
                                       stream_id.clone(),
                                       local_tree_size,
-                                      want_sub,
+                                      sub_for_pid,
                                       share_flag,
                                       true,
                                   );
@@ -20779,6 +20938,7 @@ Implement the =handoff= type
                                   &stream_id,
                                   &head,
                                   None,
+                                  eff_f_cap > 0,
                                   local_peer_id,
                                   &relay_hubs,
                                   &mut kad_addrs,
@@ -20834,6 +20994,7 @@ Implement the =handoff= type
                                                   from_tree_size: from_ts,
                                                   consistency_proof: cproof,
                                                   peers_sample: Vec::new(),
+                                                  is_source: true,
                                               },
                                           );
                                       } else {
@@ -20874,6 +21035,8 @@ Implement the =handoff= type
                               let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                               let share_flag = st.shared;
                               for pid in connected {
+                                  let sub_for_pid =
+                                      want_sub || st.subscribed_upstreams.contains_key(&pid);
                                   queue_get_head_dedup(
                                       &mut swarm,
                                       &mut peer_head_queues,
@@ -20881,7 +21044,7 @@ Implement the =handoff= type
                                       pid,
                                       stream_id.clone(),
                                       local_tree_size,
-                                      want_sub,
+                                      sub_for_pid,
                                       share_flag,
                                       true,
                                   );
@@ -21213,6 +21376,9 @@ Implement the =handoff= type
                                               )
                                           })
                                           .unwrap_or_default();
+                                      let is_source_push = tracked
+                                          .get(&sid)
+                                          .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                       let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                       swarm.behaviour_mut().stream_rr.send_request(
                                           &peer_id,
@@ -21222,6 +21388,7 @@ Implement the =handoff= type
                                               from_tree_size: from_ts,
                                               consistency_proof: cproof,
                                               peers_sample,
+                                              is_source: is_source_push,
                                           },
                                       );
                                   }
@@ -21339,11 +21506,18 @@ Implement the =handoff= type
                                   if st.want_sync {
                                       let probe_sub =
                                           explorer_probe_peers.get(sid).copied() == Some(peer_id);
+                                      let already_up = st.subscribed_upstreams.contains_key(&peer_id);
+                                      let has_direct_source = st
+                                          .subscribed_upstreams
+                                          .values()
+                                          .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
                                       let need_upstreams =
-                                          st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                                          st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                                              || !has_direct_source;
                                       let skip_on_cooldown = !do_full_sync
                                           && !need_upstreams
                                           && !probe_sub
+                                          && !already_up
                                           && ((st.has_local_head && !st.has_missing_chunks)
                                               || (low_power_idle_c
                                                   && !st.has_local_head
@@ -21367,7 +21541,7 @@ Implement the =handoff= type
                                       to_query.push((
                                           sid.clone(),
                                           kts,
-                                          need_upstreams || probe_sub,
+                                          need_upstreams || probe_sub || already_up,
                                           st.shared,
                                       ));
                                   }
@@ -21846,9 +22020,13 @@ Implement the =handoff= type
                                               let max_new_dials = if has_missing { 6 } else if need_upstreams { 2 } else { 0 };
                                               for provider in prov_vec {
                                                   if swarm.is_connected(&provider) {
-                                                      let should_query = tracked.get(&sid).is_some_and(|st| {
-                                                          !st.synced_peers.contains(&provider)
-                                                      });
+                                                      let (should_query, already_up) =
+                                                          tracked.get(&sid).map_or((false, false), |st| {
+                                                              (
+                                                                  !st.synced_peers.contains(&provider),
+                                                                  st.subscribed_upstreams.contains_key(&provider),
+                                                              )
+                                                          });
                                                       if should_query {
                                                           queue_get_head_dedup(
                                                               &mut swarm,
@@ -21857,7 +22035,7 @@ Implement the =handoff= type
                                                               provider,
                                                               sid.clone(),
                                                               kts,
-                                                              need_upstreams,
+                                                              need_upstreams || already_up,
                                                               share_flag,
                                                               true,
                                                           );
@@ -21980,7 +22158,7 @@ Implement the =handoff= type
                                           &db_path_actor,
                                           &mut tracked,
                                           &mut tracked_blobs,
-                                          &pre_subscriptions,
+                                          &mut pre_subscriptions,
                                           &mut explorer_probe_peers,
                                           local_peer_id,
                                           &relay_hubs,
@@ -21993,9 +22171,11 @@ Implement the =handoff= type
                                           &peer_rtt_ms,
                                           &connected_since,
                                           ephemeral,
+                                          relay_server_mode,
                                           relay_active,
                                           app_foreground,
                                           allow_loopback,
+                                          fanout_cap_override,
                                           max_peers_override,
                                           &mut kv_records,
                                           &mut pending_get_records,
@@ -22186,10 +22366,21 @@ Implement the =handoff= type
                       let head_opt = guard.latest_head(&req_entry.stream_id).ok().flatten();
                       let remote_ts = head_opt.as_ref().map(|h| h.tree_size).unwrap_or(0);
                       let store_has_write = store_has_write_key(&guard, &req_entry.stream_id);
-                      let hosts_or_follows = tracked
+                      let is_tracked_source = tracked
                           .get(&req_entry.stream_id)
-                          .is_some_and(|st| st.shared || st.want_sync)
+                          .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
+                      let is_source = store_has_write || is_tracked_source;
+                      let hosts_or_follows = is_source
+                          || tracked
+                              .get(&req_entry.stream_id)
+                              .is_some_and(|st| st.shared || st.want_sync)
                           || head_opt.is_some();
+                      let can_push_downstream = is_source
+                          || tracked.get(&req_entry.stream_id).is_some_and(|st| {
+                              st.shared
+                                  && !st.subscribed_upstreams.is_empty()
+                                  && !st.subscribed_upstreams.contains_key(&peer)
+                          });
 
                       let subscribed = if !req_entry.subscribe {
                           if req_entry.share && hosts_or_follows {
@@ -22199,8 +22390,23 @@ Implement the =handoff= type
                                   .record_swarm_peer(local_peer_id, peer);
                           }
                           false
-                      } else if !hosts_or_follows {
-                          if base_f_cap > 0 {
+                      } else if !can_push_downstream {
+                          if req_entry.share && hosts_or_follows {
+                              tracked
+                                  .entry(req_entry.stream_id.clone())
+                                  .or_default()
+                                  .record_swarm_peer(local_peer_id, peer);
+                          }
+                          let is_own_upstream = tracked
+                              .get(&req_entry.stream_id)
+                              .is_some_and(|st| st.subscribed_upstreams.contains_key(&peer));
+                          let waiting_for_upstream = tracked
+                              .get(&req_entry.stream_id)
+                              .is_some_and(|st| st.shared && st.subscribed_upstreams.is_empty());
+                          if base_f_cap > 0
+                              && !is_own_upstream
+                              && (!hosts_or_follows || waiting_for_upstream)
+                          {
                               record_pre_subscription(
                                   pre_subscriptions,
                                   peer,
@@ -22217,7 +22423,7 @@ Implement the =handoff= type
                           if req_entry.share {
                               st.record_swarm_peer(local_peer_id, peer);
                           }
-                          let eff_f_cap = if st.is_local_writer {
+                          let eff_f_cap = if is_source {
                               fanout_cap_override.unwrap_or_else(|| base_f_cap.max(4))
                           } else {
                               base_f_cap
@@ -22303,6 +22509,7 @@ Implement the =handoff= type
                           consistency_proof: cproof,
                           subscribed,
                           peers,
+                          is_source,
                       });
                   }
                   StreamWireResponse::Heads {
@@ -22464,6 +22671,7 @@ Implement the =handoff= type
               from_tree_size,
               consistency_proof,
               peers_sample,
+              is_source,
           } => {
               let _ = swarm
                   .behaviour_mut()
@@ -22563,8 +22771,17 @@ Implement the =handoff= type
                       now,
                   );
                   st.record_swarm_peer(local_peer_id, peer);
-                  if st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
-                      && !st.subscribed_upstreams.contains_key(&peer)
+                  let pushed_fresh = head.tree_size > prev_ts && new_ts > prev_ts;
+                  let missing_direct_source = is_source
+                      && !st
+                          .subscribed_upstreams
+                          .values()
+                          .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                  if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
+                      u.is_source |= is_source;
+                  } else if st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                      || pushed_fresh
+                      || missing_direct_source
                   {
                       st.subscribed_upstreams.insert(
                           peer,
@@ -22573,8 +22790,30 @@ Implement the =handoff= type
                               samples: 0,
                               last_pushed_tree_size: 0,
                               subscribed_at: now,
+                              is_source,
                           },
                       );
+                      if st.shared {
+                          promote_pre_subscriptions(
+                              swarm,
+                              pre_subscriptions,
+                              &stream_id,
+                              st,
+                              base_f_cap,
+                              now,
+                          );
+                      }
+                      let already_queued_for_peer = peer_head_queues
+                          .get(&peer)
+                          .is_some_and(|q| q.pending_map.contains_key(&stream_id))
+                          || inflight_head_batches.values().any(|(p, entries)| {
+                              ,*p == peer && entries.iter().any(|e| e.stream_id == stream_id)
+                          });
+                      if (pushed_fresh || is_source) && !already_queued_for_peer {
+                          need_head_catchup = true;
+                          sub_flag = true;
+                          share_flag = st.shared;
+                      }
                   }
 
                   // Arrival-time measurement across active upstreams
@@ -22643,11 +22882,50 @@ Implement the =handoff= type
                           }
                       }
                       if !missing.is_empty() {
+                          if st.inflight_chunks.is_empty() {
+                              let batch: Vec<u64> = missing
+                                  .iter()
+                                  .copied()
+                                  .filter(|idx| {
+                                      ,*idx < head.tree_size
+                                          && !st.inflight_indices.contains_key(idx)
+                                          && !st
+                                              .chunk_retry_backoff
+                                              .get(idx)
+                                              .is_some_and(|r| now < r.next_retry_at)
+                                  })
+                                  .take(4)
+                                  .collect();
+                              if !batch.is_empty() {
+                                  for &idx in &batch {
+                                      ,*st.inflight_indices.entry(idx).or_insert(0) += 1;
+                                  }
+                                  let est_bytes = (batch.len() as u64) * 16 * 1024;
+                                  let req_id = swarm.behaviour_mut().stream_rr.send_request(
+                                      &peer,
+                                      StreamWireRequest::GetChunks {
+                                          stream_id: stream_id.clone(),
+                                          chunk_indices: batch.clone(),
+                                      },
+                                  );
+                                  st.inflight_chunks.insert(
+                                      req_id,
+                                      InflightChunkReq {
+                                          peer,
+                                          indices: batch,
+                                          sent_at: now,
+                                          hedged: false,
+                                          est_bytes,
+                                      },
+                                  );
+                              }
+                          }
                           needs_fast_maint = true;
                       }
                   } else {
                       need_head_catchup = true;
-                      sub_flag = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                      sub_flag = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                          || st.subscribed_upstreams.contains_key(&peer);
                       share_flag = st.shared;
                   }
               }
@@ -22730,7 +23008,7 @@ Implement the =handoff= type
       db_path: &PathBuf,
       tracked: &mut HashMap<String, TrackedStream>,
       tracked_blobs: &mut HashMap<Hash, TrackedBlob>,
-      pre_subscriptions: &HashMap<PeerId, VecDeque<PreSubEntry>>,
+      pre_subscriptions: &mut HashMap<PeerId, VecDeque<PreSubEntry>>,
       explorer_probe_peers: &mut HashMap<String, PeerId>,
       local_peer_id: PeerId,
       relay_hubs: &HashMap<PeerId, Multiaddr>,
@@ -22743,9 +23021,11 @@ Implement the =handoff= type
       peer_rtt_ms: &HashMap<PeerId, u32>,
       connected_since: &HashMap<PeerId, tokio::time::Instant>,
       ephemeral: bool,
+      relay_server_mode: RelayServerMode,
       relay_active: bool,
       app_foreground: bool,
       allow_loopback: bool,
+      fanout_cap_override: Option<usize>,
       max_peers_override: Option<usize>,
       kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
       pending_get_records: &mut HashMap<Vec<u8>, Vec<PendingKvGet>>,
@@ -22767,6 +23047,15 @@ Implement the =handoff= type
       let low_power_idle = is_low_power_idle(ephemeral, &pow_snap, app_foreground);
       let (_, base_max_peers) = compute_peer_budgets(&net_snap, &pow_snap, relay_active, app_foreground);
       let eff_max_peers = max_peers_override.unwrap_or(base_max_peers);
+      let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
+          compute_downstream_fanout_cap(
+              &net_snap,
+              &pow_snap,
+              relay_server_mode,
+              relay_active,
+              app_foreground,
+          )
+      });
 
       match response {
           StreamWireResponse::Heads { entries } => {
@@ -22799,6 +23088,7 @@ Implement the =handoff= type
                       consistency_proof,
                       subscribed,
                       peers,
+                      is_source,
                   } = entry;
                   if !tracked.contains_key(&stream_id) && !sent_map.contains_key(&stream_id) {
                       continue;
@@ -22827,14 +23117,27 @@ Implement the =handoff= type
                       if explorer_probe_peers.get(&stream_id).copied() == Some(peer) {
                           explorer_probe_peers.remove(&stream_id);
                       }
-                      st.subscribed_upstreams
+                      let u = st
+                          .subscribed_upstreams
                           .entry(peer)
                           .or_insert(UpstreamMetrics {
                               ema_lag_ms: 0.0,
                               samples: 0,
                               last_pushed_tree_size: 0,
                               subscribed_at: now,
+                              is_source,
                           });
+                      u.is_source |= is_source;
+                      if st.shared {
+                          promote_pre_subscriptions(
+                              swarm,
+                              pre_subscriptions,
+                              &stream_id,
+                              st,
+                              base_f_cap,
+                              now,
+                          );
+                      }
                       if st.subscribed_upstreams.len() > TARGET_PUSH_UPSTREAMS {
                           needs_fast_maint = true;
                       }
@@ -22932,6 +23235,35 @@ Implement the =handoff= type
                   if new_ts > prev_ts {
                       st.dht_backoff_step = 0;
                       st.chunk_retry_backoff.clear();
+                      for (&up_pid, u) in st.subscribed_upstreams.iter_mut() {
+                          if up_pid != peer
+                              && now.duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
+                              && u.last_pushed_tree_size < new_ts
+                          {
+                              u.ema_lag_ms = if u.samples == 0 {
+                                  1000.0
+                              } else {
+                                  0.7 * u.ema_lag_ms + 0.3 * 1000.0
+                              };
+                              u.samples = u.samples.saturating_add(1);
+                              u.last_pushed_tree_size = new_ts;
+                          }
+                      }
+                      st.first_head_arrival = Some((new_ts, peer, now));
+                      if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
+                          u.ema_lag_ms = if u.samples == 0 {
+                              0.0
+                          } else {
+                              0.7 * u.ema_lag_ms
+                          };
+                          u.samples = u.samples.saturating_add(1);
+                          u.last_pushed_tree_size = new_ts;
+                      } else if !asked_subscribe && !st.rejected_subscribe_peers.contains_key(&peer) {
+                          followup_head_queries.push((stream_id.clone(), new_ts, true, st.shared));
+                      }
+                      if st.subscribed_upstreams.len() > TARGET_PUSH_UPSTREAMS {
+                          needs_fast_maint = true;
+                      }
                   }
                   let has_eligible = missing.iter().any(|idx| {
                       !st.chunk_retry_backoff
@@ -22964,7 +23296,8 @@ Implement the =handoff= type
                           followup_head_queries.push((
                               stream_id,
                               new_ts,
-                              st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS,
+                              st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                                  || st.subscribed_upstreams.contains_key(&peer),
                               st.shared,
                           ));
                       }
@@ -23240,6 +23573,7 @@ Implement the =handoff= type
                               &stream_id,
                               &head,
                               Some(peer),
+                              false,
                               local_peer_id,
                               relay_hubs,
                               kad_addrs,
@@ -27488,7 +27822,7 @@ Implement the =handoff= type
           tracked_b.entry(sid.clone()).or_default().want_sync = true;
           let mut tracked_blobs_b: HashMap<Hash, TrackedBlob> = HashMap::new();
           let mut pre_subs_a = HashMap::new();
-          let pre_subs_b = HashMap::new();
+          let mut pre_subs_b = HashMap::new();
           let mut explorer_b = HashMap::new();
           let mut kv_a = HashMap::new();
           let mut kv_b = HashMap::new();
@@ -27586,7 +27920,7 @@ Implement the =handoff= type
                                   &db_b_path,
                                   &mut tracked_b,
                                   &mut tracked_blobs_b,
-                                  &pre_subs_b,
+                                  &mut pre_subs_b,
                                   &mut explorer_b,
                                   peer_b,
                                   &relay_hubs_b,
@@ -27599,9 +27933,11 @@ Implement the =handoff= type
                                   &peer_rtt_b,
                                   &conn_since_b,
                                   false,
+                                  RelayServerMode::Never,
                                   false,
                                   true,
                                   true,
+                                  None,
                                   None,
                                   &mut kv_b,
                                   &mut pending_kv_b,
@@ -27727,7 +28063,7 @@ Implement the =handoff= type
                                   &db_b_path,
                                   &mut tracked_b,
                                   &mut tracked_blobs_b,
-                                  &pre_subs_b,
+                                  &mut pre_subs_b,
                                   &mut explorer_b,
                                   peer_b,
                                   &relay_hubs_b,
@@ -27740,9 +28076,11 @@ Implement the =handoff= type
                                   &peer_rtt_b,
                                   &conn_since_b,
                                   false,
+                                  RelayServerMode::Never,
                                   false,
                                   true,
                                   true,
+                                  None,
                                   None,
                                   &mut kv_b,
                                   &mut pending_kv_b,
@@ -29075,6 +29413,7 @@ Implement the =handoff= type
                                           consistency_proof: None,
                                           subscribed: true,
                                           peers: Vec::new(),
+                                          is_source: false,
                                       })
                                       .collect();
                                   let _ = stalled_swarm
@@ -29126,6 +29465,7 @@ Implement the =handoff= type
                   from_tree_size: 1,
                   consistency_proof: Some(cproof_1_to_2),
                   peers_sample: Vec::new(),
+                  is_source: false,
               },
           );
 
@@ -29194,6 +29534,7 @@ Implement the =handoff= type
                   from_tree_size: 2,
                   consistency_proof: Some(cproof_2_to_3),
                   peers_sample: Vec::new(),
+                  is_source: false,
               },
           );
 
@@ -29242,6 +29583,286 @@ Implement the =handoff= type
 
           let _ = peer_stop(good_up).into_future().await;
           let _ = peer_stop(recv_peer).into_future().await;
+          let _ = std::fs::remove_dir_all(&tmp_dir);
+      });
+  }
+
+  #[test]
+  fn direct_source_preempts_stale_replicas_and_unsubscribed_writer_proactively_pushes() {
+      let rt = tokio::runtime::Runtime::new().unwrap();
+      rt.block_on(async {
+          let tmp_dir = std::env::temp_dir().join(format!(
+              "kcats_source_preempt_{}",
+              uuid::Uuid::new_v4()
+          ));
+          std::fs::create_dir_all(&tmp_dir).unwrap();
+          let mk_peer = |name: &str| {
+              let db_path = tmp_dir.join(format!("{name}.db"));
+              let listen_list: coll::List =
+                  vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                      .into_iter()
+                      .collect();
+              assoc::Association::derive_iter([
+                  (fit!("listen"), listen_list.fit()),
+                  (fit!("mdns"), false.fit()),
+                  (fit!("relay-server"), "never".to_string().fit()),
+                  (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+              ])
+              .fit()
+          };
+
+          let writer = peer_start(mk_peer("writer")).into_future().await.unwrap();
+          let r1 = peer_start(mk_peer("r1")).into_future().await.unwrap();
+          let r2 = peer_start(mk_peer("r2")).into_future().await.unwrap();
+          let emitt = peer_start(mk_peer("emitt")).into_future().await.unwrap();
+
+          let writer_h = lookup_peer_handle(&writer).unwrap();
+          let r1_h = lookup_peer_handle(&r1).unwrap();
+          let r2_h = lookup_peer_handle(&r2).unwrap();
+          let emitt_h = lookup_peer_handle(&emitt).unwrap();
+
+          // Short unused_grace (500ms) so any unsubscribed socket closes quickly
+          for h in [&writer_h, &r1_h, &r2_h, &emitt_h] {
+              let (tx, rx) = oneshot::channel();
+              h.cmd_tx
+                  .send(PeerCommand::SetTestMeshLimits {
+                      fanout_cap: None,
+                      max_peers: None,
+                      unused_grace: Some(Duration::from_millis(500)),
+                      trigger_explorer_churn: false,
+                      age_live_subscribers_by: None,
+                      age_offline_subscribers_by: None,
+                      reply: tx,
+                  })
+                  .unwrap();
+              rx.await.unwrap();
+          }
+
+          let secret = generate_stream_secret();
+          let (sid, _) = derive_stream_capability(&secret);
+          let sk = generate_signing_key();
+          let pk = sk.verifying_key().to_bytes();
+
+          let (head1, chunk0) = {
+              let mut g = writer_h.store.lock().unwrap();
+              g.create_stream(&sid, &pk, "stream", false).unwrap();
+              g.put_keyring(&sid, Some(&sk.to_bytes()), None, None).unwrap();
+              g.append_node_upsert(&sid, "m1", "Note", "dm1", &serde_json::json!({"t": 1}), 100)
+                  .unwrap();
+              let _ = g.seal_chunk(&sid, &sk, None, 101).unwrap();
+              (
+                  g.latest_head(&sid).unwrap().unwrap(),
+                  g.reconstruct_chunk(&sid, 0, None).unwrap(),
+              )
+          };
+          writer_h.share_stream(sid.clone(), false).await.unwrap();
+
+          // Seed R1, R2, and Emitt with historical chunk 0 while Writer is NOT connected to R1/R2
+          for h in [&r1_h, &r2_h, &emitt_h] {
+              let mut g = h.store.lock().unwrap();
+              g.create_stream(&sid, &pk, "stream", false).unwrap();
+              g.verify_and_accept_head(&head1, None).unwrap();
+              g.ingest_verified_chunk(&chunk0, None).unwrap();
+          }
+          r1_h.watch_stream(sid.clone(), true).await.unwrap();
+          r2_h.watch_stream(sid.clone(), true).await.unwrap();
+          emitt_h.watch_stream(sid.clone(), false).await.unwrap();
+
+          let r1_addr = peer_runtime_info(r1.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+          let r2_addr = peer_runtime_info(r2.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+          let emitt_addr = peer_runtime_info(emitt.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+
+          // Connect R1 <-> R2 <-> Emitt while Writer is offline: R1 and R2 must NOT form an orphan upstream cycle!
+          let _ = peer_connect(r1.clone(), r2_addr.clone().fit()).into_future().await.unwrap();
+          let _ = peer_connect(emitt.clone(), r1_addr.clone().fit()).into_future().await.unwrap();
+          let _ = peer_connect(emitt.clone(), r2_addr.clone().fit()).into_future().await.unwrap();
+          tokio::time::sleep(Duration::from_millis(300)).await;
+
+          let (tx_e0, rx_e0) = oneshot::channel();
+          emitt_h
+              .cmd_tx
+              .send(PeerCommand::DebugInspectStream {
+                  stream_id: sid.clone(),
+                  reply: tx_e0,
+              })
+              .unwrap();
+          let snap_e0 = rx_e0.await.unwrap();
+          assert!(
+              snap_e0.subscribed_upstreams.is_empty(),
+              "orphaned replicas with 0 upstreams must not occupy Emitt's upstream slots: {:?}",
+              snap_e0.subscribed_upstreams
+          );
+
+          // Now suppose R1 & R2 DID connect to Writer first (so R1 & R2 are valid 1st-hop relays and fill Emitt's K=2),
+          // then Writer disconnects from R1 & R2, and later Writer connects directly to Emitt BEFORE writing a new commit!
+          let writer_addr = peer_runtime_info(writer.clone()).into_future().await.unwrap().listen_addrs[0].clone();
+          let _ = peer_connect(r1.clone(), writer_addr.clone().fit()).into_future().await.unwrap();
+          let _ = peer_connect(r2.clone(), writer_addr.clone().fit()).into_future().await.unwrap();
+          tokio::time::sleep(Duration::from_millis(250)).await;
+          let _ = peer_connect(emitt.clone(), r1_addr.fit()).into_future().await.unwrap();
+          let _ = peer_connect(emitt.clone(), r2_addr.fit()).into_future().await.unwrap();
+
+          tokio::time::timeout(Duration::from_secs(3), async {
+              loop {
+                  let (tx_s, rx_s) = oneshot::channel();
+                  emitt_h
+                      .cmd_tx
+                      .send(PeerCommand::DebugInspectStream {
+                          stream_id: sid.clone(),
+                          reply: tx_s,
+                      })
+                      .unwrap();
+                  if rx_s.await.unwrap().subscribed_upstreams.len() == 2 {
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(60)).await;
+              }
+          })
+          .await
+          .expect("Emitt should subscribe to R1 and R2 once R1/R2 have live upstream");
+
+          // Writer goes offline / refreshes network (dropping R1 and R2) and ages out offline subscribers
+          let _ = peer_refresh_network(writer.clone()).into_future().await.unwrap();
+          let (tx_age, rx_age) = oneshot::channel();
+          writer_h
+              .cmd_tx
+              .send(PeerCommand::SetTestMeshLimits {
+                  fanout_cap: None,
+                  max_peers: None,
+                  unused_grace: None,
+                  trigger_explorer_churn: false,
+                  age_live_subscribers_by: None,
+                  age_offline_subscribers_by: Some(Duration::from_secs(3 * 3600)),
+                  reply: tx_age,
+              })
+              .unwrap();
+          rx_age.await.unwrap();
+          tokio::time::sleep(Duration::from_millis(150)).await;
+
+          // Writer wakes up and connects ONLY to Emitt (still at tree_size = 1 while user types!)
+          let _ = peer_connect(writer.clone(), emitt_addr.fit()).into_future().await.unwrap();
+
+          // Wait > unused_grace (750ms > 500ms) to prove Emitt subscribed to Writer (`is_source: true`),
+          // pruned one non-source replica back to K = 2, and kept the Writer <-> Emitt socket alive!
+          tokio::time::sleep(Duration::from_millis(750)).await;
+
+          let (tx_e1, rx_e1) = oneshot::channel();
+          emitt_h
+              .cmd_tx
+              .send(PeerCommand::DebugInspectStream {
+                  stream_id: sid.clone(),
+                  reply: tx_e1,
+              })
+              .unwrap();
+          let snap_e1 = rx_e1.await.unwrap();
+          assert!(
+              snap_e1.subscribed_upstreams.iter().any(|(p, _, _)| *p == writer_h.peer_id),
+              "Emitt must retain direct is_source writer over non-source replicas: {:?}",
+              snap_e1.subscribed_upstreams
+          );
+          assert!(
+              snap_e1.subscribed_upstreams.len() <= TARGET_PUSH_UPSTREAMS,
+              "Emitt must prune back to K=2 upstreams while retaining writer: {:?}",
+              snap_e1.subscribed_upstreams
+          );
+
+          // User hits Send on msg 2 and then msg 3 -> both must arrive on Emitt immediately (<2s), zero 10m stall!
+          for seq in 2..=3u64 {
+              let head_next = {
+                  let mut g = writer_h.store.lock().unwrap();
+                  g.append_node_upsert(
+                      &sid,
+                      &format!("m{seq}"),
+                      "Note",
+                      "dm",
+                      &serde_json::json!({"t": seq}),
+                      100 + seq as i64,
+                  )
+                  .unwrap();
+                  let _ = g.seal_chunk(&sid, &sk, None, 101 + seq as i64).unwrap();
+                  g.latest_head(&sid).unwrap().unwrap()
+              };
+              writer_h.notify_local_head(sid.clone(), head_next);
+
+              tokio::time::timeout(Duration::from_secs(2), async {
+                  loop {
+                      let ok = {
+                          let g = emitt_h.store.lock().unwrap();
+                          g.stream_info(&sid).is_ok_and(|i| i.tree_size == seq)
+                              && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                      };
+                      if ok {
+                          break;
+                      }
+                      tokio::time::sleep(Duration::from_millis(40)).await;
+                  }
+              })
+              .await
+              .unwrap_or_else(|_| panic!("msg {seq} should push instantaneously from writer to Emitt"));
+          }
+
+          // Part 2: Verify proactive fallback PushHead when a local writer initially has 0 subscribers
+          // (e.g. brand-new DM stream or expired subscriber list while socket to Emitt is already open).
+          let secret2 = generate_stream_secret();
+          let (sid2, _) = derive_stream_capability(&secret2);
+          let sk2 = generate_signing_key();
+          let pk2 = sk2.verifying_key().to_bytes();
+          {
+              let g_e = emitt_h.store.lock().unwrap();
+              g_e.create_stream(&sid2, &pk2, "stream", false).unwrap();
+              let g_w = writer_h.store.lock().unwrap();
+              g_w.create_stream(&sid2, &pk2, "stream", false).unwrap();
+              g_w.put_keyring(&sid2, Some(&sk2.to_bytes()), None, None).unwrap();
+          }
+          // Emitt watches sid2 BEFORE writer shares it (writer rejects initial subscribe or has 0 subscribers)
+          emitt_h.watch_stream(sid2.clone(), false).await.unwrap();
+          tokio::time::sleep(Duration::from_millis(120)).await;
+          // Clear any pre-subscriptions on writer to simulate expired/lost subscriber table on writer
+          {
+              let (tx_clr, rx_clr) = oneshot::channel();
+              writer_h
+                  .cmd_tx
+                  .send(PeerCommand::SetTestMeshLimits {
+                      fanout_cap: None,
+                      max_peers: None,
+                      unused_grace: None,
+                      trigger_explorer_churn: false,
+                      age_live_subscribers_by: None,
+                      age_offline_subscribers_by: Some(Duration::from_secs(3 * 3600)),
+                      reply: tx_clr,
+                  })
+                  .unwrap();
+              rx_clr.await.unwrap();
+          }
+          let head2_1 = {
+              let mut g_w = writer_h.store.lock().unwrap();
+              g_w.append_node_upsert(&sid2, "u1", "Note", "dm", &serde_json::json!({"n": 1}), 500)
+                  .unwrap();
+              let _ = g_w.seal_chunk(&sid2, &sk2, None, 501).unwrap();
+              g_w.latest_head(&sid2).unwrap().unwrap()
+          };
+          writer_h.notify_local_head(sid2.clone(), head2_1);
+
+          tokio::time::timeout(Duration::from_secs(2), async {
+              loop {
+                  let ok = {
+                      let g = emitt_h.store.lock().unwrap();
+                      g.stream_info(&sid2).is_ok_and(|i| i.tree_size == 1)
+                          && g.missing_chunk_indices(&sid2).is_ok_and(|m| m.is_empty())
+                  };
+                  if ok {
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(40)).await;
+              }
+          })
+          .await
+          .expect("proactive fallback PushHead should deliver chunk 1 even with 0 registered subscribers");
+
+          let _ = peer_stop(writer).into_future().await;
+          let _ = peer_stop(r1).into_future().await;
+          let _ = peer_stop(r2).into_future().await;
+          let _ = peer_stop(emitt).into_future().await;
           let _ = std::fs::remove_dir_all(&tmp_dir);
       });
   }

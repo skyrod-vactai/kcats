@@ -1179,6 +1179,8 @@ pub struct HeadEntry {
     pub consistency_proof: Option<Vec<Hash>>,
     pub subscribed: bool,
     pub peers: Vec<WirePeerAddr>,
+    #[serde(default)]
+    pub is_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1201,6 +1203,8 @@ pub enum StreamWireRequest {
         from_tree_size: u64,
         consistency_proof: Option<Vec<Hash>>,
         peers_sample: Vec<WirePeerAddr>,
+        #[serde(default)]
+        is_source: bool,
     },
     Unsubscribe {
         stream_ids: Vec<String>,
@@ -1830,6 +1834,7 @@ struct UpstreamMetrics {
     samples: u32,
     last_pushed_tree_size: u64,
     subscribed_at: tokio::time::Instant,
+    is_source: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2027,11 +2032,12 @@ fn schedule_stream_dht_and_peers(
                     let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                     for &pid in connected {
                         if !unsynced.contains(&pid) {
+                            let already_up = st.subscribed_upstreams.contains_key(&pid);
                             queries_to_send.push((
                                 pid,
                                 stream_id.to_string(),
                                 local_tree_size,
-                                want_sub,
+                                want_sub || already_up,
                                 st.shared,
                             ));
                         }
@@ -2285,13 +2291,22 @@ fn prune_excess_upstreams(
         }
     }
     let any_measured = st.subscribed_upstreams.values().any(|u| u.samples > 0);
+    let has_source_and_nonsource = st
+        .subscribed_upstreams
+        .values()
+        .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0))
+        && st.subscribed_upstreams.values().any(|u| !u.is_source);
     let newest_age = st
         .subscribed_upstreams
         .values()
         .map(|u| now.duration_since(u.subscribed_at))
         .min()
         .unwrap_or(Duration::ZERO);
-    if !any_measured && !force_if_unmeasured && newest_age < Duration::from_secs(15) {
+    if !any_measured
+        && !force_if_unmeasured
+        && !has_source_and_nonsource
+        && newest_age < Duration::from_secs(15)
+    {
         return;
     }
     let now_ms = now_unix_ms();
@@ -2300,19 +2315,27 @@ fn prune_excess_upstreams(
             .subscribed_upstreams
             .iter()
             .max_by(|(pa, ua), (pb, ub)| {
-                let lag_a = if ua.samples > 0 {
-                    ua.ema_lag_ms
-                } else {
-                    peer_rtt_ms.get(pa).copied().unwrap_or(250) as f64
-                };
-                let lag_b = if ub.samples > 0 {
-                    ub.ema_lag_ms
-                } else {
-                    peer_rtt_ms.get(pb).copied().unwrap_or(250) as f64
-                };
-                lag_a
-                    .partial_cmp(&lag_b)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                let healthy_source_a =
+                    ua.is_source && !(ua.samples > 0 && ua.ema_lag_ms >= 800.0);
+                let healthy_source_b =
+                    ub.is_source && !(ub.samples > 0 && ub.ema_lag_ms >= 800.0);
+                (!healthy_source_a)
+                    .cmp(&(!healthy_source_b))
+                    .then_with(|| {
+                        let lag_a = if ua.samples > 0 {
+                            ua.ema_lag_ms
+                        } else {
+                            peer_rtt_ms.get(pa).copied().unwrap_or(250) as f64
+                        };
+                        let lag_b = if ub.samples > 0 {
+                            ub.ema_lag_ms
+                        } else {
+                            peer_rtt_ms.get(pb).copied().unwrap_or(250) as f64
+                        };
+                        lag_a
+                            .partial_cmp(&lag_b)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .then_with(|| {
                         let sa = peer_book
                             .get(pa)
@@ -2398,6 +2421,7 @@ fn dispatch_or_queue_head_push(
     stream_id: &str,
     head: &StreamHead,
     exclude_peer: Option<PeerId>,
+    allow_unsubscribed_fallback: bool,
     local_peer_id: PeerId,
     relay_hubs: &HashMap<PeerId, Multiaddr>,
     kad_addrs: &mut HashMap<PeerId, Vec<Multiaddr>>,
@@ -2408,10 +2432,8 @@ fn dispatch_or_queue_head_push(
     push_dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
 ) {
     let now = tokio::time::Instant::now();
+    let is_source = st.is_local_writer || (st.shared && !st.want_sync);
     st.retain_active_subscribers(now);
-    if st.subscribers.is_empty() {
-        return;
-    }
     let peers_sample = sample_pex_peers(
         st,
         None,
@@ -2420,6 +2442,88 @@ fn dispatch_or_queue_head_push(
         kad_addrs,
         allow_loopback,
     );
+    if st.subscribers.is_empty() {
+        if !allow_unsubscribed_fallback || exclude_peer.is_some() || !is_source {
+            return;
+        }
+        let max_fallback = TARGET_PUSH_UPSTREAMS.max(4);
+        let mut fallback_targets: Vec<PeerId> = Vec::new();
+        for &cand in &st.known_swarm_peers {
+            if cand != local_peer_id
+                && swarm.is_connected(&cand)
+                && !fallback_targets.contains(&cand)
+            {
+                fallback_targets.push(cand);
+                if fallback_targets.len() >= max_fallback {
+                    break;
+                }
+            }
+        }
+        if fallback_targets.len() < max_fallback {
+            let mut other_conn: Vec<PeerId> = swarm
+                .connected_peers()
+                .copied()
+                .filter(|p| {
+                    *p != local_peer_id
+                        && !relay_hubs.contains_key(p)
+                        && !fallback_targets.contains(p)
+                })
+                .collect();
+            other_conn.truncate(max_fallback - fallback_targets.len());
+            fallback_targets.extend(other_conn);
+        }
+        if fallback_targets.len() < max_fallback {
+            for &cand in &st.known_swarm_peers {
+                if cand != local_peer_id && !fallback_targets.contains(&cand) {
+                    fallback_targets.push(cand);
+                    if fallback_targets.len() >= max_fallback {
+                        break;
+                    }
+                }
+            }
+        }
+        for target_pid in fallback_targets {
+            if swarm.is_connected(&target_pid) {
+                let filtered_sample: Vec<WirePeerAddr> = peers_sample
+                    .iter()
+                    .filter(|wp| wp.peer_id != target_pid.to_string())
+                    .cloned()
+                    .collect();
+                swarm.behaviour_mut().stream_rr.send_request(
+                    &target_pid,
+                    StreamWireRequest::PushHead {
+                        stream_id: stream_id.to_string(),
+                        head: head.clone(),
+                        from_tree_size: 0,
+                        consistency_proof: None,
+                        peers_sample: filtered_sample,
+                        is_source: true,
+                    },
+                );
+            } else {
+                pending_head_pushes
+                    .entry(target_pid)
+                    .or_default()
+                    .insert(stream_id.to_string(), head.clone());
+                let cooled = push_dial_cooldowns
+                    .get(&target_pid)
+                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                if cooled {
+                    push_dial_cooldowns.insert(target_pid, now);
+                    dial_peer_with_relays(
+                        swarm,
+                        target_pid,
+                        relay_hubs,
+                        kad_addrs,
+                        peer_book,
+                        known_listen_addrs,
+                        allow_loopback,
+                    );
+                }
+            }
+        }
+        return;
+    }
     let subs: Vec<(PeerId, u64)> = st
         .subscribers
         .iter()
@@ -2456,6 +2560,7 @@ fn dispatch_or_queue_head_push(
                     from_tree_size: from_ts,
                     consistency_proof: cproof,
                     peers_sample: filtered_sample,
+                    is_source,
                 },
             );
         } else {

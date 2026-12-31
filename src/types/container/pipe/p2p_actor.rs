@@ -812,21 +812,27 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             } else {
                                 0
                             };
-                            let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                            let has_direct_source = st
+                                .subscribed_upstreams
+                                .values()
+                                .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                            let need_topup = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                            let want_sub = need_topup || !has_direct_source;
                             for &pid in &unsynced {
                                 let probe_sub =
                                     explorer_probe_peers.get(stream_id).copied() == Some(pid);
+                                let already_up = st.subscribed_upstreams.contains_key(&pid);
                                 queries_to_send.push((
                                     pid,
                                     stream_id.clone(),
                                     local_tree_size,
-                                    want_sub || probe_sub,
+                                    want_sub || probe_sub || already_up,
                                     st.shared,
                                 ));
                             }
 
                             // Top up K = 2 push upstreams from PEX/DHT if below target
-                            if want_sub
+                            if need_topup
                                 && !low_power_idle
                                 && st
                                     .last_upstream_topup
@@ -849,9 +855,47 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         added += 1;
                                     }
                                 }
-                                if added == 0 && st.known_swarm_peers.is_empty() && st.last_dht_query.is_none() {
-                                    st.last_dht_query = Some(now);
-                                    dht_queries.push((stream_id.clone(), derive_dht_key(stream_id)));
+                                if added == 0
+                                    && st.subscribed_upstreams.is_empty()
+                                    && !active_connected.is_empty()
+                                {
+                                    match st.last_dht_query {
+                                        None => {
+                                            st.last_dht_query = Some(now);
+                                            st.dht_backoff_step = 0;
+                                            dht_queries.push((
+                                                stream_id.clone(),
+                                                derive_dht_key(stream_id),
+                                            ));
+                                            let wait = dht_backoff_delay(0);
+                                            next_dht_wait =
+                                                Some(next_dht_wait.map_or(wait, |cur| cur.min(wait)));
+                                        }
+                                        Some(last_t) => {
+                                            let interval = dht_backoff_delay(st.dht_backoff_step);
+                                            let elapsed = now.duration_since(last_t);
+                                            if elapsed >= interval {
+                                                st.last_dht_query = Some(now);
+                                                st.dht_backoff_step = (st.dht_backoff_step + 1)
+                                                    .min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
+                                                dht_queries.push((
+                                                    stream_id.clone(),
+                                                    derive_dht_key(stream_id),
+                                                ));
+                                                let next_int =
+                                                    dht_backoff_delay(st.dht_backoff_step);
+                                                next_dht_wait = Some(
+                                                    next_dht_wait
+                                                        .map_or(next_int, |cur| cur.min(next_int)),
+                                                );
+                                            } else {
+                                                let rem = interval.saturating_sub(elapsed);
+                                                next_dht_wait = Some(
+                                                    next_dht_wait.map_or(rem, |cur| cur.min(rem)),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1622,6 +1666,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         &stream_id,
                                         head,
                                         None,
+                                        eff_f_cap > 0,
                                         local_peer_id,
                                         &relay_hubs,
                                         &mut kad_addrs,
@@ -1682,14 +1727,16 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             } else {
                                 base_f_cap
                             };
-                            promote_pre_subscriptions(
-                                &swarm,
-                                &mut pre_subscriptions,
-                                &stream_id,
-                                st,
-                                eff_f_cap,
-                                now,
-                            );
+                            if st.is_local_writer || !st.subscribed_upstreams.is_empty() {
+                                promote_pre_subscriptions(
+                                    &swarm,
+                                    &mut pre_subscriptions,
+                                    &stream_id,
+                                    st,
+                                    eff_f_cap,
+                                    now,
+                                );
+                            }
                             if !connected.is_empty()
                                 && st.provide_dht
                                 && st.has_local_head
@@ -1700,9 +1747,16 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 st.providing_started = true;
                             }
 
-                            let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                            let has_direct_source = st
+                                .subscribed_upstreams
+                                .values()
+                                .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                            let want_sub =
+                                st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS || !has_direct_source;
                             let share_flag = st.shared;
                             for pid in connected {
+                                let sub_for_pid =
+                                    want_sub || st.subscribed_upstreams.contains_key(&pid);
                                 queue_get_head_dedup(
                                     &mut swarm,
                                     &mut peer_head_queues,
@@ -1710,7 +1764,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     pid,
                                     stream_id.clone(),
                                     local_tree_size,
-                                    want_sub,
+                                    sub_for_pid,
                                     share_flag,
                                     true,
                                 );
@@ -1800,6 +1854,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 &stream_id,
                                 &head,
                                 None,
+                                eff_f_cap > 0,
                                 local_peer_id,
                                 &relay_hubs,
                                 &mut kad_addrs,
@@ -1855,6 +1910,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 from_tree_size: from_ts,
                                                 consistency_proof: cproof,
                                                 peers_sample: Vec::new(),
+                                                is_source: true,
                                             },
                                         );
                                     } else {
@@ -1895,6 +1951,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                             let share_flag = st.shared;
                             for pid in connected {
+                                let sub_for_pid =
+                                    want_sub || st.subscribed_upstreams.contains_key(&pid);
                                 queue_get_head_dedup(
                                     &mut swarm,
                                     &mut peer_head_queues,
@@ -1902,7 +1960,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     pid,
                                     stream_id.clone(),
                                     local_tree_size,
-                                    want_sub,
+                                    sub_for_pid,
                                     share_flag,
                                     true,
                                 );
@@ -2234,6 +2292,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             )
                                         })
                                         .unwrap_or_default();
+                                    let is_source_push = tracked
+                                        .get(&sid)
+                                        .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                     let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                     swarm.behaviour_mut().stream_rr.send_request(
                                         &peer_id,
@@ -2243,6 +2304,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             from_tree_size: from_ts,
                                             consistency_proof: cproof,
                                             peers_sample,
+                                            is_source: is_source_push,
                                         },
                                     );
                                 }
@@ -2360,11 +2422,18 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 if st.want_sync {
                                     let probe_sub =
                                         explorer_probe_peers.get(sid).copied() == Some(peer_id);
+                                    let already_up = st.subscribed_upstreams.contains_key(&peer_id);
+                                    let has_direct_source = st
+                                        .subscribed_upstreams
+                                        .values()
+                                        .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
                                     let need_upstreams =
-                                        st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                                        st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                                            || !has_direct_source;
                                     let skip_on_cooldown = !do_full_sync
                                         && !need_upstreams
                                         && !probe_sub
+                                        && !already_up
                                         && ((st.has_local_head && !st.has_missing_chunks)
                                             || (low_power_idle_c
                                                 && !st.has_local_head
@@ -2388,7 +2457,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     to_query.push((
                                         sid.clone(),
                                         kts,
-                                        need_upstreams || probe_sub,
+                                        need_upstreams || probe_sub || already_up,
                                         st.shared,
                                     ));
                                 }
@@ -2867,9 +2936,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             let max_new_dials = if has_missing { 6 } else if need_upstreams { 2 } else { 0 };
                                             for provider in prov_vec {
                                                 if swarm.is_connected(&provider) {
-                                                    let should_query = tracked.get(&sid).is_some_and(|st| {
-                                                        !st.synced_peers.contains(&provider)
-                                                    });
+                                                    let (should_query, already_up) =
+                                                        tracked.get(&sid).map_or((false, false), |st| {
+                                                            (
+                                                                !st.synced_peers.contains(&provider),
+                                                                st.subscribed_upstreams.contains_key(&provider),
+                                                            )
+                                                        });
                                                     if should_query {
                                                         queue_get_head_dedup(
                                                             &mut swarm,
@@ -2878,7 +2951,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                             provider,
                                                             sid.clone(),
                                                             kts,
-                                                            need_upstreams,
+                                                            need_upstreams || already_up,
                                                             share_flag,
                                                             true,
                                                         );
@@ -3001,7 +3074,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         &db_path_actor,
                                         &mut tracked,
                                         &mut tracked_blobs,
-                                        &pre_subscriptions,
+                                        &mut pre_subscriptions,
                                         &mut explorer_probe_peers,
                                         local_peer_id,
                                         &relay_hubs,
@@ -3014,9 +3087,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         &peer_rtt_ms,
                                         &connected_since,
                                         ephemeral,
+                                        relay_server_mode,
                                         relay_active,
                                         app_foreground,
                                         allow_loopback,
+                                        fanout_cap_override,
                                         max_peers_override,
                                         &mut kv_records,
                                         &mut pending_get_records,
@@ -3207,10 +3282,21 @@ pub(super) fn handle_inbound_request(
                     let head_opt = guard.latest_head(&req_entry.stream_id).ok().flatten();
                     let remote_ts = head_opt.as_ref().map(|h| h.tree_size).unwrap_or(0);
                     let store_has_write = store_has_write_key(&guard, &req_entry.stream_id);
-                    let hosts_or_follows = tracked
+                    let is_tracked_source = tracked
                         .get(&req_entry.stream_id)
-                        .is_some_and(|st| st.shared || st.want_sync)
+                        .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
+                    let is_source = store_has_write || is_tracked_source;
+                    let hosts_or_follows = is_source
+                        || tracked
+                            .get(&req_entry.stream_id)
+                            .is_some_and(|st| st.shared || st.want_sync)
                         || head_opt.is_some();
+                    let can_push_downstream = is_source
+                        || tracked.get(&req_entry.stream_id).is_some_and(|st| {
+                            st.shared
+                                && !st.subscribed_upstreams.is_empty()
+                                && !st.subscribed_upstreams.contains_key(&peer)
+                        });
 
                     let subscribed = if !req_entry.subscribe {
                         if req_entry.share && hosts_or_follows {
@@ -3220,8 +3306,23 @@ pub(super) fn handle_inbound_request(
                                 .record_swarm_peer(local_peer_id, peer);
                         }
                         false
-                    } else if !hosts_or_follows {
-                        if base_f_cap > 0 {
+                    } else if !can_push_downstream {
+                        if req_entry.share && hosts_or_follows {
+                            tracked
+                                .entry(req_entry.stream_id.clone())
+                                .or_default()
+                                .record_swarm_peer(local_peer_id, peer);
+                        }
+                        let is_own_upstream = tracked
+                            .get(&req_entry.stream_id)
+                            .is_some_and(|st| st.subscribed_upstreams.contains_key(&peer));
+                        let waiting_for_upstream = tracked
+                            .get(&req_entry.stream_id)
+                            .is_some_and(|st| st.shared && st.subscribed_upstreams.is_empty());
+                        if base_f_cap > 0
+                            && !is_own_upstream
+                            && (!hosts_or_follows || waiting_for_upstream)
+                        {
                             record_pre_subscription(
                                 pre_subscriptions,
                                 peer,
@@ -3238,7 +3339,7 @@ pub(super) fn handle_inbound_request(
                         if req_entry.share {
                             st.record_swarm_peer(local_peer_id, peer);
                         }
-                        let eff_f_cap = if st.is_local_writer {
+                        let eff_f_cap = if is_source {
                             fanout_cap_override.unwrap_or_else(|| base_f_cap.max(4))
                         } else {
                             base_f_cap
@@ -3324,6 +3425,7 @@ pub(super) fn handle_inbound_request(
                         consistency_proof: cproof,
                         subscribed,
                         peers,
+                        is_source,
                     });
                 }
                 StreamWireResponse::Heads {
@@ -3485,6 +3587,7 @@ pub(super) fn handle_inbound_request(
             from_tree_size,
             consistency_proof,
             peers_sample,
+            is_source,
         } => {
             let _ = swarm
                 .behaviour_mut()
@@ -3584,8 +3687,17 @@ pub(super) fn handle_inbound_request(
                     now,
                 );
                 st.record_swarm_peer(local_peer_id, peer);
-                if st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
-                    && !st.subscribed_upstreams.contains_key(&peer)
+                let pushed_fresh = head.tree_size > prev_ts && new_ts > prev_ts;
+                let missing_direct_source = is_source
+                    && !st
+                        .subscribed_upstreams
+                        .values()
+                        .any(|u| u.is_source && !(u.samples > 0 && u.ema_lag_ms >= 800.0));
+                if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
+                    u.is_source |= is_source;
+                } else if st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                    || pushed_fresh
+                    || missing_direct_source
                 {
                     st.subscribed_upstreams.insert(
                         peer,
@@ -3594,8 +3706,30 @@ pub(super) fn handle_inbound_request(
                             samples: 0,
                             last_pushed_tree_size: 0,
                             subscribed_at: now,
+                            is_source,
                         },
                     );
+                    if st.shared {
+                        promote_pre_subscriptions(
+                            swarm,
+                            pre_subscriptions,
+                            &stream_id,
+                            st,
+                            base_f_cap,
+                            now,
+                        );
+                    }
+                    let already_queued_for_peer = peer_head_queues
+                        .get(&peer)
+                        .is_some_and(|q| q.pending_map.contains_key(&stream_id))
+                        || inflight_head_batches.values().any(|(p, entries)| {
+                            *p == peer && entries.iter().any(|e| e.stream_id == stream_id)
+                        });
+                    if (pushed_fresh || is_source) && !already_queued_for_peer {
+                        need_head_catchup = true;
+                        sub_flag = true;
+                        share_flag = st.shared;
+                    }
                 }
 
                 // Arrival-time measurement across active upstreams
@@ -3664,11 +3798,50 @@ pub(super) fn handle_inbound_request(
                         }
                     }
                     if !missing.is_empty() {
+                        if st.inflight_chunks.is_empty() {
+                            let batch: Vec<u64> = missing
+                                .iter()
+                                .copied()
+                                .filter(|idx| {
+                                    *idx < head.tree_size
+                                        && !st.inflight_indices.contains_key(idx)
+                                        && !st
+                                            .chunk_retry_backoff
+                                            .get(idx)
+                                            .is_some_and(|r| now < r.next_retry_at)
+                                })
+                                .take(4)
+                                .collect();
+                            if !batch.is_empty() {
+                                for &idx in &batch {
+                                    *st.inflight_indices.entry(idx).or_insert(0) += 1;
+                                }
+                                let est_bytes = (batch.len() as u64) * 16 * 1024;
+                                let req_id = swarm.behaviour_mut().stream_rr.send_request(
+                                    &peer,
+                                    StreamWireRequest::GetChunks {
+                                        stream_id: stream_id.clone(),
+                                        chunk_indices: batch.clone(),
+                                    },
+                                );
+                                st.inflight_chunks.insert(
+                                    req_id,
+                                    InflightChunkReq {
+                                        peer,
+                                        indices: batch,
+                                        sent_at: now,
+                                        hedged: false,
+                                        est_bytes,
+                                    },
+                                );
+                            }
+                        }
                         needs_fast_maint = true;
                     }
                 } else {
                     need_head_catchup = true;
-                    sub_flag = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
+                    sub_flag = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                        || st.subscribed_upstreams.contains_key(&peer);
                     share_flag = st.shared;
                 }
             }
@@ -3751,7 +3924,7 @@ pub(super) fn handle_inbound_response(
     db_path: &PathBuf,
     tracked: &mut HashMap<String, TrackedStream>,
     tracked_blobs: &mut HashMap<Hash, TrackedBlob>,
-    pre_subscriptions: &HashMap<PeerId, VecDeque<PreSubEntry>>,
+    pre_subscriptions: &mut HashMap<PeerId, VecDeque<PreSubEntry>>,
     explorer_probe_peers: &mut HashMap<String, PeerId>,
     local_peer_id: PeerId,
     relay_hubs: &HashMap<PeerId, Multiaddr>,
@@ -3764,9 +3937,11 @@ pub(super) fn handle_inbound_response(
     peer_rtt_ms: &HashMap<PeerId, u32>,
     connected_since: &HashMap<PeerId, tokio::time::Instant>,
     ephemeral: bool,
+    relay_server_mode: RelayServerMode,
     relay_active: bool,
     app_foreground: bool,
     allow_loopback: bool,
+    fanout_cap_override: Option<usize>,
     max_peers_override: Option<usize>,
     kv_records: &mut HashMap<Vec<u8>, Vec<u8>>,
     pending_get_records: &mut HashMap<Vec<u8>, Vec<PendingKvGet>>,
@@ -3788,6 +3963,15 @@ pub(super) fn handle_inbound_response(
     let low_power_idle = is_low_power_idle(ephemeral, &pow_snap, app_foreground);
     let (_, base_max_peers) = compute_peer_budgets(&net_snap, &pow_snap, relay_active, app_foreground);
     let eff_max_peers = max_peers_override.unwrap_or(base_max_peers);
+    let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
+        compute_downstream_fanout_cap(
+            &net_snap,
+            &pow_snap,
+            relay_server_mode,
+            relay_active,
+            app_foreground,
+        )
+    });
 
     match response {
         StreamWireResponse::Heads { entries } => {
@@ -3820,6 +4004,7 @@ pub(super) fn handle_inbound_response(
                     consistency_proof,
                     subscribed,
                     peers,
+                    is_source,
                 } = entry;
                 if !tracked.contains_key(&stream_id) && !sent_map.contains_key(&stream_id) {
                     continue;
@@ -3848,14 +4033,27 @@ pub(super) fn handle_inbound_response(
                     if explorer_probe_peers.get(&stream_id).copied() == Some(peer) {
                         explorer_probe_peers.remove(&stream_id);
                     }
-                    st.subscribed_upstreams
+                    let u = st
+                        .subscribed_upstreams
                         .entry(peer)
                         .or_insert(UpstreamMetrics {
                             ema_lag_ms: 0.0,
                             samples: 0,
                             last_pushed_tree_size: 0,
                             subscribed_at: now,
+                            is_source,
                         });
+                    u.is_source |= is_source;
+                    if st.shared {
+                        promote_pre_subscriptions(
+                            swarm,
+                            pre_subscriptions,
+                            &stream_id,
+                            st,
+                            base_f_cap,
+                            now,
+                        );
+                    }
                     if st.subscribed_upstreams.len() > TARGET_PUSH_UPSTREAMS {
                         needs_fast_maint = true;
                     }
@@ -3953,6 +4151,35 @@ pub(super) fn handle_inbound_response(
                 if new_ts > prev_ts {
                     st.dht_backoff_step = 0;
                     st.chunk_retry_backoff.clear();
+                    for (&up_pid, u) in st.subscribed_upstreams.iter_mut() {
+                        if up_pid != peer
+                            && now.duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
+                            && u.last_pushed_tree_size < new_ts
+                        {
+                            u.ema_lag_ms = if u.samples == 0 {
+                                1000.0
+                            } else {
+                                0.7 * u.ema_lag_ms + 0.3 * 1000.0
+                            };
+                            u.samples = u.samples.saturating_add(1);
+                            u.last_pushed_tree_size = new_ts;
+                        }
+                    }
+                    st.first_head_arrival = Some((new_ts, peer, now));
+                    if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
+                        u.ema_lag_ms = if u.samples == 0 {
+                            0.0
+                        } else {
+                            0.7 * u.ema_lag_ms
+                        };
+                        u.samples = u.samples.saturating_add(1);
+                        u.last_pushed_tree_size = new_ts;
+                    } else if !asked_subscribe && !st.rejected_subscribe_peers.contains_key(&peer) {
+                        followup_head_queries.push((stream_id.clone(), new_ts, true, st.shared));
+                    }
+                    if st.subscribed_upstreams.len() > TARGET_PUSH_UPSTREAMS {
+                        needs_fast_maint = true;
+                    }
                 }
                 let has_eligible = missing.iter().any(|idx| {
                     !st.chunk_retry_backoff
@@ -3985,7 +4212,8 @@ pub(super) fn handle_inbound_response(
                         followup_head_queries.push((
                             stream_id,
                             new_ts,
-                            st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS,
+                            st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS
+                                || st.subscribed_upstreams.contains_key(&peer),
                             st.shared,
                         ));
                     }
@@ -4261,6 +4489,7 @@ pub(super) fn handle_inbound_response(
                             &stream_id,
                             &head,
                             Some(peer),
+                            false,
                             local_peer_id,
                             relay_hubs,
                             kad_addrs,
