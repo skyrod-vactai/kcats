@@ -12,10 +12,9 @@ use crate::types::{Bytes, Item, Sometime};
 use crate::{fit, list};
 
 use graph_store::crypto::{
-    derive_stream_capability, set_default_head_verifier, HeadVerifier, StreamHead, StreamKey,
-    VerifiedScriptHead,
+    derive_stream_capability, set_default_head_verifier, HeadVerifier, SigningKey, StreamHead,
+    StreamKey, VerifiedScriptHead,
 };
-use graph_store::ed25519_dalek as ed25519_dalek_v2_key;
 use graph_store::store::VerifiedChunk;
 use graph_store::{
     encode_b64, expected_chunk_count, execute_cypher as gs_execute_cypher,
@@ -103,31 +102,181 @@ pub fn hash_kcats_item(item: &Item) -> [u8; 32] {
     }
 }
 
+const MIN_PREIMAGE_EDN_LEN: usize = 64;
+const MAX_PREIMAGE_DEPTH: usize = 8;
+const MAX_PREIMAGE_EXPAND_BYTES: usize = 512 * 1024;
+const SCRIPT_WORKER_THREADS: usize = 4;
+
+fn walk_collect_static_preimages(item: &Item, out: &mut HashMap<[u8; 32], String>) {
+    let edn = item.emit();
+    if edn.len() >= MIN_PREIMAGE_EDN_LEN {
+        let h: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+        out.entry(h).or_insert(edn);
+    }
+    match item {
+        Item::List(l) => {
+            for el in l.iter() {
+                walk_collect_static_preimages(el, out);
+            }
+        }
+        Item::Assoc(a) => {
+            for (_, v) in a.iter() {
+                walk_collect_static_preimages(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_static_preimages_from_keyring(
+    auth_script_edn: &str,
+    signer_prog_edn: &str,
+) -> HashMap<[u8; 32], String> {
+    let mut out = HashMap::new();
+    if let Ok(parsed) = serialize::parse(auth_script_edn.to_string()) {
+        for it in parsed.iter() {
+            walk_collect_static_preimages(it, &mut out);
+        }
+    }
+    if let Ok(parsed) = serialize::parse(signer_prog_edn.to_string()) {
+        for it in parsed.iter() {
+            walk_collect_static_preimages(it, &mut out);
+        }
+    }
+    out
+}
+
+fn compress_item_with_preimages(
+    item: &Item,
+    static_map: &HashMap<[u8; 32], String>,
+) -> Item {
+    if matches!(item, Item::List(_) | Item::Assoc(_)) {
+        let edn = item.emit();
+        if edn.len() >= MIN_PREIMAGE_EDN_LEN {
+            let h: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+            if static_map.contains_key(&h) {
+                let tag: Item = fit!("$preimage");
+                let hb: Item = h.to_vec().fit();
+                return list!(tag, hb).fit();
+            }
+        }
+    }
+    match item {
+        Item::List(l) => {
+            let mapped: coll::List = l
+                .iter()
+                .map(|el| compress_item_with_preimages(el, static_map))
+                .collect();
+            mapped.fit()
+        }
+        _ => item.clone(),
+    }
+}
+
+fn extract_preimage_token_hash(item: &Item) -> Option<[u8; 32]> {
+    let Item::List(l) = item else {
+        return None;
+    };
+    if l.len() != 2 || l.front() != Some(&fit!("$preimage")) {
+        return None;
+    }
+    let Some(Item::Bytes(b)) = l.back() else {
+        return None;
+    };
+    b.as_slice().try_into().ok()
+}
+
+fn expand_item_preimages(
+    item: &Item,
+    lookup: &dyn Fn(&[u8; 32]) -> Option<String>,
+    depth: usize,
+    budget: &mut usize,
+) -> graph_store::Result<Item> {
+    if depth > MAX_PREIMAGE_DEPTH {
+        return Err(StoreError::InvalidSignature(
+            "LockScript preimage nesting depth exceeded".into(),
+        ));
+    }
+    if let Some(h) = extract_preimage_token_hash(item) {
+        let edn = lookup(&h).ok_or_else(|| {
+            StoreError::InvalidSignature(format!(
+                "missing LockScript preimage for {}",
+                graph_store::encode_b64(&h)
+            ))
+        })?;
+        let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+        if actual != h {
+            return Err(StoreError::InvalidSignature(
+                "LockScript preimage SHA-256 mismatch".into(),
+            ));
+        }
+        *budget = budget.saturating_add(edn.len());
+        if *budget > MAX_PREIMAGE_EXPAND_BYTES {
+            return Err(StoreError::InvalidSignature(
+                "LockScript preimage expansion budget exceeded".into(),
+            ));
+        }
+        let parsed = serialize::parse(edn)
+            .map_err(|e| StoreError::InvalidSignature(format!("parse preimage: {e:?}")))?;
+        let inner = parsed.front().ok_or_else(|| {
+            StoreError::InvalidSignature("empty LockScript preimage".into())
+        })?;
+        return expand_item_preimages(inner, lookup, depth + 1, budget);
+    }
+    match item {
+        Item::List(l) => {
+            let mut out = coll::List::new();
+            for el in l.iter() {
+                out.push_back(expand_item_preimages(el, lookup, depth, budget)?);
+            }
+            Ok(out.fit())
+        }
+        _ => Ok(item.clone()),
+    }
+}
+
 fn resolve_top_script_edn(
     slot: &Item,
     expected_hash: &[u8; 32],
     lookup: &dyn Fn(&[u8; 32]) -> Option<String>,
 ) -> graph_store::Result<String> {
-    let edn = match slot {
-        Item::Bytes(b) => {
-            let h: [u8; 32] = b.as_slice().try_into().map_err(|_| {
-                StoreError::InvalidSignature("script hash reference must be 32 bytes".into())
-            })?;
-            if &h != expected_hash {
-                return Err(StoreError::InvalidSignature(
-                    "script hash reference does not match expected script_hash".into(),
-                ));
-            }
-            lookup(&h).ok_or_else(|| {
-                StoreError::InvalidSignature(format!(
-                    "missing LockScript preimage for {}",
-                    graph_store::encode_b64(&h)
-                ))
-            })?
+    let mut budget = 0usize;
+    let expanded = if let Item::Bytes(b) = slot {
+        let h: [u8; 32] = b.as_slice().try_into().map_err(|_| {
+            StoreError::InvalidSignature("script hash reference must be 32 bytes".into())
+        })?;
+        if &h != expected_hash {
+            return Err(StoreError::InvalidSignature(
+                "script hash reference does not match expected script_hash".into(),
+            ));
         }
-        Item::String(s) => s.to_string(),
-        other => other.emit(),
+        let edn = lookup(&h).ok_or_else(|| {
+            StoreError::InvalidSignature(format!(
+                "missing LockScript preimage for {}",
+                graph_store::encode_b64(&h)
+            ))
+        })?;
+        let parsed = serialize::parse(edn)
+            .map_err(|e| StoreError::InvalidSignature(format!("parse top preimage: {e:?}")))?;
+        let inner = parsed
+            .front()
+            .ok_or_else(|| StoreError::InvalidSignature("empty top preimage".into()))?;
+        expand_item_preimages(inner, lookup, 1, &mut budget)?
+    } else if matches!(slot, Item::String(_)) {
+        let Item::String(s) = slot else {
+            unreachable!()
+        };
+        let actual: [u8; 32] = Sha256::digest(s.as_bytes()).into();
+        if &actual != expected_hash {
+            return Err(StoreError::InvalidSignature(
+                "top-level script hash mismatch".into(),
+            ));
+        }
+        return Ok(s.to_string());
+    } else {
+        expand_item_preimages(slot, lookup, 0, &mut budget)?
     };
+    let edn = expanded.emit();
     let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
     if &actual != expected_hash {
         return Err(StoreError::InvalidSignature(
@@ -137,160 +286,269 @@ fn resolve_top_script_edn(
     Ok(edn)
 }
 
-static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
-    let (tx, rx) = flume::unbounded::<ScriptJob>();
-    std::thread::Builder::new()
-        .name("kcats-head-verifier".to_string())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build kcats-head-verifier runtime");
-            let base_env = Environment::default();
-            let auth_prog = serialize::parse("authenticate".to_string())
-                .expect("authenticate word parses");
-            let del_by_prog = serialize::parse("delegated-by".to_string())
-                .expect("delegated-by word parses");
-            // Precompute the pure-functional dictionary once so `authenticate` inside `Verify`
-            // hits zero-clone no-op `unassign` and `Dictionary::ensure_resolved()`.
-            let verify_base_env = {
-                let mut func_env = base_env.clone();
-                let func_prog = serialize::parse("functional".to_string())
-                    .expect("functional word parses");
-                func_env.program.extend(func_prog);
-                let done = rt.block_on(axiom::eval(func_env));
-                match done.stack.to_list().front().cloned() {
-                    Some(Item::Dictionary(mut func_dict)) => {
-                        func_dict.resolve();
-                        let mut env = base_env.clone();
-                        env.dictionary = *func_dict;
-                        env
+fn scan_preimage_refs_in_item(
+    item: &Item,
+    store: &GraphStore,
+    seen: &mut HashSet<[u8; 32]>,
+    out: &mut Vec<([u8; 32], String)>,
+    depth: usize,
+) {
+    if depth > MAX_PREIMAGE_DEPTH || out.len() >= 24 {
+        return;
+    }
+    if let Some(h) = extract_preimage_token_hash(item) {
+        if seen.insert(h) {
+            if let Ok(Some(edn)) = store.get_lock_script(&h) {
+                if let Ok(parsed) = serialize::parse(edn.clone()) {
+                    for sub in parsed.iter() {
+                        scan_preimage_refs_in_item(sub, store, seen, out, depth + 1);
                     }
-                    _ => base_env.clone(),
                 }
-            };
+                out.push((h, edn));
+            }
+        }
+        return;
+    }
+    if let Item::List(l) = item {
+        for el in l.iter() {
+            scan_preimage_refs_in_item(el, store, seen, out, depth);
+        }
+    }
+}
 
-            while let Ok(job) = rx.recv() {
-                match job {
-                    ScriptJob::Verify {
-                        script_hash,
-                        signing_bytes,
-                        script_edn,
-                        proof_item,
-                        reply,
-                    } => {
-                        let res = (|| -> graph_store::Result<VerifiedScriptHead> {
-                            // Pass `script_edn` as a raw `String` into `authenticate` and record the
-                            // entry-ordered runtime trace of every recursive `authenticate` call!
-                            let mut env = verify_base_env.clone();
-                            env.push(script_hash.to_vec());
-                            env.push(script_edn);
-                            env.push(proof_item);
-                            env.program.extend(auth_prog.clone());
-
-                            let (done, raw_trace) =
-                                axiom::with_bounded_eval_trace(|| rt.block_on(axiom::eval(env)));
-                            let top = done.stack.to_list().front().cloned();
-                            match top {
-                                Some(Item::Bytes(authed))
-                                    if authed.as_slice() == signing_bytes.as_slice() =>
-                                {
-                                    let succeeded: Vec<([u8; 32], Vec<u8>)> = raw_trace
-                                        .into_iter()
-                                        .filter_map(|(h, b_opt)| b_opt.map(|b| (h, b)))
-                                        .collect();
-                                    let last_hop = succeeded
-                                        .iter()
-                                        .rposition(|(_, b)| b.as_slice() != signing_bytes.as_slice());
-                                    let signer_hash = match last_hop {
-                                        None => succeeded
-                                            .first()
-                                            .map(|(h, _)| *h)
-                                            .or(Some(script_hash)),
-                                        Some(idx) => succeeded
-                                            .get(idx + 1)
-                                            .map(|(h, _)| *h)
-                                            .or_else(|| succeeded.last().map(|(h, _)| *h)),
-                                    };
-                                    let mut trace = Vec::with_capacity(succeeded.len().max(1));
-                                    if !succeeded.iter().any(|(h, _)| *h == script_hash) {
-                                        trace.push(script_hash);
-                                    }
-                                    for (h, _) in succeeded {
-                                        if !trace.contains(&h) {
-                                            trace.push(h);
-                                        }
-                                    }
-                                    Ok(VerifiedScriptHead { trace, signer_hash })
-                                }
-                                _ => Err(StoreError::InvalidSignature(
-                                    "authenticate script rejected StreamHead".into(),
-                                )),
+/// Collects all `LockScript` preimages referenced by `sig_payload` from `store` (bottom-up order).
+pub fn collect_head_preimages(store: &GraphStore, sig_payload: &[u8]) -> Vec<([u8; 32], String)> {
+    let Ok(s) = std::str::from_utf8(sig_payload) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serialize::parse(s.to_string()) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(Item::List(bundle)) = parsed.front() {
+        if let Some(Item::Bytes(b)) = bundle.front() {
+            if let Ok(h) = <[u8; 32]>::try_from(b.as_slice()) {
+                if seen.insert(h) {
+                    if let Ok(Some(edn)) = store.get_lock_script(&h) {
+                        if let Ok(sub_parsed) = serialize::parse(edn.clone()) {
+                            for sub in sub_parsed.iter() {
+                                scan_preimage_refs_in_item(sub, store, &mut seen, &mut out, 1);
                             }
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    ScriptJob::Sign {
-                        auth_script_edn,
-                        signer_prog_edn,
-                        signing_bytes,
-                        reply,
-                    } => {
-                        let res = (|| -> graph_store::Result<Vec<u8>> {
-                            let script_parsed = serialize::parse(auth_script_edn)
-                                .map_err(|e| StoreError::Crypto(format!("parse auth_script: {e:?}")))?;
-                            let script_item = script_parsed.front().cloned().ok_or_else(|| {
-                                StoreError::Crypto("empty auth_script in keyring".into())
-                            })?;
-                            let signer_parsed = serialize::parse(signer_prog_edn)
-                                .map_err(|e| StoreError::Crypto(format!("parse signer_prog: {e:?}")))?;
-                            let signer_prog = match signer_parsed.front().cloned() {
-                                Some(Item::List(l)) => (*l).clone(),
-                                _ => signer_parsed,
-                            };
-
-                            let mut env = base_env.clone();
-                            env.push(signing_bytes);
-                            env.program.extend(signer_prog);
-                            let done = rt.block_on(axiom::eval(env));
-                            let proof_item =
-                                done.stack.to_list().front().cloned().ok_or_else(|| {
-                                    StoreError::Crypto("signer produced empty stack".into())
-                                })?;
-                            if matches!(proof_item, Item::Error(_)) {
-                                return Err(StoreError::Crypto(format!(
-                                    "signer error: {}",
-                                    proof_item.emit()
-                                )));
-                            }
-                            let bundle: Item = list!(script_item, proof_item).fit();
-                            Ok(bundle.emit().into_bytes())
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    ScriptJob::BuildDelegatedBy {
-                        inner_root_hash,
-                        reply,
-                    } => {
-                        let res = (|| -> graph_store::Result<(String, [u8; 32])> {
-                            let mut env = base_env.clone();
-                            env.push(inner_root_hash.to_vec());
-                            env.program.extend(del_by_prog.clone());
-                            let done = rt.block_on(axiom::eval(env));
-                            let lock_item =
-                                done.stack.to_list().front().cloned().ok_or_else(|| {
-                                    StoreError::Crypto("delegated-by produced empty stack".into())
-                                })?;
-                            let sh = hash_kcats_item(&lock_item);
-                            Ok((lock_item.emit(), sh))
-                        })();
-                        let _ = reply.send(res);
+                        }
+                        out.push((h, edn));
                     }
                 }
             }
-        })
-        .expect("failed to spawn kcats-head-verifier thread");
+        }
+        for el in bundle.iter() {
+            scan_preimage_refs_in_item(el, store, &mut seen, &mut out, 0);
+        }
+    }
+    out
+}
+
+/// Validates and stores content-addressed `LockScript` preimages received over P2P (`SHA-256(edn) == h`).
+/// Returns `Err(())` if any entry is malformed, oversized, or fails its SHA-256 preimage check.
+pub fn ingest_verified_wire_preimages(
+    store: &GraphStore,
+    preimages: &[([u8; 32], String)],
+) -> std::result::Result<(), ()> {
+    if preimages.is_empty() {
+        return Ok(());
+    }
+    if preimages.len() > 24 {
+        return Err(());
+    }
+    let mut total_bytes = 0usize;
+    for (h, edn) in preimages {
+        total_bytes = total_bytes.saturating_add(edn.len());
+        if edn.is_empty() || total_bytes > 256 * 1024 {
+            return Err(());
+        }
+        let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+        if &actual != h {
+            return Err(());
+        }
+    }
+    for (h, edn) in preimages {
+        let _ = store.put_lock_script(h, edn);
+    }
+    Ok(())
+}
+
+pub fn is_missing_preimage_store_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::InvalidSignature(msg) if msg.contains("missing LockScript preimage")
+    )
+}
+
+static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
+    let (tx, rx) = flume::unbounded::<ScriptJob>();
+    for worker_idx in 0..SCRIPT_WORKER_THREADS {
+        let rx = rx.clone();
+        std::thread::Builder::new()
+            .name(format!("kcats-head-verifier-{worker_idx}"))
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build kcats-head-verifier runtime");
+                let base_env = Environment::default();
+                let auth_prog = serialize::parse("authenticate".to_string())
+                    .expect("authenticate word parses");
+                let del_by_prog = serialize::parse("delegated-by".to_string())
+                    .expect("delegated-by word parses");
+                // Precompute the pure-functional dictionary once so `authenticate` inside `Verify`
+                // hits zero-clone no-op `unassign` and `Dictionary::ensure_resolved()`.
+                let verify_base_env = {
+                    let mut func_env = base_env.clone();
+                    let func_prog = serialize::parse("functional".to_string())
+                        .expect("functional word parses");
+                    func_env.program.extend(func_prog);
+                    let done = rt.block_on(axiom::eval(func_env));
+                    match done.stack.to_list().front().cloned() {
+                        Some(Item::Dictionary(mut func_dict)) => {
+                            func_dict.resolve();
+                            let mut env = base_env.clone();
+                            env.dictionary = *func_dict;
+                            env
+                        }
+                        _ => base_env.clone(),
+                    }
+                };
+
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ScriptJob::Verify {
+                            script_hash,
+                            signing_bytes,
+                            script_edn,
+                            proof_item,
+                            reply,
+                        } => {
+                            let res = (|| -> graph_store::Result<VerifiedScriptHead> {
+                                // Pass `script_edn` as a raw `String` into `authenticate` and record the
+                                // entry-ordered runtime trace of every recursive `authenticate` call!
+                                let mut env = verify_base_env.clone();
+                                env.push(script_hash.to_vec());
+                                env.push(script_edn);
+                                env.push(proof_item);
+                                env.program.extend(auth_prog.clone());
+
+                                let (done, raw_trace) =
+                                    axiom::with_bounded_eval_trace(|| rt.block_on(axiom::eval(env)));
+                                let top = done.stack.to_list().front().cloned();
+                                match top {
+                                    Some(Item::Bytes(authed))
+                                        if authed.as_slice() == signing_bytes.as_slice() =>
+                                    {
+                                        let succeeded: Vec<([u8; 32], Vec<u8>)> = raw_trace
+                                            .into_iter()
+                                            .filter_map(|(h, b_opt)| b_opt.map(|b| (h, b)))
+                                            .collect();
+                                        let last_hop = succeeded
+                                            .iter()
+                                            .rposition(|(_, b)| b.as_slice() != signing_bytes.as_slice());
+                                        let signer_hash = match last_hop {
+                                            None => succeeded
+                                                .first()
+                                                .map(|(h, _)| *h)
+                                                .or(Some(script_hash)),
+                                            Some(idx) => succeeded
+                                                .get(idx + 1)
+                                                .map(|(h, _)| *h)
+                                                .or_else(|| succeeded.last().map(|(h, _)| *h)),
+                                        };
+                                        let mut trace = Vec::with_capacity(succeeded.len().max(1));
+                                        if !succeeded.iter().any(|(h, _)| *h == script_hash) {
+                                            trace.push(script_hash);
+                                        }
+                                        for (h, _) in succeeded {
+                                            if !trace.contains(&h) {
+                                                trace.push(h);
+                                            }
+                                        }
+                                        Ok(VerifiedScriptHead { trace, signer_hash })
+                                    }
+                                    _ => Err(StoreError::InvalidSignature(
+                                        "authenticate script rejected StreamHead".into(),
+                                    )),
+                                }
+                            })();
+                            let _ = reply.send(res);
+                        }
+                        ScriptJob::Sign {
+                            auth_script_edn,
+                            signer_prog_edn,
+                            signing_bytes,
+                            reply,
+                        } => {
+                            let res = (|| -> graph_store::Result<Vec<u8>> {
+                                let static_map = collect_static_preimages_from_keyring(
+                                    &auth_script_edn,
+                                    &signer_prog_edn,
+                                );
+                                let script_parsed = serialize::parse(auth_script_edn)
+                                    .map_err(|e| StoreError::Crypto(format!("parse auth_script: {e:?}")))?;
+                                let script_item = script_parsed.front().cloned().ok_or_else(|| {
+                                    StoreError::Crypto("empty auth_script in keyring".into())
+                                })?;
+                                let signer_parsed = serialize::parse(signer_prog_edn)
+                                    .map_err(|e| StoreError::Crypto(format!("parse signer_prog: {e:?}")))?;
+                                let signer_prog = match signer_parsed.front().cloned() {
+                                    Some(Item::List(l)) => (*l).clone(),
+                                    _ => signer_parsed,
+                                };
+
+                                let mut env = base_env.clone();
+                                env.push(signing_bytes);
+                                env.program.extend(signer_prog);
+                                let done = rt.block_on(axiom::eval(env));
+                                let proof_item =
+                                    done.stack.to_list().front().cloned().ok_or_else(|| {
+                                        StoreError::Crypto("signer produced empty stack".into())
+                                    })?;
+                                if matches!(proof_item, Item::Error(_)) {
+                                    return Err(StoreError::Crypto(format!(
+                                        "signer error: {}",
+                                        proof_item.emit()
+                                    )));
+                                }
+                                let compact_script =
+                                    compress_item_with_preimages(&script_item, &static_map);
+                                let compact_proof =
+                                    compress_item_with_preimages(&proof_item, &static_map);
+                                let bundle: Item = list!(compact_script, compact_proof).fit();
+                                Ok(bundle.emit().into_bytes())
+                            })();
+                            let _ = reply.send(res);
+                        }
+                        ScriptJob::BuildDelegatedBy {
+                            inner_root_hash,
+                            reply,
+                        } => {
+                            let res = (|| -> graph_store::Result<(String, [u8; 32])> {
+                                let mut env = base_env.clone();
+                                env.push(inner_root_hash.to_vec());
+                                env.program.extend(del_by_prog.clone());
+                                let done = rt.block_on(axiom::eval(env));
+                                let lock_item =
+                                    done.stack.to_list().front().cloned().ok_or_else(|| {
+                                        StoreError::Crypto("delegated-by produced empty stack".into())
+                                    })?;
+                                let sh = hash_kcats_item(&lock_item);
+                                Ok((lock_item.emit(), sh))
+                            })();
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn kcats-head-verifier thread");
+    }
     tx
 });
 
@@ -336,7 +594,8 @@ impl HeadVerifier for KcatsHeadVerifier {
         let raw_proof = bundle.back().unwrap();
 
         let script_edn = resolve_top_script_edn(raw_script, script_hash, lookup_preimage)?;
-        let resolved_proof = raw_proof.clone();
+        let mut proof_budget = script_edn.len();
+        let resolved_proof = expand_item_preimages(raw_proof, lookup_preimage, 0, &mut proof_budget)?;
 
         let (tx, rx) = mpsc::sync_channel(1);
         KCATS_SCRIPT_WORKER
@@ -410,6 +669,10 @@ pub fn seal_stream_auto(
         let signer_prog = kr.signer_prog.ok_or_else(|| {
             db_err(format!("no signer_prog in keyring for '{stream_id}'"))
         })?;
+        let static_preimages = collect_static_preimages_from_keyring(&auth_script, &signer_prog);
+        for (h, edn) in &static_preimages {
+            store.put_lock_script(h, edn).map_err(store_err)?;
+        }
         store
             .seal_chunk_script(stream_id, kr.stream_key.as_ref(), timestamp, |msg| {
                 run_script_signer(&auth_script, &signer_prog, msg)
@@ -737,7 +1000,7 @@ fn opt_stream_key(item: Item) -> Result<Option<StreamKey>, Error> {
     Ok(Some(arr))
 }
 
-fn extract_signing_key(key_item: Item) -> Result<ed25519_dalek_v2_key::SigningKey, Error> {
+fn extract_signing_key(key_item: Item) -> Result<SigningKey, Error> {
     let a = assoc::Associative::try_derive(key_item)?;
     let secret_item = a
         .get(&fit!("secret"))
@@ -745,8 +1008,8 @@ fn extract_signing_key(key_item: Item) -> Result<ed25519_dalek_v2_key::SigningKe
     let secret_bytes: Bytes = secret_item.try_fit()?;
     let arr: [u8; 32] = secret_bytes
         .try_into()
-        .map_err(|_| db_err("Ed25519 secret key must be 32 bytes"))?;
-    Ok(ed25519_dalek_v2_key::SigningKey::from_bytes(&arr))
+        .map_err(|_| db_err("signing secret seed must be 32 bytes"))?;
+    Ok(SigningKey::from_bytes(&arr))
 }
 
 pub(crate) fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
@@ -1186,9 +1449,10 @@ pub fn graph_activate(anchors_item: Item, depth_item: Item) -> axiom::ItemResult
 pub fn graph_stream(stream_item: Item, pk_item: Item, enc_item: Item) -> axiom::ItemResult {
     let stream_id: String = stream_item.try_fit()?;
     let pk_bytes: Bytes = pk_item.try_fit()?;
-    let pk: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| db_err("stream pubkey must be 32 bytes"))?;
+    if pk_bytes.is_empty() {
+        return Err(db_err("stream pubkey cannot be empty"));
+    }
+    let pk: &[u8] = &pk_bytes;
     let encrypted = is_truthy(&enc_item);
     let scoped_persona = current_scoped_persona_root();
     super::p2p::check_writer_root_for_stream(&stream_id)?;
@@ -1196,7 +1460,7 @@ pub fn graph_stream(stream_item: Item, pk_item: Item, enc_item: Item) -> axiom::
     let id = with_store(|store| {
         if scoped_persona.is_some() {
             if let Ok(existing) = store.stream_info(&stream_id) {
-                if existing.pubkey != pk {
+                if existing.pubkey.as_slice() != pk {
                     return Err(db_err(format!(
                         "graph-stream: pubkey mismatch for stream '{stream_id}'"
                     )));
@@ -1204,7 +1468,7 @@ pub fn graph_stream(stream_item: Item, pk_item: Item, enc_item: Item) -> axiom::
             }
         }
         let sid_row = store
-            .ensure_stream(&stream_id, &pk, "stream", encrypted)
+            .ensure_stream(&stream_id, pk, "stream", encrypted)
             .map_err(store_err)?;
         if let Some(ref p) = scoped_persona {
             store
@@ -1842,12 +2106,17 @@ pub fn identity_status(id_item: Item) -> axiom::ItemResult {
                     .map_err(|_| db_err("script-hash must be 32 bytes"))?;
                 let (_, top_sh) = build_delegated_by_lock(&sh).map_err(store_err)?;
                 top_sh
-            } else if let Some(pub_v) = a.get(&fit!("public")) {
-                let pub_assoc: Item = assoc::Association::derive_iter([
-                    (fit!("public"), pub_v),
-                    (fit!("type"), fit!("elliptic-curve-key")),
-                ])
-                .fit();
+            } else if a.get(&fit!("public")).is_some() {
+                let mut pairs = Vec::new();
+                for (k, v) in a.clone().into_iter() {
+                    if k != fit!("secret") {
+                        pairs.push((k, v));
+                    }
+                }
+                if !pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                    pairs.push((fit!("type"), fit!("signing-key")));
+                }
+                let pub_assoc: Item = assoc::Association::derive_iter(pairs).fit();
                 let lock_parsed = serialize::parse(format!("[{} ⚓ verify]", pub_assoc.emit()))?;
                 let inner_item = lock_parsed
                     .front()
@@ -1857,8 +2126,7 @@ pub fn identity_status(id_item: Item) -> axiom::ItemResult {
                 top_sh
             } else if let Some(pk_v) = a.get(&fit!("pubkey")) {
                 let b: Bytes = pk_v.try_fit()?;
-                b.try_into()
-                    .map_err(|_| db_err("pubkey must be 32 bytes"))?
+                graph_store::pubkey_digest_32(&b)
             } else {
                 return Err(db_err(
                     "identity-status assoc requires [address], [root-id], [script-hash], [public], or [pubkey]",

@@ -47,21 +47,20 @@ async fn crypto_dh_hkdf_aead_and_bounded_authenticate() {
 
         [✅ [🗑️ ✅] 🌀 ▶️] [hash] 🛡️ ▶️ 🔀 [] authenticate
 
-        ;; 2. X25519 DH + HKDF + ChaCha20-Poly1305 AEAD
-        "alice-dh" encode dh-key
-        "bob-dh" encode dh-key
-        [dh-shared] 🛡️ ▶️ [🔀 dh-shared] 🪄
-        [=] 🛡️ ▶️ [•🗑️] 🪄 🔀
+        ;; 2. Hybrid ML-KEM-1024 + P-384 + HKDF + ChaCha20-Poly1305 AEAD
+        "alice-kem" encode kem-key
+        [[public] 🔍 "encap-ctx" kem-encap] 🛡️ ▶️ 🍫
+        ["encap-ctx" kem-decap] 🪄 [=] 🛡️ ▶️ [•🗑️] 🪄 🔀
+        ;; stack: ... eq_flag shared_32
         "salt-v1" "enc-key" hkdf
         [🔳 "aad-1" "top secret" aead-seal] 🛡️ ▶️
         [[🔳 "aad-1"] 🪄 aead-open string] 🛡️ ▶️
         [[🔳 "bad-aad"] 🪄 aead-open] 🪄
-        ••🗑️
         "#,
     )
     .await;
 
-    assert_eq!(out, r#""top secret" 🔳 🔳 "signed-payload""#);
+    assert_eq!(out, r#""top secret" 🔳 ✅ 🔳 "signed-payload""#);
 
     // 3. Functional sandbox strips impure P2P and RNG words
     let sandbox_out = eval_kcats(
@@ -1125,6 +1124,105 @@ async fn stream_open_batch_size_skip_unchanged_secret_resume_and_string_pubkey_s
     .unwrap();
     let sub_rseq: i64 = sync_info.get(&kcats::fit!("readable-seq")).unwrap().try_fit().unwrap();
     assert_eq!(sub_rseq, 96, "subscriber should sync all 96 events using string pubkey");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pq_slh_mldsa_preimage_bundling_and_adaptive_burst_coalescing() {
+    init_kcats();
+    let _db_guard = ENV_DB_LOCK.lock().await;
+
+    let dir = temp_dir("pq_preimage_burst");
+    let pub_db = dir.join("pub.db");
+    let sub_db = dir.join("sub.db");
+    std::env::set_var("KCATS_DB", pub_db.to_string_lossy().to_string());
+
+    let mut env_p = Environment::default();
+    let pub_prog = format!(
+        r#"
+        [[db "{pub_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer] label
+        [peer] [[addrs 0] 🔍] 🤹 [addr] 🔀 assign
+        "cold-slh-seed" encode root-key "hot-mldsa-seed" encode key delegate-chain [auth] 🔀 assign
+        [peer auth] [🔀 [encrypted] 🔳 assign stream-open] 🤹 [pipe] 🔀 assign
+        ;; Blast 80 items rapidly on default StreamIn without explicit [batch-size]
+        [pipe] [1 81 1 range [👥 string "b:" 🔀 🔗 [[type Node] [name "Burst"] [id 1️⃣] [seq_n 2️⃣]] 🎒] 🚜 ▶️ [📮] 🪜 ▶️ 🗑️] 🤹 🗑️
+        ;; Wait 80ms so trailing-edge 50ms adaptive burst seal fires automatically!
+        80 timer 📤 •🗑️ 🗑️
+        [pipe] [stream-info] 🤹 [info] 🔀 assign
+        "#,
+        pub_db = pub_db.display(),
+    );
+    serialize::parse_input(&mut env_p, pub_prog).unwrap();
+    env_p = axiom::eval(env_p).await;
+
+    let p_assoc = kcats::types::container::associative::Associative::try_derive(
+        env_p.stack.front().unwrap().clone(),
+    )
+    .expect("publisher result assoc");
+    let peer_a = p_assoc.get(&kcats::fit!("peer")).unwrap();
+    let pub_addr: String = p_assoc.get(&kcats::fit!("addr")).unwrap().try_fit().unwrap();
+    let info = kcats::types::container::associative::Associative::try_derive(
+        p_assoc.get(&kcats::fit!("info")).unwrap(),
+    )
+    .unwrap();
+    let sid: String = info.get(&kcats::fit!("id")).unwrap().try_fit().unwrap();
+    let sh_bytes: kcats::types::Bytes = info.get(&kcats::fit!("script-hash")).unwrap().try_fit().unwrap();
+    let sh_b64 = kcats::types::container::pipe::db::encode_stream_id_32(&sh_bytes);
+    let next_seq: i64 = info.get(&kcats::fit!("next-seq")).unwrap().try_fit().unwrap();
+    let sealed_seq: i64 = info.get(&kcats::fit!("sealed-seq")).unwrap().try_fit().unwrap();
+    let tree_size: i64 = info.get(&kcats::fit!("tree-size")).unwrap().try_fit().unwrap();
+
+    assert_eq!(next_seq, 80);
+    assert_eq!(sealed_seq, 80, "trailing-edge adaptive timer should seal burst");
+    assert!(
+        tree_size <= 15,
+        "80 rapid items should coalesce into <= 15 chunks instead of 80 (got {tree_size})"
+    );
+
+    // Check compressed StreamHead signature size in SQLite (< 6,000 bytes despite 16,224-byte SLH-DSA delegation!)
+    {
+        let shared = kcats::types::container::pipe::db::open_shared_store(&pub_db).unwrap();
+        let store = shared.lock().unwrap();
+        let head = store.latest_head(&sid).unwrap().unwrap();
+        assert!(
+            head.signature.len() < 6000,
+            "expected preimage-compressed StreamHead signature < 6 KB, got {} bytes",
+            head.signature.len()
+        );
+    }
+
+    // Fresh subscriber with empty lock_scripts cache syncs all 80 items via P2P preimage bundling!
+    std::env::set_var("KCATS_DB", sub_db.to_string_lossy().to_string());
+    let mut env_s = Environment::default();
+    let sub_prog = format!(
+        r#"
+        [[db "{sub_db}"] [mdns 🔳] [listen ["/ip4/127.0.0.1/tcp/0"]]] peer-start [peer-b] label
+        [peer-b] ["{pub_addr}" peer-connect] 🤹 🗑️
+        [peer-b] [[[id "{sid}"] [script-hash "{sh_b64}"] [encrypted 🔳] [timeout-ms 8000] [min-tree-size {tree_size}]] stream-sync] 🤹 [sync-info] 🔀 assign
+        [peer-b] [peer-stop] 🤹 🗑️
+        "#,
+        sub_db = sub_db.display(),
+    );
+    serialize::parse_input(&mut env_s, sub_prog).unwrap();
+    env_s = axiom::eval(env_s).await;
+    let _ = kcats::types::container::pipe::p2p::peer_stop(peer_a)
+        .into_future()
+        .await;
+
+    let s_assoc = kcats::types::container::associative::Associative::try_derive(
+        env_s.stack.front().unwrap().clone(),
+    )
+    .expect("subscriber result assoc");
+    let sync_info = kcats::types::container::associative::Associative::try_derive(
+        s_assoc.get(&kcats::fit!("sync-info")).unwrap(),
+    )
+    .unwrap();
+    let sub_rseq: i64 = sync_info.get(&kcats::fit!("readable-seq")).unwrap().try_fit().unwrap();
+    assert_eq!(
+        sub_rseq, 80,
+        "fresh subscriber should verify SLH-DSA->ML-DSA preimage-bundled heads and sync all 80 burst items"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

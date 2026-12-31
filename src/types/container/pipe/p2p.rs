@@ -15,9 +15,8 @@ use crate::config::PlatformConfig;
 use futures::StreamExt;
 use graph_store::crypto::{
     derive_blob_dht_key, derive_dht_key, derive_stream_capability, generate_signing_key,
-    generate_stream_secret, StreamHead, StreamKey,
+    generate_stream_secret, SigningKey, StreamHead, StreamKey, RAW_SIG_AUTH_MODE,
 };
-use graph_store::ed25519_dalek::SigningKey;
 use graph_store::merkle::Hash;
 use graph_store::store::VerifiedChunk;
 use graph_store::{blob_chunk_range_for_slice, BlobRef, GraphStore, StoreError, VerifiedBlobChunk};
@@ -1181,6 +1180,8 @@ pub struct HeadEntry {
     pub peers: Vec<WirePeerAddr>,
     #[serde(default)]
     pub is_source: bool,
+    #[serde(default)]
+    pub preimages: Vec<([u8; 32], String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1205,6 +1206,8 @@ pub enum StreamWireRequest {
         peers_sample: Vec<WirePeerAddr>,
         #[serde(default)]
         is_source: bool,
+        #[serde(default)]
+        preimages: Vec<([u8; 32], String)>,
     },
     Unsubscribe {
         stream_ids: Vec<String>,
@@ -1228,6 +1231,8 @@ pub enum StreamWireResponse {
         stream_id: String,
         chunks: Vec<VerifiedChunk>,
         historical_heads: Vec<StreamHead>,
+        #[serde(default)]
+        preimages: Vec<([u8; 32], String)>,
     },
     Busy {
         stream_id: String,
@@ -2489,6 +2494,11 @@ fn dispatch_or_queue_head_push(
                     .filter(|wp| wp.peer_id != target_pid.to_string())
                     .cloned()
                     .collect();
+                let preimages = store_actor
+                    .lock()
+                    .ok()
+                    .map(|g| db::collect_head_preimages(&g, &head.signature))
+                    .unwrap_or_default();
                 swarm.behaviour_mut().stream_rr.send_request(
                     &target_pid,
                     StreamWireRequest::PushHead {
@@ -2498,6 +2508,7 @@ fn dispatch_or_queue_head_push(
                         consistency_proof: None,
                         peers_sample: filtered_sample,
                         is_source: true,
+                        preimages,
                     },
                 );
             } else {
@@ -2552,6 +2563,15 @@ fn dispatch_or_queue_head_push(
                 .cloned()
                 .collect();
             let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
+            let preimages = if prev_known_ts == 0 {
+                store_actor
+                    .lock()
+                    .ok()
+                    .map(|g| db::collect_head_preimages(&g, &head.signature))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             swarm.behaviour_mut().stream_rr.send_request(
                 &sub_pid,
                 StreamWireRequest::PushHead {
@@ -2561,6 +2581,7 @@ fn dispatch_or_queue_head_push(
                     consistency_proof: cproof,
                     peers_sample: filtered_sample,
                     is_source,
+                    preimages,
                 },
             );
         } else {

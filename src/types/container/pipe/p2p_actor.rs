@@ -1902,6 +1902,15 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             None
                                         };
                                         let from_ts = if cproof.is_some() { prev_kts } else { 0 };
+                                        let preimages = if prev_kts == 0 {
+                                            store_actor
+                                                .lock()
+                                                .ok()
+                                                .map(|g| db::collect_head_preimages(&g, &head.signature))
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        };
                                         swarm.behaviour_mut().stream_rr.send_request(
                                             &target_peer,
                                             StreamWireRequest::PushHead {
@@ -1911,6 +1920,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 consistency_proof: cproof,
                                                 peers_sample: Vec::new(),
                                                 is_source: true,
+                                                preimages,
                                             },
                                         );
                                     } else {
@@ -2296,6 +2306,15 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         .get(&sid)
                                         .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                     let from_ts = if cproof.is_some() { prev_kts } else { 0 };
+                                    let preimages = if prev_kts == 0 {
+                                        store_actor
+                                            .lock()
+                                            .ok()
+                                            .map(|g| db::collect_head_preimages(&g, &head.signature))
+                                            .unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     swarm.behaviour_mut().stream_rr.send_request(
                                         &peer_id,
                                         StreamWireRequest::PushHead {
@@ -2305,6 +2324,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             consistency_proof: cproof,
                                             peers_sample,
                                             is_source: is_source_push,
+                                            preimages,
                                         },
                                     );
                                 }
@@ -3417,6 +3437,11 @@ pub(super) fn handle_inbound_request(
                         })
                         .unwrap_or_default();
 
+                    let preimages = match out_head {
+                        Some(ref h) => db::collect_head_preimages(&guard, &h.signature),
+                        None => Vec::new(),
+                    };
+
                     out_entries.push(HeadEntry {
                         stream_id: req_entry.stream_id,
                         up_to_date,
@@ -3426,6 +3451,7 @@ pub(super) fn handle_inbound_request(
                         subscribed,
                         peers,
                         is_source,
+                        preimages,
                     });
                 }
                 StreamWireResponse::Heads {
@@ -3532,10 +3558,20 @@ pub(super) fn handle_inbound_request(
                         total_bytes,
                     );
                 }
+                let mut preimage_map: HashMap<[u8; 32], String> = HashMap::new();
+                for hh in &historical_heads {
+                    for (h, edn) in db::collect_head_preimages(&guard, &hh.signature) {
+                        preimage_map.entry(h).or_insert(edn);
+                        if preimage_map.len() >= 24 {
+                            break;
+                        }
+                    }
+                }
                 StreamWireResponse::Chunks {
                     stream_id,
                     chunks,
                     historical_heads,
+                    preimages: preimage_map.into_iter().collect(),
                 }
             } else {
                 StreamWireResponse::Error("store lock poisoned".into())
@@ -3588,6 +3624,7 @@ pub(super) fn handle_inbound_request(
             consistency_proof,
             peers_sample,
             is_source,
+            preimages,
         } => {
             let _ = swarm
                 .behaviour_mut()
@@ -3603,7 +3640,11 @@ pub(super) fn handle_inbound_request(
             }
 
             let mut bad_head_auth = false;
+            let mut missing_preimage_fetch = false;
             let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
+                    bad_head_auth = true;
+                }
                 let prev_ts = guard
                     .stream_info(&stream_id)
                     .map(|i| i.tree_size)
@@ -3614,10 +3655,11 @@ pub(super) fn handle_inbound_request(
                         && lh.root_hash == head.root_hash
                         && lh.signature == head.signature
                 });
-                let proof_base_matches = prev_ts == 0
-                    || head.tree_size <= prev_ts
-                    || (consistency_proof.is_some()
-                        && (from_tree_size == 0 || from_tree_size == prev_ts));
+                let proof_base_matches = !bad_head_auth
+                    && (prev_ts == 0
+                        || head.tree_size <= prev_ts
+                        || (consistency_proof.is_some()
+                            && (from_tree_size == 0 || from_tree_size == prev_ts)));
                 if !same_head && proof_base_matches {
                     let eff_proof = if prev_ts > 0 && head.tree_size > prev_ts {
                         consistency_proof.as_deref()
@@ -3625,19 +3667,23 @@ pub(super) fn handle_inbound_request(
                         None
                     };
                     if let Err(e) = guard.verify_and_accept_head(&head, eff_proof) {
-                        let is_bad = match e {
-                            StoreError::InvalidSignature(_)
-                            | StoreError::KeyRevoked { .. }
-                            | StoreError::IdentityDead { .. } => true,
-                            StoreError::ForkDetected { .. } => {
-                                prev_ts == 0
-                                    || head.tree_size <= prev_ts
-                                    || (from_tree_size > 0 && from_tree_size == prev_ts)
+                        if db::is_missing_preimage_store_error(&e) {
+                            missing_preimage_fetch = true;
+                        } else {
+                            let is_bad = match e {
+                                StoreError::InvalidSignature(_)
+                                | StoreError::KeyRevoked { .. }
+                                | StoreError::IdentityDead { .. } => true,
+                                StoreError::ForkDetected { .. } => {
+                                    prev_ts == 0
+                                        || head.tree_size <= prev_ts
+                                        || (from_tree_size > 0 && from_tree_size == prev_ts)
+                                }
+                                _ => false,
+                            };
+                            if is_bad {
+                                bad_head_auth = true;
                             }
-                            _ => false,
-                        };
-                        if is_bad {
-                            bad_head_auth = true;
                         }
                     }
                 }
@@ -3850,14 +3896,15 @@ pub(super) fn handle_inbound_request(
                 db::notify_local_stream(db_path, &stream_id);
             }
 
-            if need_head_catchup {
+            if need_head_catchup || missing_preimage_fetch {
+                let query_ts = if missing_preimage_fetch { 0 } else { new_ts };
                 queue_get_head_dedup(
                     swarm,
                     peer_head_queues,
                     inflight_head_batches,
                     peer,
                     stream_id,
-                    new_ts,
+                    query_ts,
                     sub_flag,
                     share_flag,
                     true,
@@ -4005,6 +4052,7 @@ pub(super) fn handle_inbound_response(
                     subscribed,
                     peers,
                     is_source,
+                    preimages,
                 } = entry;
                 if !tracked.contains_key(&stream_id) && !sent_map.contains_key(&stream_id) {
                     continue;
@@ -4071,11 +4119,15 @@ pub(super) fn handle_inbound_response(
                 }
 
                 let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                    let preimage_ok = db::ingest_verified_wire_preimages(&guard, &preimages).is_ok();
+                    if !preimage_ok {
+                        bad_auth_penalty_bytes = bad_auth_penalty_bytes.saturating_add(1024);
+                    }
                     let prev_ts = guard
                         .stream_info(&stream_id)
                         .map(|i| i.tree_size)
                         .unwrap_or(0);
-                    if !up_to_date {
+                    if !up_to_date && preimage_ok {
                         if let Some(ref remote_head) = head {
                             let local_head = guard.latest_head(&stream_id).ok().flatten();
                             let same_head = local_head.as_ref().is_some_and(|lh| {
@@ -4281,6 +4333,7 @@ pub(super) fn handle_inbound_response(
             stream_id,
             chunks,
             historical_heads,
+            preimages,
         } => {
             let requested_indices = if let Some(st) = tracked.get_mut(&stream_id) {
                 st.release_inflight_chunk_req(&request_id)
@@ -4299,13 +4352,16 @@ pub(super) fn handle_inbound_response(
                 good_bytes,
                 bad_auth_bytes,
             ) = if let Ok(mut guard) = store_actor.lock() {
+                let mut bad_bytes: usize = 0;
+                if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
+                    bad_bytes = bad_bytes.saturating_add(1024);
+                }
                 let is_root = guard
                     .stream_info(&stream_id)
                     .map(|i| i.kind == "root")
                     .unwrap_or(false);
                 let needed_proof_sizes: HashSet<u64> =
                     chunks.iter().map(|c| c.tree_size).collect();
-                let mut bad_bytes: usize = 0;
                 let pre_chunks_ts = guard
                     .stream_info(&stream_id)
                     .map(|i| i.tree_size)
@@ -4336,10 +4392,8 @@ pub(super) fn handle_inbound_response(
                         .ok()
                         .is_some_and(|v| v.contains(&chunk.chunk_index));
                     let had_known_head = guard
-                        .head_at_tree_size(&stream_id, chunk.tree_size)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                        .has_verified_root_at_tree_size(&stream_id, chunk.tree_size)
+                        .unwrap_or(false);
                     match guard.ingest_verified_chunk(chunk, None) {
                         Ok(()) => {
                             ingested.push(chunk.chunk_index);

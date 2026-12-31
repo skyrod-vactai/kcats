@@ -2,6 +2,9 @@ use super::*;
 
 // --- Native `kcats` Pipe Types (`StreamIn`) ---
 
+const ADAPTIVE_BURST_WINDOW_MS: u64 = 50;
+const ADAPTIVE_MAX_BATCH_ITEMS: usize = 256;
+
 pub struct StreamIn {
     pub stream_id: String,
     pub peer: Arc<PeerHandle>,
@@ -11,6 +14,8 @@ pub struct StreamIn {
     pub batch_size: usize,
     pub skip_unchanged: bool,
     pub unsealed_count: AtomicUsize,
+    pub last_seal_ms: std::sync::atomic::AtomicU64,
+    pub flush_scheduled: AtomicBool,
 }
 
 impl std::fmt::Debug for StreamIn {
@@ -52,6 +57,172 @@ impl StreamIn {
             .unwrap_or_default()
     }
 
+    /// Flushes any pending unsealed burst items on this stream into a single signed Merkle chunk.
+    pub async fn flush_pending_async(self: &Arc<Self>) -> Result<(), Error> {
+        let _guard = self.writer_lock.lock().await;
+        self.flush_scheduled.store(false, Ordering::Release);
+        if self.unsealed_count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let head_opt = {
+            let mut store = self
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let info = store.stream_info(&self.stream_id).map_err(db::store_err)?;
+            self.unsealed_count.store(0, Ordering::Release);
+            if info.next_seq <= info.sealed_seq {
+                None
+            } else {
+                let h = db::seal_stream_auto(&mut store, &self.stream_id, db::now_unix())?;
+                self.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                h
+            }
+        };
+        if let Some(head) = head_opt {
+            db::notify_local_stream(&self.peer.db_path, &self.stream_id);
+            self.peer.notify_local_head(self.stream_id.clone(), head);
+        }
+        Ok(())
+    }
+
+    /// Appends a batch of truthy `Item`s atomically under `writer_lock` and seals them using
+    /// adaptive 50 ms / 256-item burst coalescing (`0 ms` immediate single-chunk seal when idle!).
+    pub async fn put_batch(self: &Arc<Self>, items: &[Item]) -> Result<(), Error> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(super::closed_error(false));
+        }
+        for it in items {
+            if matches!(it, Item::Error(_)) {
+                return Err(p2p_err("cannot put an Error value into a stream"));
+            }
+        }
+        let truthy_items: Vec<&Item> = items.iter().filter(|it| axiom::is_truthy(it)).collect();
+        let has_close = truthy_items.len() != items.len();
+
+        let writer_guard = current_scoped_writer_root();
+        let scoped_persona = db::current_scoped_persona_root();
+        let _guard = self.writer_lock.lock().await;
+
+        let (head_opt, first_item_opt, did_append, need_timer, prev_seal_ms) = {
+            let mut store = self
+                .peer
+                .store
+                .lock()
+                .map_err(|_| p2p_err("store lock poisoned"))?;
+            if let Some(ref w) = writer_guard {
+                check_writer_root_on_store(&store, &self.stream_id, w)?;
+            }
+            if let Some(ref p) = scoped_persona {
+                if !store
+                    .persona_has_stream(p, &self.stream_id)
+                    .map_err(db::store_err)?
+                {
+                    return Err(p2p_err(format!(
+                        "stream-put: stream '{}' is not accessible to active persona",
+                        self.stream_id
+                    )));
+                }
+            }
+            let stream_inf = store.stream_info(&self.stream_id).map_err(db::store_err)?;
+            if let Some(frozen_ts) = stream_inf.frozen_tree_size {
+                return Err(p2p_err(format!(
+                    "stream '{}' is frozen at tree_size {frozen_ts}",
+                    self.stream_id
+                )));
+            }
+            let was_empty = stream_inf.next_seq == 0;
+            let now = db::now_unix();
+            let mut appended_count = 0usize;
+            let mut first_appended: Option<Item> = None;
+            for &it in &truthy_items {
+                let seq_opt = db::append_kcats_item_to_stream_ext(
+                    &mut store,
+                    &self.stream_id,
+                    it,
+                    now,
+                    self.skip_unchanged,
+                )?;
+                if seq_opt.is_some() {
+                    if was_empty && first_appended.is_none() {
+                        first_appended = Some(it.clone());
+                    }
+                    appended_count += 1;
+                }
+            }
+            if has_close {
+                self.closed.store(true, Ordering::Release);
+            }
+            let prev_ms = self.last_seal_ms.load(Ordering::Acquire);
+            if appended_count == 0 && !has_close {
+                (None, None, false, false, prev_ms)
+            } else {
+                let pending = self
+                    .unsealed_count
+                    .fetch_add(appended_count, Ordering::AcqRel)
+                    + appended_count;
+                let now_ms = now_unix_ms();
+                let should_seal_now = if has_close {
+                    true
+                } else if self.batch_size > 1 {
+                    was_empty || pending >= self.batch_size
+                } else {
+                    let idle =
+                        prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= ADAPTIVE_BURST_WINDOW_MS;
+                    was_empty || idle || pending >= ADAPTIVE_MAX_BATCH_ITEMS
+                };
+                if should_seal_now {
+                    self.unsealed_count.store(0, Ordering::Release);
+                    self.flush_scheduled.store(false, Ordering::Release);
+                    let h = match db::seal_stream_auto(&mut store, &self.stream_id, now) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            let _ = store.discard_unsealed_tail(&self.stream_id);
+                            return Err(e);
+                        }
+                    };
+                    self.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                    (h, first_appended, appended_count > 0, false, prev_ms)
+                } else {
+                    let arm_timer =
+                        self.batch_size <= 1 && !self.flush_scheduled.swap(true, Ordering::AcqRel);
+                    (None, first_appended, appended_count > 0, arm_timer, prev_ms)
+                }
+            }
+        };
+
+        if let Some(first_it) = first_item_opt {
+            if let Ok(mut mg) = self.metadata.lock() {
+                if mg.is_none() {
+                    *mg = Some(first_it);
+                }
+            }
+        }
+        if did_append {
+            db::notify_local_stream(&self.peer.db_path, &self.stream_id);
+        }
+        if let Some(head) = head_opt {
+            self.peer
+                .notify_local_head(self.stream_id.clone(), head);
+        }
+        drop(_guard);
+
+        if need_timer {
+            let elapsed = now_unix_ms().saturating_sub(prev_seal_ms);
+            let sleep_ms = ADAPTIVE_BURST_WINDOW_MS.saturating_sub(elapsed).max(5);
+            let flush_pipe = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                let _ = flush_pipe.flush_pending_async().await;
+            });
+        }
+        Ok(())
+    }
+
     pub fn put(self: &Arc<Self>, item: Item) -> types::Sometime<'static, Result<(), Error>> {
         if self.closed.load(Ordering::Acquire) {
             return types::Sometime::Now(Err(super::closed_error(false)));
@@ -59,118 +230,8 @@ impl StreamIn {
         if matches!(item, Item::Error(_)) {
             return types::Sometime::Now(Err(p2p_err("cannot put an Error value into a stream")));
         }
-
-        let writer_guard = current_scoped_writer_root();
-        let scoped_persona = db::current_scoped_persona_root();
-
-        // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
-        if !axiom::is_truthy(&item) {
-            let this = self.clone();
-            let stream_id = self.stream_id.clone();
-            let peer = self.peer.clone();
-            let wlock = self.writer_lock.clone();
-            return types::Sometime::Future(Box::pin(async move {
-                let _guard = wlock.lock().await;
-                let head_opt = {
-                    let mut store = peer
-                        .store
-                        .lock()
-                        .map_err(|_| p2p_err("store lock poisoned"))?;
-                    if let Some(ref w) = writer_guard {
-                        check_writer_root_on_store(&store, &stream_id, w)?;
-                    }
-                    if let Some(ref p) = scoped_persona {
-                        if !store
-                            .persona_has_stream(p, &stream_id)
-                            .map_err(db::store_err)?
-                        {
-                            return Err(p2p_err(format!(
-                                "stream-put: stream '{stream_id}' is not accessible to active persona"
-                            )));
-                        }
-                    }
-                    this.closed.store(true, Ordering::Release);
-                    this.unsealed_count.store(0, Ordering::Release);
-                    db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
-                };
-                if let Some(head) = head_opt {
-                    db::notify_local_stream(&peer.db_path, &stream_id);
-                    peer.notify_local_head(stream_id, head);
-                }
-                Ok(())
-            }));
-        }
-
         let this = self.clone();
-        let stream_id = self.stream_id.clone();
-        let peer = self.peer.clone();
-        let wlock = self.writer_lock.clone();
-        types::Sometime::Future(Box::pin(async move {
-            let _guard = wlock.lock().await;
-            let (head_opt, was_first, did_append) = {
-                let mut store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
-                if let Some(ref w) = writer_guard {
-                    check_writer_root_on_store(&store, &stream_id, w)?;
-                }
-                if let Some(ref p) = scoped_persona {
-                    if !store
-                        .persona_has_stream(p, &stream_id)
-                        .map_err(db::store_err)?
-                    {
-                        return Err(p2p_err(format!(
-                            "stream-put: stream '{stream_id}' is not accessible to active persona"
-                        )));
-                    }
-                }
-                let is_first = store
-                    .stream_info(&stream_id)
-                    .map(|inf| inf.next_seq == 0)
-                    .unwrap_or(false);
-                let now = db::now_unix();
-                let appended_seq = db::append_kcats_item_to_stream_ext(
-                    &mut store,
-                    &stream_id,
-                    &item,
-                    now,
-                    this.skip_unchanged,
-                )?;
-                if appended_seq.is_none() {
-                    (None, false, false)
-                } else {
-                    let pending = this.unsealed_count.fetch_add(1, Ordering::AcqRel) + 1;
-                    let h = if is_first || pending >= this.batch_size.max(1) {
-                        this.unsealed_count.store(0, Ordering::Release);
-                        match db::seal_stream_auto(&mut store, &stream_id, now) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                let _ = store.discard_unsealed_tail(&stream_id);
-                                return Err(e);
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    (h, is_first, true)
-                }
-            };
-            if was_first {
-                if let Ok(mut mg) = this.metadata.lock() {
-                    if mg.is_none() {
-                        *mg = Some(item);
-                    }
-                }
-            }
-            if did_append {
-                db::notify_local_stream(&peer.db_path, &stream_id);
-            }
-            if let Some(head) = head_opt {
-                peer.notify_local_head(stream_id, head);
-            }
-            Ok(())
-        }))
+        types::Sometime::Future(Box::pin(async move { this.put_batch(&[item]).await }))
     }
 }
 
@@ -404,24 +465,29 @@ fn ensure_stream_from_spec(
         },
     };
 
-    let pubkey_opt: Option<[u8; 32]> = match a.get(&fit!("pubkey")) {
+    let pubkey_opt: Option<Vec<u8>> = match a.get(&fit!("pubkey")) {
         Some(v) if axiom::is_truthy(&v) => match &v {
-            Item::Bytes(_) | Item::String(_) => Some(db::decode_digest_item(&v, "stream pubkey")?),
+            Item::Bytes(b) => Some((**b).clone()),
+            Item::String(s) => Some(graph_store::decode_b64_or_hex(s.as_str()).map_err(db::store_err)?),
             _ => {
                 let ka = assoc::Associative::try_derive(v)?;
                 let pb = ka
                     .get(&fit!("public"))
                     .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
-                Some(db::decode_digest_item(&pb, "stream pubkey")?)
+                match pb {
+                    Item::Bytes(b) => Some((*b).clone()),
+                    Item::String(s) => Some(graph_store::decode_b64_or_hex(s.as_str()).map_err(db::store_err)?),
+                    other => Some(Bytes::try_derive(other)?),
+                }
             }
         },
         _ => None,
     };
 
-    let (auth_mode, key_opt) = if let Some(sh) = script_hash_opt {
-        ("script", Some(sh))
+    let (auth_mode, key_opt): (&str, Option<Vec<u8>>) = if let Some(sh) = script_hash_opt {
+        ("script", Some(sh.to_vec()))
     } else {
-        ("ed25519", pubkey_opt)
+        (RAW_SIG_AUTH_MODE, pubkey_opt)
     };
 
     {
@@ -435,8 +501,8 @@ fn ensure_stream_from_spec(
                 .map_err(db::store_err)?;
             if !already_granted {
                 if let Ok(existing) = store.stream_info(&stream_id) {
-                    if let Some(pk) = key_opt {
-                        if pk != existing.pubkey {
+                    if let Some(ref pk) = key_opt {
+                        if pk.as_slice() != existing.pubkey.as_slice() {
                             return Err(p2p_err(format!(
                                 "stream '{stream_id}' pubkey/script-hash mismatch"
                             )));
@@ -489,9 +555,9 @@ fn ensure_stream_from_spec(
                 "stream"
             }
         });
-        if let Some(pk) = key_opt {
+        if let Some(ref pk) = key_opt {
             store
-                .ensure_stream_with_auth(&stream_id, &pk, kind, encrypted, auth_mode, root_id_opt.as_ref())
+                .ensure_stream_with_auth(&stream_id, pk, kind, encrypted, auth_mode, root_id_opt.as_ref())
                 .map_err(db::store_err)?;
         } else {
             // Must already exist locally
@@ -844,6 +910,35 @@ pub fn peer_stop(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult>
         Err(e) => return types::Sometime::Now(Err(e)),
     };
     types::Sometime::Future(Box::pin(async move {
+        // Flush any adaptive burst-coalesced unsealed tails before stopping the swarm actor.
+        let flushed_heads: Vec<(String, StreamHead)> = {
+            let mut heads = Vec::new();
+            if let Ok(mut store) = handle.store.lock() {
+                let unsealed_streams: Vec<String> = store
+                    .connection()
+                    .prepare(
+                        "SELECT identifier FROM identities WHERE kind != 'view' AND next_seq > sealed_seq",
+                    )
+                    .ok()
+                    .and_then(|mut st| {
+                        st.query_map([], |r| r.get::<_, String>(0))
+                            .ok()
+                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    })
+                    .unwrap_or_default();
+                let now = db::now_unix();
+                for sid in unsealed_streams {
+                    if let Ok(Some(h)) = db::seal_stream_auto(&mut store, &sid, now) {
+                        heads.push((sid, h));
+                    }
+                }
+            }
+            heads
+        };
+        for (sid, h) in flushed_heads {
+            db::notify_local_stream(&handle.db_path, &sid);
+            handle.notify_local_head(sid, h);
+        }
         let (tx, rx) = oneshot::channel();
         if handle.cmd_tx.send(PeerCommand::Stop(tx)).is_ok() {
             let _ = rx.await;
@@ -936,6 +1031,8 @@ pub fn stream_open(
                 batch_size: 1,
                 skip_unchanged: false,
                 unsealed_count: AtomicUsize::new(0),
+                last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+                flush_scheduled: AtomicBool::new(false),
             });
             return Ok(Item::StreamIn(pipe));
         }
@@ -1117,10 +1214,10 @@ pub fn stream_open(
                             } else {
                                 let matched_pk = opts
                                     .script_hash
-                                    .is_some_and(|sh| sh == existing.pubkey)
+                                    .is_some_and(|sh| sh.as_slice() == existing.pubkey.as_slice())
                                     || opts.explicit_sk.is_some_and(|sk| {
-                                        SigningKey::from_bytes(&sk).verifying_key().to_bytes()
-                                            == existing.pubkey
+                                        SigningKey::from_bytes(&sk).verifying_key().as_bytes()
+                                            == existing.pubkey.as_slice()
                                     });
                                 if !matched_pk {
                                     return Err(p2p_err(format!(
@@ -1178,11 +1275,13 @@ pub fn stream_open(
                     batch_size: opts.batch_size,
                     skip_unchanged: opts.skip_unchanged,
                     unsealed_count: AtomicUsize::new(0),
+                    last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+                    flush_scheduled: AtomicBool::new(false),
                 })));
             }
         }
 
-        // Create brand-new stream (either `auth_mode == "script"` or `auth_mode == "ed25519"`)
+        // Create brand-new stream (either `auth_mode == "script"` or `auth_mode == "ml-dsa-65"`)
         let secret = opts.secret_opt.unwrap_or_else(generate_stream_secret);
         let (derived_id, derived_key) = derive_stream_capability(&secret);
         let stream_id = opts.explicit_id.unwrap_or(derived_id);
@@ -1240,7 +1339,7 @@ pub fn stream_open(
                 .explicit_sk
                 .unwrap_or_else(|| generate_signing_key().to_bytes());
             let sk = SigningKey::from_bytes(&sk_bytes);
-            let pk = sk.verifying_key().to_bytes();
+            let pk = sk.verifying_key().to_vec();
 
             let store = peer
                 .store
@@ -1252,7 +1351,7 @@ pub fn stream_open(
                     &pk,
                     &opts.kind,
                     opts.encrypted,
-                    "ed25519",
+                    RAW_SIG_AUTH_MODE,
                     opts.root_id.as_ref(),
                 )
                 .map_err(db::store_err)?;
@@ -1323,6 +1422,8 @@ pub fn stream_open(
             batch_size: opts.batch_size,
             skip_unchanged: opts.skip_unchanged,
             unsealed_count: AtomicUsize::new(0),
+            last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+            flush_scheduled: AtomicBool::new(false),
         })))
     }))
 }
@@ -1333,23 +1434,39 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
     let scoped_persona = db::current_scoped_persona_root();
     match target {
         Item::StreamIn(s) => {
-            let store = s
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
-            if let Some(ref p) = scoped_persona {
-                if !store
-                    .persona_has_stream(p, &s.stream_id)
-                    .map_err(db::store_err)?
-                {
-                    return Err(p2p_err(format!(
-                        "stream-info: stream '{}' is not accessible to active persona",
-                        s.stream_id
-                    )));
+            let (flushed_head, info_res) = {
+                let mut store = s
+                    .peer
+                    .store
+                    .lock()
+                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                if let Some(ref p) = scoped_persona {
+                    if !store
+                        .persona_has_stream(p, &s.stream_id)
+                        .map_err(db::store_err)?
+                    {
+                        return Err(p2p_err(format!(
+                            "stream-info: stream '{}' is not accessible to active persona",
+                            s.stream_id
+                        )));
+                    }
                 }
+                let fh = if s.batch_size <= 1 && s.unsealed_count.load(Ordering::Acquire) > 0 {
+                    s.unsealed_count.store(0, Ordering::Release);
+                    s.flush_scheduled.store(false, Ordering::Release);
+                    let h = db::seal_stream_auto(&mut store, &s.stream_id, db::now_unix())?;
+                    s.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                    h
+                } else {
+                    None
+                };
+                (fh, build_stream_info_assoc(&store, &s.stream_id))
+            };
+            if let Some(h) = flushed_head {
+                db::notify_local_stream(&s.peer.db_path, &s.stream_id);
+                s.peer.notify_local_head(s.stream_id.clone(), h);
             }
-            build_stream_info_assoc(&store, &s.stream_id)
+            info_res
         }
         other => {
             let stream_id: String = other.try_fit()?;
@@ -1373,19 +1490,24 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
 
 /// `stream-share`: `( peer_assoc stream_pipe_or_id_str -- ✅ )`
 pub fn stream_share(peer_item: Item, target: Item) -> types::Sometime<'static, axiom::ItemResult> {
-    let res = (|| -> Result<(Arc<PeerHandle>, String), Error> {
+    let res = (|| -> Result<(Arc<PeerHandle>, String, Option<Arc<StreamIn>>), Error> {
         let peer = lookup_peer_handle(&peer_item)?;
-        let sid = match target {
-            Item::StreamIn(s) => s.stream_id.clone(),
-            other => String::try_derive(other)?,
+        let (sid, pipe_opt) = match target {
+            Item::StreamIn(s) => (s.stream_id.clone(), Some(s)),
+            other => (String::try_derive(other)?, None),
         };
-        Ok((peer, sid))
+        Ok((peer, sid, pipe_opt))
     })();
-    let (peer, stream_id) = match res {
+    let (peer, stream_id, pipe_opt) = match res {
         Ok(v) => v,
         Err(e) => return types::Sometime::Now(Err(e)),
     };
     types::Sometime::Future(Box::pin(async move {
+        if let Some(ref s) = pipe_opt {
+            if s.batch_size <= 1 {
+                s.flush_pending_async().await?;
+            }
+        }
         peer.share_stream(stream_id, true).await?;
         Ok(fit!("✅"))
     }))
@@ -1737,7 +1859,7 @@ pub fn blob_file(
 
 struct ChildRef {
     hash: [u8; 32],
-    pubkey: Option<[u8; 32]>,
+    pubkey: Option<Vec<u8>>,
     label: String,
     is_dh: bool,
     child_lock_edn: Option<String>,
@@ -1796,28 +1918,42 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let is_dh = type_str == "dh-key"
+            let is_dh = type_str == "kem-key"
+                || type_str == "dh-key"
                 || type_str == "DiffieHellmanKey"
-                || label == "dh-x25519"
+                || label.starts_with("kem-")
+                || label.starts_with("dh-")
                 || a.get(&fit!("algorithm"))
                     .and_then(|v| String::try_derive(v).ok())
                     .as_deref()
-                    == Some("x25519");
+                    .is_some_and(|alg| alg.contains("kem") || alg == "x25519");
 
-            let pk_opt: Option<[u8; 32]> = a
+            let pk_opt: Option<Vec<u8>> = a
                 .get(&fit!("pubkey"))
                 .or_else(|| a.get(&fit!("public")))
-                .and_then(|v| Bytes::try_derive(v).ok())
-                .and_then(|b| b.try_into().ok());
+                .and_then(|v| match v {
+                    Item::Bytes(b) => Some((*b).clone()),
+                    Item::String(s) => graph_store::decode_b64_or_hex(s.as_str()).ok(),
+                    other => Bytes::try_derive(other).ok(),
+                })
+                .filter(|b| !b.is_empty());
 
             let child_lock_edn = a.get(&fit!("child-lock")).map(|v| v.emit()).or_else(|| {
                 if !is_dh && a.get(&fit!("child-hash")).is_none() {
-                    if let Some(pk) = pk_opt {
-                        let pub_assoc: Item = assoc::Association::derive_iter([
-                            (fit!("public"), pk.to_vec().fit()),
-                            (fit!("type"), fit!("elliptic-curve-key")),
-                        ])
-                        .fit();
+                    if let Some(ref pk) = pk_opt {
+                        let mut pairs = Vec::new();
+                        for (k, v) in a.clone().into_iter() {
+                            if k != fit!("secret") && k != fit!("label") {
+                                pairs.push((k, v));
+                            }
+                        }
+                        if !pairs.iter().any(|(k, _)| k == &fit!("public")) {
+                            pairs.push((fit!("public"), pk.clone().fit()));
+                        }
+                        if !pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                            pairs.push((fit!("type"), fit!("signing-key")));
+                        }
+                        let pub_assoc: Item = assoc::Association::derive_iter(pairs).fit();
                         return Some(format!("[{} ⚓ verify]", pub_assoc.emit()));
                     }
                 }
@@ -1886,6 +2022,8 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                 let b: Bytes = v.try_fit()?;
                 b.try_into()
                     .map_err(|_| p2p_err("child-hash must be 32 bytes"))?
+            } else if let Some(v) = a.get(&fit!("key_hash")).or_else(|| a.get(&fit!("key-hash"))) {
+                db::decode_digest_item(&v, "key_hash")?
             } else if !is_dh {
                 if let Some(ref c_edn) = child_lock_edn {
                     db::hash_kcats_item(&c_edn.clone().fit())
@@ -1893,15 +2031,15 @@ fn extract_child_ref(item: Item) -> Result<ChildRef, Error> {
                     let b: Bytes = v.try_fit()?;
                     b.try_into()
                         .map_err(|_| p2p_err("script-hash must be 32 bytes"))?
-                } else if let Some(pk) = pk_opt {
-                    pk
+                } else if let Some(ref pk) = pk_opt {
+                    graph_store::pubkey_digest_32(pk)
                 } else {
                     return Err(p2p_err(
                         "child reference must be 32-byte hash, base64 string, or auth/key assoc",
                     ));
                 }
-            } else if let Some(pk) = pk_opt {
-                pk
+            } else if let Some(ref pk) = pk_opt {
+                graph_store::pubkey_digest_32(pk)
             } else {
                 return Err(p2p_err(
                     "child reference must be 32-byte hash, base64 string, or auth/key assoc",
@@ -1977,24 +2115,28 @@ fn active_root_stream_signer(
     stream_id: &str,
 ) -> Result<([u8; 32], Vec<[u8; 32]>, Option<[u8; 32]>), Error> {
     let info = store.stream_info(stream_id).map_err(db::store_err)?;
+    let root_hash_32 = graph_store::pubkey_digest_32(&info.pubkey);
     let kr = store
         .get_keyring(stream_id)
         .map_err(db::store_err)?
         .ok_or_else(|| p2p_err(format!("no local keyring entry for '{stream_id}'")))?;
     let (Some(ref auth_edn), Some(ref signer_edn)) = (kr.auth_script, kr.signer_prog) else {
-        return Ok((info.pubkey, vec![info.pubkey], Some(info.pubkey)));
+        return Ok((root_hash_32, vec![root_hash_32], Some(root_hash_32)));
     };
     db::ensure_head_verifier_registered();
+    for (h, edn) in db::collect_static_preimages_from_keyring(auth_edn, signer_edn) {
+        let _ = store.put_lock_script(&h, &edn);
+    }
     let probe = b"subverse-revoke-auth-probe";
     let sig_payload = db::run_script_signer(auth_edn, signer_edn, probe).map_err(db::store_err)?;
     let verifier = graph_store::default_head_verifier()
         .ok_or_else(|| p2p_err("no script HeadVerifier registered"))?;
     let verified = verifier
-        .verify_script_head_with_preimages(&info.pubkey, probe, &sig_payload, &|h| {
+        .verify_script_head_with_preimages(&root_hash_32, probe, &sig_payload, &|h| {
             store.get_lock_script(h).ok().flatten()
         })
         .map_err(db::store_err)?;
-    Ok((info.pubkey, verified.trace, verified.signer_hash))
+    Ok((root_hash_32, verified.trace, verified.signer_hash))
 }
 
 fn ensure_subverse_identity_node(
@@ -2114,20 +2256,22 @@ pub fn root_create(
                 preimages.push((top_hash, top_edn.clone()));
                 (top_edn, top_hash, top_signer)
             }
-        } else if let (Some(pub_v), Some(sec_v)) = (a.get(&fit!("public")), a.get(&fit!("secret")))
-        {
-            // Raw cold Ed25519 keypair: build inner `p2pk` R and top-level `T = hash(R) delegated-by`!
-            let pub_assoc: Item = assoc::Association::derive_iter([
-                (fit!("public"), pub_v.clone()),
-                (fit!("type"), fit!("elliptic-curve-key")),
-            ])
-            .fit();
-            let full_key: Item = assoc::Association::derive_iter([
-                (fit!("public"), pub_v),
-                (fit!("secret"), sec_v),
-                (fit!("type"), fit!("elliptic-curve-key")),
-            ])
-            .fit();
+        } else if a.get(&fit!("public")).is_some() && a.get(&fit!("secret")).is_some() {
+            // Raw cold SLH-DSA / ML-DSA keypair: build inner `p2pk` R and top-level `T = hash(R) delegated-by`!
+            let mut pub_pairs = Vec::new();
+            let mut full_pairs = Vec::new();
+            for (k, v) in a.clone().into_iter() {
+                full_pairs.push((k.clone(), v.clone()));
+                if k != fit!("secret") {
+                    pub_pairs.push((k, v));
+                }
+            }
+            if !pub_pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                pub_pairs.push((fit!("type"), fit!("signing-key")));
+                full_pairs.push((fit!("type"), fit!("signing-key")));
+            }
+            let pub_assoc: Item = assoc::Association::derive_iter(pub_pairs).fit();
+            let full_key: Item = assoc::Association::derive_iter(full_pairs).fit();
             let inner_str = format!("[{} ⚓ verify]", pub_assoc.emit());
             let inner_parsed = crate::serialize::parse(inner_str)?;
             let inner_item = inner_parsed
@@ -2148,7 +2292,7 @@ pub fn root_create(
             (top_edn, top_hash, top_signer)
         } else {
             return Err(p2p_err(
-                "root-create requires an auth bundle [[lock ...] [signer ...]] or Ed25519 keypair",
+                "root-create requires an auth bundle [[lock ...] [signer ...]] or signing keypair",
             ));
         };
 
@@ -2221,6 +2365,8 @@ pub fn root_create(
             batch_size: 1,
             skip_unchanged: false,
             unsealed_count: AtomicUsize::new(0),
+            last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+            flush_scheduled: AtomicBool::new(false),
         })))
     }))
 }
@@ -2260,10 +2406,15 @@ pub fn root_assign(
             if cref.is_dh {
                 let dh_id = format!("dh_{child_b64}");
                 let eff_label = if cref.label.is_empty() {
-                    "dh-x25519".to_string()
+                    "kem-ml-kem-1024-p384".to_string()
                 } else {
                     cref.label
                 };
+                let full_pk_b64 = cref
+                    .pubkey
+                    .as_ref()
+                    .map(|b| graph_store::encode_b64(b))
+                    .unwrap_or_else(|| child_b64.clone());
                 store
                     .append_node_upsert(
                         &s.stream_id,
@@ -2271,8 +2422,9 @@ pub fn root_assign(
                         "DiffieHellmanKey",
                         &eff_label,
                         &serde_json::json!({
-                            "pubkey": child_b64,
-                            "algorithm": "x25519",
+                            "pubkey": full_pk_b64,
+                            "key_hash": child_b64,
+                            "algorithm": "ml-kem-1024-p384",
                             "label": eff_label,
                             "status": "active",
                         }),

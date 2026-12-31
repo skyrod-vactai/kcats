@@ -1242,8 +1242,8 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
         let store_a = Arc::new(Mutex::new(GraphStore::open(&db_a_path).unwrap()));
         let store_b = Arc::new(Mutex::new(GraphStore::open(&db_b_path).unwrap()));
 
-        let kp = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let pk_bytes = kp.verifying_key().to_bytes();
+        let kp = generate_signing_key();
+        let pk_bytes = kp.verifying_key().to_vec();
         let sid = "snippet_stream_misregistered_as_root".to_string();
 
         {
@@ -2900,6 +2900,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                                         subscribed: true,
                                         peers: Vec::new(),
                                         is_source: false,
+                                        preimages: Vec::new(),
                                     })
                                     .collect();
                                 let _ = stalled_swarm
@@ -2914,6 +2915,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                                         stream_id,
                                         chunks: vec![chunk0.clone()],
                                         historical_heads: Vec::new(),
+                                        preimages: Vec::new(),
                                     },
                                 );
                             }
@@ -2952,6 +2954,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                 consistency_proof: Some(cproof_1_to_2),
                 peers_sample: Vec::new(),
                 is_source: false,
+                preimages: Vec::new(),
             },
         );
 
@@ -3021,6 +3024,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                 consistency_proof: Some(cproof_2_to_3),
                 peers_sample: Vec::new(),
                 is_source: false,
+                preimages: Vec::new(),
             },
         );
 
@@ -3040,6 +3044,7 @@ fn single_float_peer_score_decay_bad_auth_penalty_probation_and_400ms_hedged_fai
                                 stream_id,
                                 chunks: vec![corrupt_chunk1.clone()],
                                 historical_heads: Vec::new(),
+                                preimages: Vec::new(),
                             },
                         );
                         break;

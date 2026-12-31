@@ -80,7 +80,7 @@ the location where you installed the kcats binary.
   name = "kcats"
   version = "1.0.0"
   edition = "2021"
-  rust-version = "1.80.1"
+  rust-version = "1.87"
 
   # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -109,13 +109,15 @@ the location where you installed the kcats binary.
   dynfmt = { version = "0", features = ["curly"] }
 
   # crypto stuff
-  ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std", "rand_core", "fast"] }
-  x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "reusable_secrets", "getrandom"] }
+  slh-dsa = "0.2.0"
+  libcrux-ml-dsa = "=0.0.13"
+  libcrux-ml-kem = "=0.0.13"
+  p384 = { version = "0.14", default-features = false, features = ["ecdh", "arithmetic", "std"] }
   chacha20poly1305 = "0.10"
   hkdf = "0.12"
   sha2 = { version = "0.10", features = ["std"] }
-  base64ct = "=1.6.0"
-  zeroize = "=1.8.1"
+  base64ct = { version = "1.6", features = ["alloc"] }
+  zeroize = { version = "1.8", features = ["derive"] }
   rand_core.workspace = true
   rand.workspace = true
 
@@ -153,7 +155,6 @@ the location where you installed the kcats binary.
   time = "0.3"
   deranged = "0.3"
   indexmap = "2.2"
-  zeroize_derive = "=1.4.2"
   tokio = { version = "1", features = ["full"] }
   tokio-util = "0.7"
   multihash = "=0.19.4"
@@ -6524,15 +6525,384 @@ words for them (hashing, encryption, signing)
 
   use chacha20poly1305::aead::{Aead, KeyInit, Payload};
   use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-  use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
   use hkdf::Hkdf;
   use rand_core::{OsRng, RngCore};
   use sha2::{Digest, Sha256};
   use std::sync::Arc;
-  use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+
+  const SLH_DSA_192S_PK_LEN: usize = 48;
 
   fn crypto_err(msg: &str) -> Error {
       Error::create(list!("crypto"), msg, Option::<Item>::None)
+  }
+
+  #[cfg(feature = "database")]
+  mod pq_backend {
+      pub use graph_store::crypto::{
+          kem_decapsulate, kem_encapsulate, kem_keypair_from_seed, ml_dsa_sign, ml_dsa_verify,
+          open_with_kem_seed, seal_for_kem_pubkey, signing_keypair_from_seed,
+          slh_dsa_keypair_from_seed, slh_dsa_sign, slh_dsa_verify,
+      };
+  }
+
+  #[cfg(not(feature = "database"))]
+  mod pq_backend {
+      use super::*;
+      use libcrux_ml_dsa::ml_dsa_65::{self, MLDSA65Signature, MLDSA65VerificationKey};
+      use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
+      use p384::elliptic_curve::sec1::ToSec1Point;
+      use slh_dsa::signature::Keypair;
+      use slh_dsa::{
+          Sha2_192s, Signature as SlhSignature, SigningKey as SlhSigningKey,
+          VerifyingKey as SlhVerifyingKey,
+      };
+      use zeroize::{Zeroize, Zeroizing};
+
+      const ML_DSA_65_PK_LEN: usize = 1952;
+      const ML_DSA_65_SK_LEN: usize = 4032;
+      const ML_DSA_65_SIG_LEN: usize = 3309;
+      const ML_DSA_CONTEXT: &[u8] = b"subverse-ml-dsa-65-v1";
+      const SLH_DSA_192S_SIG_LEN: usize = 16224;
+      const SLH_DSA_CONTEXT: &[u8] = b"subverse-slh-dsa-192s-v1";
+      const ML_KEM_1024_PK_LEN: usize = 1568;
+      const ML_KEM_1024_CT_LEN: usize = 1568;
+      const P384_PK_COMPRESSED_LEN: usize = 49;
+      const HYBRID_KEM_PK_LEN: usize = ML_KEM_1024_PK_LEN + P384_PK_COMPRESSED_LEN;
+      const HYBRID_KEM_CT_LEN: usize = ML_KEM_1024_CT_LEN + P384_PK_COMPRESSED_LEN;
+
+      fn run_on_large_stack<F, R>(f: F) -> R
+      where
+          F: FnOnce() -> R + Send + 'static,
+          R: Send + 'static,
+      {
+          std::thread::Builder::new()
+              .name("kcats-pq-stack".into())
+              .stack_size(8 * 1024 * 1024)
+              .spawn(f)
+              .expect("spawn 8 MiB PQ stack thread")
+              .join()
+              .expect("join 8 MiB PQ stack thread")
+      }
+
+      fn normalize_seed_32(seed: &[u8]) -> [u8; 32] {
+          if let Ok(arr) = <[u8; 32]>::try_from(seed) {
+              arr
+          } else {
+              Sha256::digest(seed).into()
+          }
+      }
+
+      fn hkdf_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+          let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
+          let mut out = [0u8; 32];
+          hk.expand(info, &mut out).expect("32-byte HKDF");
+          out
+      }
+
+      pub fn signing_keypair_from_seed(seed: &[u8]) -> ([u8; 32], Vec<u8>) {
+          let s32 = normalize_seed_32(seed);
+          let pk = run_on_large_stack(move || {
+              let mut kp = ml_dsa_65::generate_key_pair(s32);
+              let out = kp.verification_key.as_slice().to_vec();
+              kp.signing_key.as_mut_slice().zeroize();
+              out
+          });
+          (s32, pk)
+      }
+
+      pub fn ml_dsa_sign(seed: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>, String> {
+          let s32 = *seed;
+          let msg_vec = msg.to_vec();
+          let mut rnd = [0u8; 32];
+          OsRng.fill_bytes(&mut rnd);
+          run_on_large_stack(move || {
+              let mut kp = ml_dsa_65::generate_key_pair(s32);
+              let mut sk_bytes = Zeroizing::new([0u8; ML_DSA_65_SK_LEN]);
+              sk_bytes.copy_from_slice(kp.signing_key.as_slice());
+              kp.signing_key.as_mut_slice().zeroize();
+              let sk = libcrux_ml_dsa::MLDSASigningKey::new(*sk_bytes);
+              let sig = ml_dsa_65::sign(&sk, &msg_vec, ML_DSA_CONTEXT, rnd)
+                  .map_err(|_| "ML-DSA-65 sign failed".to_string())?;
+              rnd.zeroize();
+              Ok(sig.as_slice().to_vec())
+          })
+      }
+
+      pub fn ml_dsa_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), String> {
+          let pk_arr: [u8; ML_DSA_65_PK_LEN] = pubkey
+              .try_into()
+              .map_err(|_| "invalid ML-DSA-65 pubkey len".to_string())?;
+          let sig_arr: [u8; ML_DSA_65_SIG_LEN] = sig
+              .try_into()
+              .map_err(|_| "invalid ML-DSA-65 sig len".to_string())?;
+          let msg_vec = msg.to_vec();
+          run_on_large_stack(move || {
+              let vk = MLDSA65VerificationKey::new(pk_arr);
+              let s = MLDSA65Signature::new(sig_arr);
+              ml_dsa_65::verify(&vk, &msg_vec, ML_DSA_CONTEXT, &s)
+                  .map_err(|_| "ML-DSA-65 verify failed".to_string())
+          })
+      }
+
+      pub fn slh_dsa_keypair_from_seed(seed: &[u8]) -> ([u8; 32], Vec<u8>) {
+          let s32 = normalize_seed_32(seed);
+          let pk = run_on_large_stack(move || {
+              let hk = Hkdf::<Sha256>::new(Some(b"subverse-slh-dsa-192s-seed-v1"), &s32);
+              let mut raw = Zeroizing::new([0u8; 72]);
+              hk.expand(b"keygen-72", &mut *raw).expect("72B HKDF");
+              let sk = SlhSigningKey::<Sha2_192s>::slh_keygen_internal(
+                  &raw[0..24],
+                  &raw[24..48],
+                  &raw[48..72],
+              );
+              sk.verifying_key().to_bytes().to_vec()
+          });
+          (s32, pk)
+      }
+
+      pub fn slh_dsa_sign(seed: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>, String> {
+          let s32 = *seed;
+          let msg_vec = msg.to_vec();
+          run_on_large_stack(move || {
+              let hk = Hkdf::<Sha256>::new(Some(b"subverse-slh-dsa-192s-seed-v1"), &s32);
+              let mut raw = Zeroizing::new([0u8; 72]);
+              hk.expand(b"keygen-72", &mut *raw).expect("72B HKDF");
+              let sk = SlhSigningKey::<Sha2_192s>::slh_keygen_internal(
+                  &raw[0..24],
+                  &raw[24..48],
+                  &raw[48..72],
+              );
+              let sig = sk
+                  .try_sign_with_context(&msg_vec, SLH_DSA_CONTEXT, None)
+                  .map_err(|e| e.to_string())?;
+              Ok(sig.to_bytes().to_vec())
+          })
+      }
+
+      pub fn slh_dsa_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), String> {
+          if pubkey.len() != SLH_DSA_192S_PK_LEN || sig.len() != SLH_DSA_192S_SIG_LEN {
+              return Err("invalid SLH-DSA size".into());
+          }
+          let pk_vec = pubkey.to_vec();
+          let sig_vec = sig.to_vec();
+          let msg_vec = msg.to_vec();
+          run_on_large_stack(move || {
+              let vk = SlhVerifyingKey::<Sha2_192s>::try_from(pk_vec.as_slice())
+                  .map_err(|e| e.to_string())?;
+              let parsed = SlhSignature::<Sha2_192s>::try_from(sig_vec.as_slice())
+                  .map_err(|e| e.to_string())?;
+              vk.try_verify_with_context(&msg_vec, SLH_DSA_CONTEXT, &parsed)
+                  .map_err(|e| e.to_string())
+          })
+      }
+
+      fn derive_kem_parts(
+          seed_32: &[u8; 32],
+      ) -> (
+          libcrux_ml_kem::mlkem1024::MlKem1024KeyPair,
+          p384::SecretKey,
+          [u8; P384_PK_COMPRESSED_LEN],
+      ) {
+          let s = *seed_32;
+          run_on_large_stack(move || {
+              let hk = Hkdf::<Sha256>::new(Some(b"subverse-hybrid-kem-seed-v1"), &s);
+              let mut mlkem_seed = Zeroizing::new([0u8; 64]);
+              hk.expand(b"ml-kem-1024-keygen-64", &mut *mlkem_seed)
+                  .expect("64B HKDF");
+              let kp = mlkem1024::generate_key_pair(*mlkem_seed);
+              let mut ctr: u32 = 0;
+              let p384_sk = loop {
+                  let mut info = [0u8; 16];
+                  info[..12].copy_from_slice(b"p384-keygen:");
+                  info[12..16].copy_from_slice(&ctr.to_be_bytes());
+                  let mut cand = Zeroizing::new([0u8; 48]);
+                  hk.expand(&info, &mut *cand).expect("48B HKDF");
+                  if let Ok(sk) = p384::SecretKey::from_slice(&*cand) {
+                      break sk;
+                  }
+                  ctr += 1;
+              };
+              let enc = p384_sk.public_key().to_sec1_point(true);
+              let mut p384_pk = [0u8; P384_PK_COMPRESSED_LEN];
+              p384_pk.copy_from_slice(enc.as_bytes());
+              (kp, p384_sk, p384_pk)
+          })
+      }
+
+      fn combine_ss(
+          mlkem_ss: &[u8; 32],
+          p384_ss: &[u8],
+          mlkem_ct: &[u8; ML_KEM_1024_CT_LEN],
+          ephem_pk: &[u8; P384_PK_COMPRESSED_LEN],
+          recip_pk: &[u8; HYBRID_KEM_PK_LEN],
+          ctx: &[u8],
+      ) -> [u8; 32] {
+          let mut ikm = Zeroizing::new([0u8; 80]);
+          ikm[..32].copy_from_slice(mlkem_ss);
+          ikm[32..80].copy_from_slice(&p384_ss[..48]);
+          let mut th = Sha256::new();
+          th.update(b"subverse-hybrid-kem-transcript-v1\0");
+          th.update(mlkem_ct);
+          th.update(ephem_pk);
+          th.update(recip_pk);
+          th.update(&(ctx.len() as u32).to_be_bytes());
+          th.update(ctx);
+          let td: [u8; 32] = th.finalize().into();
+          hkdf_32(&*ikm, b"subverse-hybrid-kem-v1", &td)
+      }
+
+      pub fn kem_keypair_from_seed(seed: &[u8]) -> ([u8; 32], Vec<u8>) {
+          let s32 = normalize_seed_32(seed);
+          let (kp, _, p384_pk) = derive_kem_parts(&s32);
+          let mut pk = Vec::with_capacity(HYBRID_KEM_PK_LEN);
+          pk.extend_from_slice(kp.pk());
+          pk.extend_from_slice(&p384_pk);
+          (s32, pk)
+      }
+
+      pub fn kem_encapsulate(recip_pk: &[u8], ctx: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
+          let recip_arr: [u8; HYBRID_KEM_PK_LEN] = recip_pk
+              .try_into()
+              .map_err(|_| "invalid Hybrid KEM pubkey len".to_string())?;
+          let p384_slice = &recip_arr[ML_KEM_1024_PK_LEN..];
+          if p384_slice[0] != 0x02 && p384_slice[0] != 0x03 {
+              return Err("P-384 pubkey must be compressed".into());
+          }
+          let recip_p384 =
+              p384::PublicKey::from_sec1_bytes(p384_slice).map_err(|e| e.to_string())?;
+          let mut mlkem_rand = [0u8; 32];
+          OsRng.fill_bytes(&mut mlkem_rand);
+          let mut ephem_seed = Zeroizing::new([0u8; 32]);
+          OsRng.fill_bytes(&mut *ephem_seed);
+          let ctx_vec = ctx.to_vec();
+          let recip_box = Box::new(recip_arr);
+          run_on_large_stack(move || {
+              let mut mpk_bytes = [0u8; ML_KEM_1024_PK_LEN];
+              mpk_bytes.copy_from_slice(&recip_box[..ML_KEM_1024_PK_LEN]);
+              let mpk = MlKem1024PublicKey::from(mpk_bytes);
+              if !mlkem1024::validate_public_key(&mpk) {
+                  mlkem_rand.zeroize();
+                  return Err("invalid ML-KEM-1024 pubkey".into());
+              }
+              let (mct, mut mss) = mlkem1024::encapsulate(&mpk, mlkem_rand);
+              mlkem_rand.zeroize();
+              let hk = Hkdf::<Sha256>::new(Some(b"subverse-hybrid-kem-ephem-v1"), &*ephem_seed);
+              let mut ctr: u32 = 0;
+              let ephem_sk = loop {
+                  let mut info = [0u8; 16];
+                  info[..12].copy_from_slice(b"p384-ephem::");
+                  info[12..16].copy_from_slice(&ctr.to_be_bytes());
+                  let mut cand = Zeroizing::new([0u8; 48]);
+                  hk.expand(&info, &mut *cand).expect("48B HKDF");
+                  if let Ok(sk) = p384::SecretKey::from_slice(&*cand) {
+                      break sk;
+                  }
+                  ctr += 1;
+              };
+              let ephem_enc = ephem_sk.public_key().to_sec1_point(true);
+              let mut ephem_pk = [0u8; P384_PK_COMPRESSED_LEN];
+              ephem_pk.copy_from_slice(ephem_enc.as_bytes());
+              let p384_ss =
+                  p384::ecdh::diffie_hellman(ephem_sk.to_nonzero_scalar(), recip_p384.as_affine());
+              let ss = combine_ss(
+                  &mss,
+                  p384_ss.raw_secret_bytes().as_slice(),
+                  mct.as_slice(),
+                  &ephem_pk,
+                  &recip_box,
+                  &ctx_vec,
+              );
+              mss.zeroize();
+              let mut ct = Vec::with_capacity(HYBRID_KEM_CT_LEN);
+              ct.extend_from_slice(mct.as_slice());
+              ct.extend_from_slice(&ephem_pk);
+              Ok((ct, ss))
+          })
+      }
+
+      pub fn kem_decapsulate(
+          seed_32: &[u8; 32],
+          ct: &[u8],
+          ctx: &[u8],
+      ) -> Result<[u8; 32], String> {
+          if ct.len() != HYBRID_KEM_CT_LEN {
+              return Err("invalid Hybrid KEM ciphertext len".into());
+          }
+          let mut ct_box = Box::new([0u8; HYBRID_KEM_CT_LEN]);
+          ct_box.copy_from_slice(ct);
+          let ephem_slice = &ct_box[ML_KEM_1024_CT_LEN..];
+          if ephem_slice[0] != 0x02 && ephem_slice[0] != 0x03 {
+              return Err("ephemeral P-384 pubkey must be compressed".into());
+          }
+          let ephem_p384 =
+              p384::PublicKey::from_sec1_bytes(ephem_slice).map_err(|e| e.to_string())?;
+          let s = *seed_32;
+          let ctx_vec = ctx.to_vec();
+          run_on_large_stack(move || {
+              let (kp, p384_sk, p384_pk) = derive_kem_parts(&s);
+              let mut recip_pk = Box::new([0u8; HYBRID_KEM_PK_LEN]);
+              recip_pk[..ML_KEM_1024_PK_LEN].copy_from_slice(kp.pk());
+              recip_pk[ML_KEM_1024_PK_LEN..].copy_from_slice(&p384_pk);
+              let mut mct_bytes = [0u8; ML_KEM_1024_CT_LEN];
+              mct_bytes.copy_from_slice(&ct_box[..ML_KEM_1024_CT_LEN]);
+              let mct = MlKem1024Ciphertext::from(mct_bytes);
+              let mut mss = mlkem1024::decapsulate(kp.private_key(), &mct);
+              let mut ephem_pk = [0u8; P384_PK_COMPRESSED_LEN];
+              ephem_pk.copy_from_slice(&ct_box[ML_KEM_1024_CT_LEN..]);
+              let p384_ss =
+                  p384::ecdh::diffie_hellman(p384_sk.to_nonzero_scalar(), ephem_p384.as_affine());
+              let ss = combine_ss(
+                  &mss,
+                  p384_ss.raw_secret_bytes().as_slice(),
+                  mct.as_slice(),
+                  &ephem_pk,
+                  &recip_pk,
+                  &ctx_vec,
+              );
+              mss.zeroize();
+              Ok(ss)
+          })
+      }
+
+      pub fn seal_for_kem_pubkey(
+          recip_pk: &[u8],
+          ctx: &[u8],
+          pt: &[u8],
+      ) -> Result<Vec<u8>, String> {
+          let (ct, mut ss) = kem_encapsulate(recip_pk, ctx)?;
+          let aead_key = hkdf_32(&ss, b"subverse-hybrid-kem-box-v1", ctx);
+          ss.zeroize();
+          let cipher = ChaCha20Poly1305::new(Key::from_slice(&aead_key));
+          let mut nonce = [0u8; 12];
+          OsRng.fill_bytes(&mut nonce);
+          let body = cipher
+              .encrypt(Nonce::from_slice(&nonce), Payload { msg: pt, aad: ctx })
+              .map_err(|e| e.to_string())?;
+          let mut out = Vec::with_capacity(ct.len() + 12 + body.len());
+          out.extend_from_slice(&ct);
+          out.extend_from_slice(&nonce);
+          out.extend_from_slice(&body);
+          Ok(out)
+      }
+
+      pub fn open_with_kem_seed(
+          seed_32: &[u8; 32],
+          ctx: &[u8],
+          sealed: &[u8],
+      ) -> Result<Vec<u8>, String> {
+          if sealed.len() < HYBRID_KEM_CT_LEN + 12 + 16 {
+              return Err("truncated KEM sealed box".into());
+          }
+          let (ct, rest) = sealed.split_at(HYBRID_KEM_CT_LEN);
+          let (nonce, body) = rest.split_at(12);
+          let mut ss = kem_decapsulate(seed_32, ct, ctx)?;
+          let aead_key = hkdf_32(&ss, b"subverse-hybrid-kem-box-v1", ctx);
+          ss.zeroize();
+          let cipher = ChaCha20Poly1305::new(Key::from_slice(&aead_key));
+          cipher
+              .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad: ctx })
+              .map_err(|e| e.to_string())
+      }
   }
 
   pub fn hash(i: Item) -> ItemResult {
@@ -6540,77 +6910,117 @@ words for them (hashing, encryption, signing)
       Ok(Sha256::digest(&b).to_vec().fit())
   }
 
+  /// `key`: `( seed_bytes -- signing_key_assoc )`
+  /// Deterministically derives an `ML-DSA-65` keypair (`32`-byte `[secret]` seed, `1952`-byte `[public]` key).
   pub fn key(seed: Item) -> ItemResult {
       let sbs: Bytes = seed.try_fit().map_err(Error::derive)?;
-      let secret_bytes: [u8; 32] = Sha256::digest(&sbs).into();
-      let signing_key = SigningKey::from_bytes(&secret_bytes);
-      let verifying_key = signing_key.verifying_key();
+      let (seed_32, pubkey) = pq_backend::signing_keypair_from_seed(&sbs);
 
       Ok(Arc::new(
           [
-              (fit!("type"), fit!("elliptic-curve-key")),
-              (fit!("secret"), signing_key.to_bytes().to_vec().fit()),
-              (fit!("public"), verifying_key.to_bytes().to_vec().fit()),
+              (fit!("type"), fit!("signing-key")),
+              (fit!("algorithm"), "ml-dsa-65".to_string().fit()),
+              (fit!("secret"), seed_32.to_vec().fit()),
+              (fit!("public"), pubkey.fit()),
           ]
           .rewrap::<assoc::AssociationContent, assoc::Entry>(),
       )
       .fit())
   }
 
-  impl TryDerive<Item> for SigningKey {
-      fn try_derive(i: Item) -> Result<Self, Error> {
-          let a = assoc::Associative::try_derive(i)?;
-          if a.get(&fit!("type")) == Some(fit!("elliptic-curve-key")) {
-              let raw = Bytes::try_derive(
-                  a.get(&fit!("secret"))
-                      .ok_or_else(|| Error::expected(fit!("secret"), a))?,
-              )?;
-              let arr: [u8; 32] = raw
-                  .try_into()
-                  .map_err(|_| Error::expected(fit!("secret-key"), Item::default()))?;
-              Ok(SigningKey::from_bytes(&arr))
-          } else {
-              Err(Error::expected(fit!("elliptic-curve-key"), a))
-          }
-      }
+  /// `root-key`: `( seed_bytes -- slh_dsa_key_assoc )`
+  /// Deterministically derives a pure-SHA-256 `SLH-DSA-SHA2-192s` cold root keypair
+  /// (`32`-byte `[secret]` seed, `48`-byte `[public]` key).
+  pub fn root_key(seed: Item) -> ItemResult {
+      let sbs: Bytes = seed.try_fit().map_err(Error::derive)?;
+      let (seed_32, pubkey) = pq_backend::slh_dsa_keypair_from_seed(&sbs);
+
+      Ok(Arc::new(
+          [
+              (fit!("type"), fit!("slh-dsa-key")),
+              (fit!("algorithm"), "slh-dsa-sha2-192s".to_string().fit()),
+              (fit!("secret"), seed_32.to_vec().fit()),
+              (fit!("public"), pubkey.fit()),
+          ]
+          .rewrap::<assoc::AssociationContent, assoc::Entry>(),
+      )
+      .fit())
   }
 
-  impl TryDerive<Item> for VerifyingKey {
-      fn try_derive(i: Item) -> Result<Self, Error> {
-          let a = assoc::Associative::try_derive(i)?;
-          if a.get(&fit!("type")) == Some(fit!("elliptic-curve-key")) {
-              let raw = Bytes::try_derive(
-                  a.get(&fit!("public"))
-                      .ok_or_else(|| Error::expected(fit!("public"), Item::default()))?,
-              )?;
-              let arr: [u8; 32] = raw
-                  .try_into()
-                  .map_err(|_| Error::expected(fit!("valid-public-key"), Item::default()))?;
-              VerifyingKey::from_bytes(&arr)
-                  .map_err(|_| Error::expected(fit!("valid-public-key"), Item::default()))
-          } else {
-              Err(Error::expected(fit!("public-key"), Item::derive(a)))
+  fn is_slh_dsa_assoc(a: &assoc::Associative, pub_len_opt: Option<usize>) -> bool {
+      if let Some(alg) = a.get(&fit!("algorithm")) {
+          if let Ok(s) = String::try_derive(alg) {
+              if s.starts_with("slh-dsa") {
+                  return true;
+              }
+              if s.starts_with("ml-dsa") {
+                  return false;
+              }
           }
       }
+      if a.get(&fit!("type")) == Some(fit!("slh-dsa-key")) {
+          return true;
+      }
+      pub_len_opt == Some(SLH_DSA_192S_PK_LEN)
+  }
+
+  fn is_signing_type_tag(a: &assoc::Associative) -> bool {
+      matches!(
+          a.get(&fit!("type")),
+          Some(v)
+              if v == fit!("signing-key")
+                  || v == fit!("slh-dsa-key")
+                  || v == fit!("elliptic-curve-key")
+      )
   }
 
   pub fn sign(k: Item, m: Item) -> ItemResult {
-      let sk: SigningKey = k.try_fit().map_err(Error::derive)?;
+      let a = assoc::Associative::try_derive(k)?;
+      if !is_signing_type_tag(&a) {
+          return Err(Error::expected(fit!("signing-key"), a));
+      }
+      let raw_sec = Bytes::try_derive(
+          a.get(&fit!("secret"))
+              .ok_or_else(|| Error::expected(fit!("secret"), a.clone()))?,
+      )?;
+      let seed_32: [u8; 32] = raw_sec
+          .try_into()
+          .map_err(|_| Error::expected(fit!("secret-key"), Item::default()))?;
+      let pub_len = a
+          .get(&fit!("public"))
+          .and_then(|v| Bytes::try_derive(v).ok())
+          .map(|b| b.len());
       let message: Bytes = m.try_fit().map_err(Error::derive)?;
-      let signature: Signature = sk.sign(&message);
-      Ok(signature.to_bytes().to_vec().fit())
+
+      let sig_bytes = if is_slh_dsa_assoc(&a, pub_len) {
+          pq_backend::slh_dsa_sign(&seed_32, &message)
+              .map_err(|e| crypto_err(&format!("slh-dsa sign failed: {e}")))?
+      } else {
+          pq_backend::ml_dsa_sign(&seed_32, &message)
+              .map_err(|e| crypto_err(&format!("ml-dsa sign failed: {e}")))?
+      };
+      Ok(sig_bytes.fit())
   }
 
   pub fn verify(k: Item, m: Item, s: Item) -> ItemResult {
       let mret = m.clone();
-      let pk: VerifyingKey = k.try_fit().map_err(Error::derive)?;
+      let a = assoc::Associative::try_derive(k)?;
+      if !is_signing_type_tag(&a) {
+          return Err(Error::expected(fit!("public-key"), Item::derive(a)));
+      }
+      let pub_bytes = Bytes::try_derive(
+          a.get(&fit!("public"))
+              .ok_or_else(|| Error::expected(fit!("public"), Item::default()))?,
+      )?;
       let mbs: Bytes = m.try_fit().map_err(Error::derive)?;
       let sbs: Bytes = s.try_fit().map_err(Error::derive)?;
-      let sig_arr: [u8; 64] = sbs
-          .try_into()
-          .map_err(|_| Error::expected(fit!("signature"), None::<Item>))?;
-      let sig = Signature::from_bytes(&sig_arr);
-      Ok(pk.verify(&mbs, &sig).map(|_| mret).unwrap_or_default())
+
+      let verified = if is_slh_dsa_assoc(&a, Some(pub_bytes.len())) {
+          pq_backend::slh_dsa_verify(&pub_bytes, &mbs, &sbs).is_ok()
+      } else {
+          pq_backend::ml_dsa_verify(&pub_bytes, &mbs, &sbs).is_ok()
+      };
+      Ok(if verified { mret } else { Item::default() })
   }
 
   fn random_bytes(n: usize) -> Vec<u8> {
@@ -6640,54 +7050,89 @@ words for them (hashing, encryption, signing)
       }
   }
 
-  fn extract_32_bytes(item: Item, assoc_field: &str) -> Result<[u8; 32], Error> {
-      let raw: Bytes = match item {
-          Item::Bytes(b) => *b,
+  fn extract_var_bytes(item: Item, assoc_field: &str) -> Result<Vec<u8>, Error> {
+      match item {
+          Item::Bytes(b) => Ok(*b),
           other => {
               if let Ok(a) = assoc::Associative::try_derive(other.clone()) {
                   let k = assoc::KeyItem::try_derive(assoc_field)?;
                   let field_val = a
                       .get(&k)
                       .ok_or_else(|| Error::expected(fit!("bytes"), a))?;
-                  Bytes::try_derive(field_val)?
+                  Bytes::try_derive(field_val)
               } else {
-                  Bytes::try_derive(other)?
+                  Bytes::try_derive(other)
               }
           }
-      };
+      }
+  }
+
+  fn extract_32_bytes(item: Item, assoc_field: &str) -> Result<[u8; 32], Error> {
+      let raw = extract_var_bytes(item, assoc_field)?;
       raw.try_into()
           .map_err(|_| crypto_err("expected exactly 32-byte key"))
   }
 
-  /// `dh-key`: `( seed_bytes -- dh_keypair_assoc )`
-  /// Deterministically derives an X25519 keypair from `seed` (use `32 random dh-key` for random keys).
-  pub fn dh_key(seed: Item) -> ItemResult {
+  /// `kem-key`: `( seed_bytes -- kem_keypair_assoc )`
+  /// Deterministically derives a Hybrid `ML-KEM-1024 + P-384` keypair from `seed`
+  /// (`32`-byte `[secret]` seed, `1617`-byte `[public]` key; use `32 random kem-key` for random keys).
+  pub fn kem_key(seed: Item) -> ItemResult {
       let seed_bytes: Bytes = seed.try_fit().map_err(Error::derive)?;
-      let hk = Hkdf::<Sha256>::new(Some(b"subverse-x25519-seed-v1"), &seed_bytes);
-      let mut raw = [0u8; 32];
-      hk.expand(b"keypair", &mut raw)
-          .expect("32-byte HKDF output is valid");
-      let secret = X25519Secret::from(raw);
-      let public = X25519PublicKey::from(&secret);
+      let (seed_32, pubkey) = pq_backend::kem_keypair_from_seed(&seed_bytes);
 
       Ok(Arc::new(
           [
-              (fit!("type"), fit!("dh-key")),
-              (fit!("secret"), secret.to_bytes().to_vec().fit()),
-              (fit!("public"), public.to_bytes().to_vec().fit()),
+              (fit!("type"), fit!("kem-key")),
+              (fit!("algorithm"), "ml-kem-1024-p384".to_string().fit()),
+              (fit!("secret"), seed_32.to_vec().fit()),
+              (fit!("public"), pubkey.fit()),
           ]
           .rewrap::<assoc::AssociationContent, assoc::Entry>(),
       )
       .fit())
   }
 
-  /// `dh-shared`: `( my_dh_assoc_or_secret their_dh_assoc_or_public -- shared_32_bytes )`
-  pub fn dh_shared(my_dh: Item, their_dh: Item) -> ItemResult {
-      let sk_arr = extract_32_bytes(my_dh, "secret")?;
-      let pk_arr = extract_32_bytes(their_dh, "public")?;
-      let sk = X25519Secret::from(sk_arr);
-      let pk = X25519PublicKey::from(pk_arr);
-      Ok(sk.diffie_hellman(&pk).to_bytes().to_vec().fit())
+  /// `kem-encap`: `( recipient_kem_assoc_or_public context_or_empty -- [ciphertext_bytes shared_32_bytes] )`
+  pub fn kem_encap(recip_item: Item, context_item: Item) -> ItemResult {
+      let recip_pk = extract_var_bytes(recip_item, "public")?;
+      let context = opt_bytes_or_str(context_item)?;
+      let (ct, shared_32) = pq_backend::kem_encapsulate(&recip_pk, &context)
+          .map_err(|e| crypto_err(&format!("kem-encap failed: {e}")))?;
+      let ct_item: Item = ct.fit();
+      let ss_item: Item = shared_32.to_vec().fit();
+      Ok(list!(ct_item, ss_item).fit())
+  }
+
+  /// `kem-decap`: `( my_kem_assoc_or_secret ciphertext_bytes context_or_empty -- shared_32_bytes_or_🔳 )`
+  pub fn kem_decap(my_kem_item: Item, ct_item: Item, context_item: Item) -> ItemResult {
+      let seed_32 = extract_32_bytes(my_kem_item, "secret")?;
+      let ct: Bytes = ct_item.try_fit()?;
+      let context = opt_bytes_or_str(context_item)?;
+      match pq_backend::kem_decapsulate(&seed_32, &ct, &context) {
+          Ok(shared_32) => Ok(shared_32.to_vec().fit()),
+          Err(_) => Ok(Item::default()),
+      }
+  }
+
+  /// `kem-seal`: `( recipient_kem_assoc_or_public context_or_empty plaintext_bytes_or_str -- sealed_box_bytes )`
+  pub fn kem_seal(recip_item: Item, context_item: Item, plaintext_item: Item) -> ItemResult {
+      let recip_pk = extract_var_bytes(recip_item, "public")?;
+      let context = opt_bytes_or_str(context_item)?;
+      let plaintext = opt_bytes_or_str(plaintext_item)?;
+      let sealed = pq_backend::seal_for_kem_pubkey(&recip_pk, &context, &plaintext)
+          .map_err(|e| crypto_err(&format!("kem-seal failed: {e}")))?;
+      Ok(sealed.fit())
+  }
+
+  /// `kem-open`: `( my_kem_assoc_or_secret context_or_empty sealed_box_bytes -- plaintext_bytes_or_🔳 )`
+  pub fn kem_open(my_kem_item: Item, context_item: Item, sealed_item: Item) -> ItemResult {
+      let seed_32 = extract_32_bytes(my_kem_item, "secret")?;
+      let context = opt_bytes_or_str(context_item)?;
+      let sealed: Bytes = sealed_item.try_fit()?;
+      match pq_backend::open_with_kem_seed(&seed_32, &context, &sealed) {
+          Ok(pt) => Ok(pt.fit()),
+          Err(_) => Ok(Item::default()),
+      }
   }
 
   /// `hkdf`: `( secret_bytes salt_or_empty info_or_empty -- derived_32_bytes )`
@@ -8693,8 +9138,12 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           ("inspect", Box::leak(Box::new(f_stack1(ok1(inspect))))),
           ("🔗", Box::leak(Box::new(f_stack2(join)))),
           ("key", Box::leak(Box::new(f_stack1(crate::crypto::key)))),
-          ("dh-key", Box::leak(Box::new(f_stack1(crate::crypto::dh_key)))),
-          ("dh-shared", Box::leak(Box::new(f_stack2(crate::crypto::dh_shared)))),
+          ("root-key", Box::leak(Box::new(f_stack1(crate::crypto::root_key)))),
+          ("kem-key", Box::leak(Box::new(f_stack1(crate::crypto::kem_key)))),
+          ("kem-encap", Box::leak(Box::new(f_stack2(crate::crypto::kem_encap)))),
+          ("kem-decap", Box::leak(Box::new(f_stack3(crate::crypto::kem_decap)))),
+          ("kem-seal", Box::leak(Box::new(f_stack3(crate::crypto::kem_seal)))),
+          ("kem-open", Box::leak(Box::new(f_stack3(crate::crypto::kem_open)))),
           ("hkdf", Box::leak(Box::new(f_stack3(crate::crypto::hkdf)))),
           ("aead-seal", Box::leak(Box::new(f_stack4_item(crate::crypto::aead_seal)))),
           ("aead-open", Box::leak(Box::new(f_stack4_item(crate::crypto::aead_open)))),
@@ -13329,10 +13778,9 @@ Implement the =handoff= type
   use crate::{fit, list};
 
   use graph_store::crypto::{
-      derive_stream_capability, set_default_head_verifier, HeadVerifier, StreamHead, StreamKey,
-      VerifiedScriptHead,
+      derive_stream_capability, set_default_head_verifier, HeadVerifier, SigningKey, StreamHead,
+      StreamKey, VerifiedScriptHead,
   };
-  use graph_store::ed25519_dalek as ed25519_dalek_v2_key;
   use graph_store::store::VerifiedChunk;
   use graph_store::{
       encode_b64, expected_chunk_count, execute_cypher as gs_execute_cypher,
@@ -13420,31 +13868,181 @@ Implement the =handoff= type
       }
   }
 
+  const MIN_PREIMAGE_EDN_LEN: usize = 64;
+  const MAX_PREIMAGE_DEPTH: usize = 8;
+  const MAX_PREIMAGE_EXPAND_BYTES: usize = 512 * 1024;
+  const SCRIPT_WORKER_THREADS: usize = 4;
+
+  fn walk_collect_static_preimages(item: &Item, out: &mut HashMap<[u8; 32], String>) {
+      let edn = item.emit();
+      if edn.len() >= MIN_PREIMAGE_EDN_LEN {
+          let h: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+          out.entry(h).or_insert(edn);
+      }
+      match item {
+          Item::List(l) => {
+              for el in l.iter() {
+                  walk_collect_static_preimages(el, out);
+              }
+          }
+          Item::Assoc(a) => {
+              for (_, v) in a.iter() {
+                  walk_collect_static_preimages(v, out);
+              }
+          }
+          _ => {}
+      }
+  }
+
+  pub fn collect_static_preimages_from_keyring(
+      auth_script_edn: &str,
+      signer_prog_edn: &str,
+  ) -> HashMap<[u8; 32], String> {
+      let mut out = HashMap::new();
+      if let Ok(parsed) = serialize::parse(auth_script_edn.to_string()) {
+          for it in parsed.iter() {
+              walk_collect_static_preimages(it, &mut out);
+          }
+      }
+      if let Ok(parsed) = serialize::parse(signer_prog_edn.to_string()) {
+          for it in parsed.iter() {
+              walk_collect_static_preimages(it, &mut out);
+          }
+      }
+      out
+  }
+
+  fn compress_item_with_preimages(
+      item: &Item,
+      static_map: &HashMap<[u8; 32], String>,
+  ) -> Item {
+      if matches!(item, Item::List(_) | Item::Assoc(_)) {
+          let edn = item.emit();
+          if edn.len() >= MIN_PREIMAGE_EDN_LEN {
+              let h: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+              if static_map.contains_key(&h) {
+                  let tag: Item = fit!("$preimage");
+                  let hb: Item = h.to_vec().fit();
+                  return list!(tag, hb).fit();
+              }
+          }
+      }
+      match item {
+          Item::List(l) => {
+              let mapped: coll::List = l
+                  .iter()
+                  .map(|el| compress_item_with_preimages(el, static_map))
+                  .collect();
+              mapped.fit()
+          }
+          _ => item.clone(),
+      }
+  }
+
+  fn extract_preimage_token_hash(item: &Item) -> Option<[u8; 32]> {
+      let Item::List(l) = item else {
+          return None;
+      };
+      if l.len() != 2 || l.front() != Some(&fit!("$preimage")) {
+          return None;
+      }
+      let Some(Item::Bytes(b)) = l.back() else {
+          return None;
+      };
+      b.as_slice().try_into().ok()
+  }
+
+  fn expand_item_preimages(
+      item: &Item,
+      lookup: &dyn Fn(&[u8; 32]) -> Option<String>,
+      depth: usize,
+      budget: &mut usize,
+  ) -> graph_store::Result<Item> {
+      if depth > MAX_PREIMAGE_DEPTH {
+          return Err(StoreError::InvalidSignature(
+              "LockScript preimage nesting depth exceeded".into(),
+          ));
+      }
+      if let Some(h) = extract_preimage_token_hash(item) {
+          let edn = lookup(&h).ok_or_else(|| {
+              StoreError::InvalidSignature(format!(
+                  "missing LockScript preimage for {}",
+                  graph_store::encode_b64(&h)
+              ))
+          })?;
+          let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+          if actual != h {
+              return Err(StoreError::InvalidSignature(
+                  "LockScript preimage SHA-256 mismatch".into(),
+              ));
+          }
+          ,*budget = budget.saturating_add(edn.len());
+          if *budget > MAX_PREIMAGE_EXPAND_BYTES {
+              return Err(StoreError::InvalidSignature(
+                  "LockScript preimage expansion budget exceeded".into(),
+              ));
+          }
+          let parsed = serialize::parse(edn)
+              .map_err(|e| StoreError::InvalidSignature(format!("parse preimage: {e:?}")))?;
+          let inner = parsed.front().ok_or_else(|| {
+              StoreError::InvalidSignature("empty LockScript preimage".into())
+          })?;
+          return expand_item_preimages(inner, lookup, depth + 1, budget);
+      }
+      match item {
+          Item::List(l) => {
+              let mut out = coll::List::new();
+              for el in l.iter() {
+                  out.push_back(expand_item_preimages(el, lookup, depth, budget)?);
+              }
+              Ok(out.fit())
+          }
+          _ => Ok(item.clone()),
+      }
+  }
+
   fn resolve_top_script_edn(
       slot: &Item,
       expected_hash: &[u8; 32],
       lookup: &dyn Fn(&[u8; 32]) -> Option<String>,
   ) -> graph_store::Result<String> {
-      let edn = match slot {
-          Item::Bytes(b) => {
-              let h: [u8; 32] = b.as_slice().try_into().map_err(|_| {
-                  StoreError::InvalidSignature("script hash reference must be 32 bytes".into())
-              })?;
-              if &h != expected_hash {
-                  return Err(StoreError::InvalidSignature(
-                      "script hash reference does not match expected script_hash".into(),
-                  ));
-              }
-              lookup(&h).ok_or_else(|| {
-                  StoreError::InvalidSignature(format!(
-                      "missing LockScript preimage for {}",
-                      graph_store::encode_b64(&h)
-                  ))
-              })?
+      let mut budget = 0usize;
+      let expanded = if let Item::Bytes(b) = slot {
+          let h: [u8; 32] = b.as_slice().try_into().map_err(|_| {
+              StoreError::InvalidSignature("script hash reference must be 32 bytes".into())
+          })?;
+          if &h != expected_hash {
+              return Err(StoreError::InvalidSignature(
+                  "script hash reference does not match expected script_hash".into(),
+              ));
           }
-          Item::String(s) => s.to_string(),
-          other => other.emit(),
+          let edn = lookup(&h).ok_or_else(|| {
+              StoreError::InvalidSignature(format!(
+                  "missing LockScript preimage for {}",
+                  graph_store::encode_b64(&h)
+              ))
+          })?;
+          let parsed = serialize::parse(edn)
+              .map_err(|e| StoreError::InvalidSignature(format!("parse top preimage: {e:?}")))?;
+          let inner = parsed
+              .front()
+              .ok_or_else(|| StoreError::InvalidSignature("empty top preimage".into()))?;
+          expand_item_preimages(inner, lookup, 1, &mut budget)?
+      } else if matches!(slot, Item::String(_)) {
+          let Item::String(s) = slot else {
+              unreachable!()
+          };
+          let actual: [u8; 32] = Sha256::digest(s.as_bytes()).into();
+          if &actual != expected_hash {
+              return Err(StoreError::InvalidSignature(
+                  "top-level script hash mismatch".into(),
+              ));
+          }
+          return Ok(s.to_string());
+      } else {
+          expand_item_preimages(slot, lookup, 0, &mut budget)?
       };
+      let edn = expanded.emit();
       let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
       if &actual != expected_hash {
           return Err(StoreError::InvalidSignature(
@@ -13454,160 +14052,269 @@ Implement the =handoff= type
       Ok(edn)
   }
 
-  static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
-      let (tx, rx) = flume::unbounded::<ScriptJob>();
-      std::thread::Builder::new()
-          .name("kcats-head-verifier".to_string())
-          .stack_size(16 * 1024 * 1024)
-          .spawn(move || {
-              let rt = tokio::runtime::Builder::new_current_thread()
-                  .enable_all()
-                  .build()
-                  .expect("failed to build kcats-head-verifier runtime");
-              let base_env = Environment::default();
-              let auth_prog = serialize::parse("authenticate".to_string())
-                  .expect("authenticate word parses");
-              let del_by_prog = serialize::parse("delegated-by".to_string())
-                  .expect("delegated-by word parses");
-              // Precompute the pure-functional dictionary once so `authenticate` inside `Verify`
-              // hits zero-clone no-op `unassign` and `Dictionary::ensure_resolved()`.
-              let verify_base_env = {
-                  let mut func_env = base_env.clone();
-                  let func_prog = serialize::parse("functional".to_string())
-                      .expect("functional word parses");
-                  func_env.program.extend(func_prog);
-                  let done = rt.block_on(axiom::eval(func_env));
-                  match done.stack.to_list().front().cloned() {
-                      Some(Item::Dictionary(mut func_dict)) => {
-                          func_dict.resolve();
-                          let mut env = base_env.clone();
-                          env.dictionary = *func_dict;
-                          env
+  fn scan_preimage_refs_in_item(
+      item: &Item,
+      store: &GraphStore,
+      seen: &mut HashSet<[u8; 32]>,
+      out: &mut Vec<([u8; 32], String)>,
+      depth: usize,
+  ) {
+      if depth > MAX_PREIMAGE_DEPTH || out.len() >= 24 {
+          return;
+      }
+      if let Some(h) = extract_preimage_token_hash(item) {
+          if seen.insert(h) {
+              if let Ok(Some(edn)) = store.get_lock_script(&h) {
+                  if let Ok(parsed) = serialize::parse(edn.clone()) {
+                      for sub in parsed.iter() {
+                          scan_preimage_refs_in_item(sub, store, seen, out, depth + 1);
                       }
-                      _ => base_env.clone(),
                   }
-              };
+                  out.push((h, edn));
+              }
+          }
+          return;
+      }
+      if let Item::List(l) = item {
+          for el in l.iter() {
+              scan_preimage_refs_in_item(el, store, seen, out, depth);
+          }
+      }
+  }
 
-              while let Ok(job) = rx.recv() {
-                  match job {
-                      ScriptJob::Verify {
-                          script_hash,
-                          signing_bytes,
-                          script_edn,
-                          proof_item,
-                          reply,
-                      } => {
-                          let res = (|| -> graph_store::Result<VerifiedScriptHead> {
-                              // Pass `script_edn` as a raw `String` into `authenticate` and record the
-                              // entry-ordered runtime trace of every recursive `authenticate` call!
-                              let mut env = verify_base_env.clone();
-                              env.push(script_hash.to_vec());
-                              env.push(script_edn);
-                              env.push(proof_item);
-                              env.program.extend(auth_prog.clone());
-
-                              let (done, raw_trace) =
-                                  axiom::with_bounded_eval_trace(|| rt.block_on(axiom::eval(env)));
-                              let top = done.stack.to_list().front().cloned();
-                              match top {
-                                  Some(Item::Bytes(authed))
-                                      if authed.as_slice() == signing_bytes.as_slice() =>
-                                  {
-                                      let succeeded: Vec<([u8; 32], Vec<u8>)> = raw_trace
-                                          .into_iter()
-                                          .filter_map(|(h, b_opt)| b_opt.map(|b| (h, b)))
-                                          .collect();
-                                      let last_hop = succeeded
-                                          .iter()
-                                          .rposition(|(_, b)| b.as_slice() != signing_bytes.as_slice());
-                                      let signer_hash = match last_hop {
-                                          None => succeeded
-                                              .first()
-                                              .map(|(h, _)| *h)
-                                              .or(Some(script_hash)),
-                                          Some(idx) => succeeded
-                                              .get(idx + 1)
-                                              .map(|(h, _)| *h)
-                                              .or_else(|| succeeded.last().map(|(h, _)| *h)),
-                                      };
-                                      let mut trace = Vec::with_capacity(succeeded.len().max(1));
-                                      if !succeeded.iter().any(|(h, _)| *h == script_hash) {
-                                          trace.push(script_hash);
-                                      }
-                                      for (h, _) in succeeded {
-                                          if !trace.contains(&h) {
-                                              trace.push(h);
-                                          }
-                                      }
-                                      Ok(VerifiedScriptHead { trace, signer_hash })
-                                  }
-                                  _ => Err(StoreError::InvalidSignature(
-                                      "authenticate script rejected StreamHead".into(),
-                                  )),
+  /// Collects all `LockScript` preimages referenced by `sig_payload` from `store` (bottom-up order).
+  pub fn collect_head_preimages(store: &GraphStore, sig_payload: &[u8]) -> Vec<([u8; 32], String)> {
+      let Ok(s) = std::str::from_utf8(sig_payload) else {
+          return Vec::new();
+      };
+      let Ok(parsed) = serialize::parse(s.to_string()) else {
+          return Vec::new();
+      };
+      let mut seen = HashSet::new();
+      let mut out = Vec::new();
+      if let Some(Item::List(bundle)) = parsed.front() {
+          if let Some(Item::Bytes(b)) = bundle.front() {
+              if let Ok(h) = <[u8; 32]>::try_from(b.as_slice()) {
+                  if seen.insert(h) {
+                      if let Ok(Some(edn)) = store.get_lock_script(&h) {
+                          if let Ok(sub_parsed) = serialize::parse(edn.clone()) {
+                              for sub in sub_parsed.iter() {
+                                  scan_preimage_refs_in_item(sub, store, &mut seen, &mut out, 1);
                               }
-                          })();
-                          let _ = reply.send(res);
-                      }
-                      ScriptJob::Sign {
-                          auth_script_edn,
-                          signer_prog_edn,
-                          signing_bytes,
-                          reply,
-                      } => {
-                          let res = (|| -> graph_store::Result<Vec<u8>> {
-                              let script_parsed = serialize::parse(auth_script_edn)
-                                  .map_err(|e| StoreError::Crypto(format!("parse auth_script: {e:?}")))?;
-                              let script_item = script_parsed.front().cloned().ok_or_else(|| {
-                                  StoreError::Crypto("empty auth_script in keyring".into())
-                              })?;
-                              let signer_parsed = serialize::parse(signer_prog_edn)
-                                  .map_err(|e| StoreError::Crypto(format!("parse signer_prog: {e:?}")))?;
-                              let signer_prog = match signer_parsed.front().cloned() {
-                                  Some(Item::List(l)) => (*l).clone(),
-                                  _ => signer_parsed,
-                              };
-
-                              let mut env = base_env.clone();
-                              env.push(signing_bytes);
-                              env.program.extend(signer_prog);
-                              let done = rt.block_on(axiom::eval(env));
-                              let proof_item =
-                                  done.stack.to_list().front().cloned().ok_or_else(|| {
-                                      StoreError::Crypto("signer produced empty stack".into())
-                                  })?;
-                              if matches!(proof_item, Item::Error(_)) {
-                                  return Err(StoreError::Crypto(format!(
-                                      "signer error: {}",
-                                      proof_item.emit()
-                                  )));
-                              }
-                              let bundle: Item = list!(script_item, proof_item).fit();
-                              Ok(bundle.emit().into_bytes())
-                          })();
-                          let _ = reply.send(res);
-                      }
-                      ScriptJob::BuildDelegatedBy {
-                          inner_root_hash,
-                          reply,
-                      } => {
-                          let res = (|| -> graph_store::Result<(String, [u8; 32])> {
-                              let mut env = base_env.clone();
-                              env.push(inner_root_hash.to_vec());
-                              env.program.extend(del_by_prog.clone());
-                              let done = rt.block_on(axiom::eval(env));
-                              let lock_item =
-                                  done.stack.to_list().front().cloned().ok_or_else(|| {
-                                      StoreError::Crypto("delegated-by produced empty stack".into())
-                                  })?;
-                              let sh = hash_kcats_item(&lock_item);
-                              Ok((lock_item.emit(), sh))
-                          })();
-                          let _ = reply.send(res);
+                          }
+                          out.push((h, edn));
                       }
                   }
               }
-          })
-          .expect("failed to spawn kcats-head-verifier thread");
+          }
+          for el in bundle.iter() {
+              scan_preimage_refs_in_item(el, store, &mut seen, &mut out, 0);
+          }
+      }
+      out
+  }
+
+  /// Validates and stores content-addressed `LockScript` preimages received over P2P (`SHA-256(edn) == h`).
+  /// Returns `Err(())` if any entry is malformed, oversized, or fails its SHA-256 preimage check.
+  pub fn ingest_verified_wire_preimages(
+      store: &GraphStore,
+      preimages: &[([u8; 32], String)],
+  ) -> std::result::Result<(), ()> {
+      if preimages.is_empty() {
+          return Ok(());
+      }
+      if preimages.len() > 24 {
+          return Err(());
+      }
+      let mut total_bytes = 0usize;
+      for (h, edn) in preimages {
+          total_bytes = total_bytes.saturating_add(edn.len());
+          if edn.is_empty() || total_bytes > 256 * 1024 {
+              return Err(());
+          }
+          let actual: [u8; 32] = Sha256::digest(edn.as_bytes()).into();
+          if &actual != h {
+              return Err(());
+          }
+      }
+      for (h, edn) in preimages {
+          let _ = store.put_lock_script(h, edn);
+      }
+      Ok(())
+  }
+
+  pub fn is_missing_preimage_store_error(err: &StoreError) -> bool {
+      matches!(
+          err,
+          StoreError::InvalidSignature(msg) if msg.contains("missing LockScript preimage")
+      )
+  }
+
+  static KCATS_SCRIPT_WORKER: Lazy<flume::Sender<ScriptJob>> = Lazy::new(|| {
+      let (tx, rx) = flume::unbounded::<ScriptJob>();
+      for worker_idx in 0..SCRIPT_WORKER_THREADS {
+          let rx = rx.clone();
+          std::thread::Builder::new()
+              .name(format!("kcats-head-verifier-{worker_idx}"))
+              .stack_size(16 * 1024 * 1024)
+              .spawn(move || {
+                  let rt = tokio::runtime::Builder::new_current_thread()
+                      .enable_all()
+                      .build()
+                      .expect("failed to build kcats-head-verifier runtime");
+                  let base_env = Environment::default();
+                  let auth_prog = serialize::parse("authenticate".to_string())
+                      .expect("authenticate word parses");
+                  let del_by_prog = serialize::parse("delegated-by".to_string())
+                      .expect("delegated-by word parses");
+                  // Precompute the pure-functional dictionary once so `authenticate` inside `Verify`
+                  // hits zero-clone no-op `unassign` and `Dictionary::ensure_resolved()`.
+                  let verify_base_env = {
+                      let mut func_env = base_env.clone();
+                      let func_prog = serialize::parse("functional".to_string())
+                          .expect("functional word parses");
+                      func_env.program.extend(func_prog);
+                      let done = rt.block_on(axiom::eval(func_env));
+                      match done.stack.to_list().front().cloned() {
+                          Some(Item::Dictionary(mut func_dict)) => {
+                              func_dict.resolve();
+                              let mut env = base_env.clone();
+                              env.dictionary = *func_dict;
+                              env
+                          }
+                          _ => base_env.clone(),
+                      }
+                  };
+
+                  while let Ok(job) = rx.recv() {
+                      match job {
+                          ScriptJob::Verify {
+                              script_hash,
+                              signing_bytes,
+                              script_edn,
+                              proof_item,
+                              reply,
+                          } => {
+                              let res = (|| -> graph_store::Result<VerifiedScriptHead> {
+                                  // Pass `script_edn` as a raw `String` into `authenticate` and record the
+                                  // entry-ordered runtime trace of every recursive `authenticate` call!
+                                  let mut env = verify_base_env.clone();
+                                  env.push(script_hash.to_vec());
+                                  env.push(script_edn);
+                                  env.push(proof_item);
+                                  env.program.extend(auth_prog.clone());
+
+                                  let (done, raw_trace) =
+                                      axiom::with_bounded_eval_trace(|| rt.block_on(axiom::eval(env)));
+                                  let top = done.stack.to_list().front().cloned();
+                                  match top {
+                                      Some(Item::Bytes(authed))
+                                          if authed.as_slice() == signing_bytes.as_slice() =>
+                                      {
+                                          let succeeded: Vec<([u8; 32], Vec<u8>)> = raw_trace
+                                              .into_iter()
+                                              .filter_map(|(h, b_opt)| b_opt.map(|b| (h, b)))
+                                              .collect();
+                                          let last_hop = succeeded
+                                              .iter()
+                                              .rposition(|(_, b)| b.as_slice() != signing_bytes.as_slice());
+                                          let signer_hash = match last_hop {
+                                              None => succeeded
+                                                  .first()
+                                                  .map(|(h, _)| *h)
+                                                  .or(Some(script_hash)),
+                                              Some(idx) => succeeded
+                                                  .get(idx + 1)
+                                                  .map(|(h, _)| *h)
+                                                  .or_else(|| succeeded.last().map(|(h, _)| *h)),
+                                          };
+                                          let mut trace = Vec::with_capacity(succeeded.len().max(1));
+                                          if !succeeded.iter().any(|(h, _)| *h == script_hash) {
+                                              trace.push(script_hash);
+                                          }
+                                          for (h, _) in succeeded {
+                                              if !trace.contains(&h) {
+                                                  trace.push(h);
+                                              }
+                                          }
+                                          Ok(VerifiedScriptHead { trace, signer_hash })
+                                      }
+                                      _ => Err(StoreError::InvalidSignature(
+                                          "authenticate script rejected StreamHead".into(),
+                                      )),
+                                  }
+                              })();
+                              let _ = reply.send(res);
+                          }
+                          ScriptJob::Sign {
+                              auth_script_edn,
+                              signer_prog_edn,
+                              signing_bytes,
+                              reply,
+                          } => {
+                              let res = (|| -> graph_store::Result<Vec<u8>> {
+                                  let static_map = collect_static_preimages_from_keyring(
+                                      &auth_script_edn,
+                                      &signer_prog_edn,
+                                  );
+                                  let script_parsed = serialize::parse(auth_script_edn)
+                                      .map_err(|e| StoreError::Crypto(format!("parse auth_script: {e:?}")))?;
+                                  let script_item = script_parsed.front().cloned().ok_or_else(|| {
+                                      StoreError::Crypto("empty auth_script in keyring".into())
+                                  })?;
+                                  let signer_parsed = serialize::parse(signer_prog_edn)
+                                      .map_err(|e| StoreError::Crypto(format!("parse signer_prog: {e:?}")))?;
+                                  let signer_prog = match signer_parsed.front().cloned() {
+                                      Some(Item::List(l)) => (*l).clone(),
+                                      _ => signer_parsed,
+                                  };
+
+                                  let mut env = base_env.clone();
+                                  env.push(signing_bytes);
+                                  env.program.extend(signer_prog);
+                                  let done = rt.block_on(axiom::eval(env));
+                                  let proof_item =
+                                      done.stack.to_list().front().cloned().ok_or_else(|| {
+                                          StoreError::Crypto("signer produced empty stack".into())
+                                      })?;
+                                  if matches!(proof_item, Item::Error(_)) {
+                                      return Err(StoreError::Crypto(format!(
+                                          "signer error: {}",
+                                          proof_item.emit()
+                                      )));
+                                  }
+                                  let compact_script =
+                                      compress_item_with_preimages(&script_item, &static_map);
+                                  let compact_proof =
+                                      compress_item_with_preimages(&proof_item, &static_map);
+                                  let bundle: Item = list!(compact_script, compact_proof).fit();
+                                  Ok(bundle.emit().into_bytes())
+                              })();
+                              let _ = reply.send(res);
+                          }
+                          ScriptJob::BuildDelegatedBy {
+                              inner_root_hash,
+                              reply,
+                          } => {
+                              let res = (|| -> graph_store::Result<(String, [u8; 32])> {
+                                  let mut env = base_env.clone();
+                                  env.push(inner_root_hash.to_vec());
+                                  env.program.extend(del_by_prog.clone());
+                                  let done = rt.block_on(axiom::eval(env));
+                                  let lock_item =
+                                      done.stack.to_list().front().cloned().ok_or_else(|| {
+                                          StoreError::Crypto("delegated-by produced empty stack".into())
+                                      })?;
+                                  let sh = hash_kcats_item(&lock_item);
+                                  Ok((lock_item.emit(), sh))
+                              })();
+                              let _ = reply.send(res);
+                          }
+                      }
+                  }
+              })
+              .expect("failed to spawn kcats-head-verifier thread");
+      }
       tx
   });
 
@@ -13653,7 +14360,8 @@ Implement the =handoff= type
           let raw_proof = bundle.back().unwrap();
 
           let script_edn = resolve_top_script_edn(raw_script, script_hash, lookup_preimage)?;
-          let resolved_proof = raw_proof.clone();
+          let mut proof_budget = script_edn.len();
+          let resolved_proof = expand_item_preimages(raw_proof, lookup_preimage, 0, &mut proof_budget)?;
 
           let (tx, rx) = mpsc::sync_channel(1);
           KCATS_SCRIPT_WORKER
@@ -13727,6 +14435,10 @@ Implement the =handoff= type
           let signer_prog = kr.signer_prog.ok_or_else(|| {
               db_err(format!("no signer_prog in keyring for '{stream_id}'"))
           })?;
+          let static_preimages = collect_static_preimages_from_keyring(&auth_script, &signer_prog);
+          for (h, edn) in &static_preimages {
+              store.put_lock_script(h, edn).map_err(store_err)?;
+          }
           store
               .seal_chunk_script(stream_id, kr.stream_key.as_ref(), timestamp, |msg| {
                   run_script_signer(&auth_script, &signer_prog, msg)
@@ -14054,7 +14766,7 @@ Implement the =handoff= type
       Ok(Some(arr))
   }
 
-  fn extract_signing_key(key_item: Item) -> Result<ed25519_dalek_v2_key::SigningKey, Error> {
+  fn extract_signing_key(key_item: Item) -> Result<SigningKey, Error> {
       let a = assoc::Associative::try_derive(key_item)?;
       let secret_item = a
           .get(&fit!("secret"))
@@ -14062,8 +14774,8 @@ Implement the =handoff= type
       let secret_bytes: Bytes = secret_item.try_fit()?;
       let arr: [u8; 32] = secret_bytes
           .try_into()
-          .map_err(|_| db_err("Ed25519 secret key must be 32 bytes"))?;
-      Ok(ed25519_dalek_v2_key::SigningKey::from_bytes(&arr))
+          .map_err(|_| db_err("signing secret seed must be 32 bytes"))?;
+      Ok(SigningKey::from_bytes(&arr))
   }
 
   pub(crate) fn assoc_get_str(a: &assoc::Associative, key: &str) -> Result<Option<String>, Error> {
@@ -14503,9 +15215,10 @@ Implement the =handoff= type
   pub fn graph_stream(stream_item: Item, pk_item: Item, enc_item: Item) -> axiom::ItemResult {
       let stream_id: String = stream_item.try_fit()?;
       let pk_bytes: Bytes = pk_item.try_fit()?;
-      let pk: [u8; 32] = pk_bytes
-          .try_into()
-          .map_err(|_| db_err("stream pubkey must be 32 bytes"))?;
+      if pk_bytes.is_empty() {
+          return Err(db_err("stream pubkey cannot be empty"));
+      }
+      let pk: &[u8] = &pk_bytes;
       let encrypted = is_truthy(&enc_item);
       let scoped_persona = current_scoped_persona_root();
       super::p2p::check_writer_root_for_stream(&stream_id)?;
@@ -14513,7 +15226,7 @@ Implement the =handoff= type
       let id = with_store(|store| {
           if scoped_persona.is_some() {
               if let Ok(existing) = store.stream_info(&stream_id) {
-                  if existing.pubkey != pk {
+                  if existing.pubkey.as_slice() != pk {
                       return Err(db_err(format!(
                           "graph-stream: pubkey mismatch for stream '{stream_id}'"
                       )));
@@ -14521,7 +15234,7 @@ Implement the =handoff= type
               }
           }
           let sid_row = store
-              .ensure_stream(&stream_id, &pk, "stream", encrypted)
+              .ensure_stream(&stream_id, pk, "stream", encrypted)
               .map_err(store_err)?;
           if let Some(ref p) = scoped_persona {
               store
@@ -15159,12 +15872,17 @@ Implement the =handoff= type
                       .map_err(|_| db_err("script-hash must be 32 bytes"))?;
                   let (_, top_sh) = build_delegated_by_lock(&sh).map_err(store_err)?;
                   top_sh
-              } else if let Some(pub_v) = a.get(&fit!("public")) {
-                  let pub_assoc: Item = assoc::Association::derive_iter([
-                      (fit!("public"), pub_v),
-                      (fit!("type"), fit!("elliptic-curve-key")),
-                  ])
-                  .fit();
+              } else if a.get(&fit!("public")).is_some() {
+                  let mut pairs = Vec::new();
+                  for (k, v) in a.clone().into_iter() {
+                      if k != fit!("secret") {
+                          pairs.push((k, v));
+                      }
+                  }
+                  if !pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                      pairs.push((fit!("type"), fit!("signing-key")));
+                  }
+                  let pub_assoc: Item = assoc::Association::derive_iter(pairs).fit();
                   let lock_parsed = serialize::parse(format!("[{} ⚓ verify]", pub_assoc.emit()))?;
                   let inner_item = lock_parsed
                       .front()
@@ -15174,8 +15892,7 @@ Implement the =handoff= type
                   top_sh
               } else if let Some(pk_v) = a.get(&fit!("pubkey")) {
                   let b: Bytes = pk_v.try_fit()?;
-                  b.try_into()
-                      .map_err(|_| db_err("pubkey must be 32 bytes"))?
+                  graph_store::pubkey_digest_32(&b)
               } else {
                   return Err(db_err(
                       "identity-status assoc requires [address], [root-id], [script-hash], [public], or [pubkey]",
@@ -15453,9 +16170,8 @@ Implement the =handoff= type
   use futures::StreamExt;
   use graph_store::crypto::{
       derive_blob_dht_key, derive_dht_key, derive_stream_capability, generate_signing_key,
-      generate_stream_secret, StreamHead, StreamKey,
+      generate_stream_secret, SigningKey, StreamHead, StreamKey, RAW_SIG_AUTH_MODE,
   };
-  use graph_store::ed25519_dalek::SigningKey;
   use graph_store::merkle::Hash;
   use graph_store::store::VerifiedChunk;
   use graph_store::{blob_chunk_range_for_slice, BlobRef, GraphStore, StoreError, VerifiedBlobChunk};
@@ -16619,6 +17335,8 @@ Implement the =handoff= type
       pub peers: Vec<WirePeerAddr>,
       #[serde(default)]
       pub is_source: bool,
+      #[serde(default)]
+      pub preimages: Vec<([u8; 32], String)>,
   }
 
   #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16643,6 +17361,8 @@ Implement the =handoff= type
           peers_sample: Vec<WirePeerAddr>,
           #[serde(default)]
           is_source: bool,
+          #[serde(default)]
+          preimages: Vec<([u8; 32], String)>,
       },
       Unsubscribe {
           stream_ids: Vec<String>,
@@ -16666,6 +17386,8 @@ Implement the =handoff= type
           stream_id: String,
           chunks: Vec<VerifiedChunk>,
           historical_heads: Vec<StreamHead>,
+          #[serde(default)]
+          preimages: Vec<([u8; 32], String)>,
       },
       Busy {
           stream_id: String,
@@ -17927,6 +18649,11 @@ Implement the =handoff= type
                       .filter(|wp| wp.peer_id != target_pid.to_string())
                       .cloned()
                       .collect();
+                  let preimages = store_actor
+                      .lock()
+                      .ok()
+                      .map(|g| db::collect_head_preimages(&g, &head.signature))
+                      .unwrap_or_default();
                   swarm.behaviour_mut().stream_rr.send_request(
                       &target_pid,
                       StreamWireRequest::PushHead {
@@ -17936,6 +18663,7 @@ Implement the =handoff= type
                           consistency_proof: None,
                           peers_sample: filtered_sample,
                           is_source: true,
+                          preimages,
                       },
                   );
               } else {
@@ -17990,6 +18718,15 @@ Implement the =handoff= type
                   .cloned()
                   .collect();
               let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
+              let preimages = if prev_known_ts == 0 {
+                  store_actor
+                      .lock()
+                      .ok()
+                      .map(|g| db::collect_head_preimages(&g, &head.signature))
+                      .unwrap_or_default()
+              } else {
+                  Vec::new()
+              };
               swarm.behaviour_mut().stream_rr.send_request(
                   &sub_pid,
                   StreamWireRequest::PushHead {
@@ -17999,6 +18736,7 @@ Implement the =handoff= type
                       consistency_proof: cproof,
                       peers_sample: filtered_sample,
                       is_source,
+                      preimages,
                   },
               );
           } else {
@@ -20986,6 +21724,15 @@ Implement the =handoff= type
                                               None
                                           };
                                           let from_ts = if cproof.is_some() { prev_kts } else { 0 };
+                                          let preimages = if prev_kts == 0 {
+                                              store_actor
+                                                  .lock()
+                                                  .ok()
+                                                  .map(|g| db::collect_head_preimages(&g, &head.signature))
+                                                  .unwrap_or_default()
+                                          } else {
+                                              Vec::new()
+                                          };
                                           swarm.behaviour_mut().stream_rr.send_request(
                                               &target_peer,
                                               StreamWireRequest::PushHead {
@@ -20995,6 +21742,7 @@ Implement the =handoff= type
                                                   consistency_proof: cproof,
                                                   peers_sample: Vec::new(),
                                                   is_source: true,
+                                                  preimages,
                                               },
                                           );
                                       } else {
@@ -21380,6 +22128,15 @@ Implement the =handoff= type
                                           .get(&sid)
                                           .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                       let from_ts = if cproof.is_some() { prev_kts } else { 0 };
+                                      let preimages = if prev_kts == 0 {
+                                          store_actor
+                                              .lock()
+                                              .ok()
+                                              .map(|g| db::collect_head_preimages(&g, &head.signature))
+                                              .unwrap_or_default()
+                                      } else {
+                                          Vec::new()
+                                      };
                                       swarm.behaviour_mut().stream_rr.send_request(
                                           &peer_id,
                                           StreamWireRequest::PushHead {
@@ -21389,6 +22146,7 @@ Implement the =handoff= type
                                               consistency_proof: cproof,
                                               peers_sample,
                                               is_source: is_source_push,
+                                              preimages,
                                           },
                                       );
                                   }
@@ -22501,6 +23259,11 @@ Implement the =handoff= type
                           })
                           .unwrap_or_default();
 
+                      let preimages = match out_head {
+                          Some(ref h) => db::collect_head_preimages(&guard, &h.signature),
+                          None => Vec::new(),
+                      };
+
                       out_entries.push(HeadEntry {
                           stream_id: req_entry.stream_id,
                           up_to_date,
@@ -22510,6 +23273,7 @@ Implement the =handoff= type
                           subscribed,
                           peers,
                           is_source,
+                          preimages,
                       });
                   }
                   StreamWireResponse::Heads {
@@ -22616,10 +23380,20 @@ Implement the =handoff= type
                           total_bytes,
                       );
                   }
+                  let mut preimage_map: HashMap<[u8; 32], String> = HashMap::new();
+                  for hh in &historical_heads {
+                      for (h, edn) in db::collect_head_preimages(&guard, &hh.signature) {
+                          preimage_map.entry(h).or_insert(edn);
+                          if preimage_map.len() >= 24 {
+                              break;
+                          }
+                      }
+                  }
                   StreamWireResponse::Chunks {
                       stream_id,
                       chunks,
                       historical_heads,
+                      preimages: preimage_map.into_iter().collect(),
                   }
               } else {
                   StreamWireResponse::Error("store lock poisoned".into())
@@ -22672,6 +23446,7 @@ Implement the =handoff= type
               consistency_proof,
               peers_sample,
               is_source,
+              preimages,
           } => {
               let _ = swarm
                   .behaviour_mut()
@@ -22687,7 +23462,11 @@ Implement the =handoff= type
               }
 
               let mut bad_head_auth = false;
+              let mut missing_preimage_fetch = false;
               let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                  if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
+                      bad_head_auth = true;
+                  }
                   let prev_ts = guard
                       .stream_info(&stream_id)
                       .map(|i| i.tree_size)
@@ -22698,10 +23477,11 @@ Implement the =handoff= type
                           && lh.root_hash == head.root_hash
                           && lh.signature == head.signature
                   });
-                  let proof_base_matches = prev_ts == 0
-                      || head.tree_size <= prev_ts
-                      || (consistency_proof.is_some()
-                          && (from_tree_size == 0 || from_tree_size == prev_ts));
+                  let proof_base_matches = !bad_head_auth
+                      && (prev_ts == 0
+                          || head.tree_size <= prev_ts
+                          || (consistency_proof.is_some()
+                              && (from_tree_size == 0 || from_tree_size == prev_ts)));
                   if !same_head && proof_base_matches {
                       let eff_proof = if prev_ts > 0 && head.tree_size > prev_ts {
                           consistency_proof.as_deref()
@@ -22709,19 +23489,23 @@ Implement the =handoff= type
                           None
                       };
                       if let Err(e) = guard.verify_and_accept_head(&head, eff_proof) {
-                          let is_bad = match e {
-                              StoreError::InvalidSignature(_)
-                              | StoreError::KeyRevoked { .. }
-                              | StoreError::IdentityDead { .. } => true,
-                              StoreError::ForkDetected { .. } => {
-                                  prev_ts == 0
-                                      || head.tree_size <= prev_ts
-                                      || (from_tree_size > 0 && from_tree_size == prev_ts)
+                          if db::is_missing_preimage_store_error(&e) {
+                              missing_preimage_fetch = true;
+                          } else {
+                              let is_bad = match e {
+                                  StoreError::InvalidSignature(_)
+                                  | StoreError::KeyRevoked { .. }
+                                  | StoreError::IdentityDead { .. } => true,
+                                  StoreError::ForkDetected { .. } => {
+                                      prev_ts == 0
+                                          || head.tree_size <= prev_ts
+                                          || (from_tree_size > 0 && from_tree_size == prev_ts)
+                                  }
+                                  _ => false,
+                              };
+                              if is_bad {
+                                  bad_head_auth = true;
                               }
-                              _ => false,
-                          };
-                          if is_bad {
-                              bad_head_auth = true;
                           }
                       }
                   }
@@ -22934,14 +23718,15 @@ Implement the =handoff= type
                   db::notify_local_stream(db_path, &stream_id);
               }
 
-              if need_head_catchup {
+              if need_head_catchup || missing_preimage_fetch {
+                  let query_ts = if missing_preimage_fetch { 0 } else { new_ts };
                   queue_get_head_dedup(
                       swarm,
                       peer_head_queues,
                       inflight_head_batches,
                       peer,
                       stream_id,
-                      new_ts,
+                      query_ts,
                       sub_flag,
                       share_flag,
                       true,
@@ -23089,6 +23874,7 @@ Implement the =handoff= type
                       subscribed,
                       peers,
                       is_source,
+                      preimages,
                   } = entry;
                   if !tracked.contains_key(&stream_id) && !sent_map.contains_key(&stream_id) {
                       continue;
@@ -23155,11 +23941,15 @@ Implement the =handoff= type
                   }
 
                   let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                      let preimage_ok = db::ingest_verified_wire_preimages(&guard, &preimages).is_ok();
+                      if !preimage_ok {
+                          bad_auth_penalty_bytes = bad_auth_penalty_bytes.saturating_add(1024);
+                      }
                       let prev_ts = guard
                           .stream_info(&stream_id)
                           .map(|i| i.tree_size)
                           .unwrap_or(0);
-                      if !up_to_date {
+                      if !up_to_date && preimage_ok {
                           if let Some(ref remote_head) = head {
                               let local_head = guard.latest_head(&stream_id).ok().flatten();
                               let same_head = local_head.as_ref().is_some_and(|lh| {
@@ -23365,6 +24155,7 @@ Implement the =handoff= type
               stream_id,
               chunks,
               historical_heads,
+              preimages,
           } => {
               let requested_indices = if let Some(st) = tracked.get_mut(&stream_id) {
                   st.release_inflight_chunk_req(&request_id)
@@ -23383,13 +24174,16 @@ Implement the =handoff= type
                   good_bytes,
                   bad_auth_bytes,
               ) = if let Ok(mut guard) = store_actor.lock() {
+                  let mut bad_bytes: usize = 0;
+                  if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
+                      bad_bytes = bad_bytes.saturating_add(1024);
+                  }
                   let is_root = guard
                       .stream_info(&stream_id)
                       .map(|i| i.kind == "root")
                       .unwrap_or(false);
                   let needed_proof_sizes: HashSet<u64> =
                       chunks.iter().map(|c| c.tree_size).collect();
-                  let mut bad_bytes: usize = 0;
                   let pre_chunks_ts = guard
                       .stream_info(&stream_id)
                       .map(|i| i.tree_size)
@@ -23420,10 +24214,8 @@ Implement the =handoff= type
                           .ok()
                           .is_some_and(|v| v.contains(&chunk.chunk_index));
                       let had_known_head = guard
-                          .head_at_tree_size(&stream_id, chunk.tree_size)
-                          .ok()
-                          .flatten()
-                          .is_some();
+                          .has_verified_root_at_tree_size(&stream_id, chunk.tree_size)
+                          .unwrap_or(false);
                       match guard.ingest_verified_chunk(chunk, None) {
                           Ok(()) => {
                               ingested.push(chunk.chunk_index);
@@ -23829,6 +24621,9 @@ Implement the =handoff= type
 
   // --- Native `kcats` Pipe Types (`StreamIn`) ---
 
+  const ADAPTIVE_BURST_WINDOW_MS: u64 = 50;
+  const ADAPTIVE_MAX_BATCH_ITEMS: usize = 256;
+
   pub struct StreamIn {
       pub stream_id: String,
       pub peer: Arc<PeerHandle>,
@@ -23838,6 +24633,8 @@ Implement the =handoff= type
       pub batch_size: usize,
       pub skip_unchanged: bool,
       pub unsealed_count: AtomicUsize,
+      pub last_seal_ms: std::sync::atomic::AtomicU64,
+      pub flush_scheduled: AtomicBool,
   }
 
   impl std::fmt::Debug for StreamIn {
@@ -23879,6 +24676,172 @@ Implement the =handoff= type
               .unwrap_or_default()
       }
 
+      /// Flushes any pending unsealed burst items on this stream into a single signed Merkle chunk.
+      pub async fn flush_pending_async(self: &Arc<Self>) -> Result<(), Error> {
+          let _guard = self.writer_lock.lock().await;
+          self.flush_scheduled.store(false, Ordering::Release);
+          if self.unsealed_count.load(Ordering::Acquire) == 0 {
+              return Ok(());
+          }
+          let head_opt = {
+              let mut store = self
+                  .peer
+                  .store
+                  .lock()
+                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let info = store.stream_info(&self.stream_id).map_err(db::store_err)?;
+              self.unsealed_count.store(0, Ordering::Release);
+              if info.next_seq <= info.sealed_seq {
+                  None
+              } else {
+                  let h = db::seal_stream_auto(&mut store, &self.stream_id, db::now_unix())?;
+                  self.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                  h
+              }
+          };
+          if let Some(head) = head_opt {
+              db::notify_local_stream(&self.peer.db_path, &self.stream_id);
+              self.peer.notify_local_head(self.stream_id.clone(), head);
+          }
+          Ok(())
+      }
+
+      /// Appends a batch of truthy `Item`s atomically under `writer_lock` and seals them using
+      /// adaptive 50 ms / 256-item burst coalescing (`0 ms` immediate single-chunk seal when idle!).
+      pub async fn put_batch(self: &Arc<Self>, items: &[Item]) -> Result<(), Error> {
+          if items.is_empty() {
+              return Ok(());
+          }
+          if self.closed.load(Ordering::Acquire) {
+              return Err(super::closed_error(false));
+          }
+          for it in items {
+              if matches!(it, Item::Error(_)) {
+                  return Err(p2p_err("cannot put an Error value into a stream"));
+              }
+          }
+          let truthy_items: Vec<&Item> = items.iter().filter(|it| axiom::is_truthy(it)).collect();
+          let has_close = truthy_items.len() != items.len();
+
+          let writer_guard = current_scoped_writer_root();
+          let scoped_persona = db::current_scoped_persona_root();
+          let _guard = self.writer_lock.lock().await;
+
+          let (head_opt, first_item_opt, did_append, need_timer, prev_seal_ms) = {
+              let mut store = self
+                  .peer
+                  .store
+                  .lock()
+                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              if let Some(ref w) = writer_guard {
+                  check_writer_root_on_store(&store, &self.stream_id, w)?;
+              }
+              if let Some(ref p) = scoped_persona {
+                  if !store
+                      .persona_has_stream(p, &self.stream_id)
+                      .map_err(db::store_err)?
+                  {
+                      return Err(p2p_err(format!(
+                          "stream-put: stream '{}' is not accessible to active persona",
+                          self.stream_id
+                      )));
+                  }
+              }
+              let stream_inf = store.stream_info(&self.stream_id).map_err(db::store_err)?;
+              if let Some(frozen_ts) = stream_inf.frozen_tree_size {
+                  return Err(p2p_err(format!(
+                      "stream '{}' is frozen at tree_size {frozen_ts}",
+                      self.stream_id
+                  )));
+              }
+              let was_empty = stream_inf.next_seq == 0;
+              let now = db::now_unix();
+              let mut appended_count = 0usize;
+              let mut first_appended: Option<Item> = None;
+              for &it in &truthy_items {
+                  let seq_opt = db::append_kcats_item_to_stream_ext(
+                      &mut store,
+                      &self.stream_id,
+                      it,
+                      now,
+                      self.skip_unchanged,
+                  )?;
+                  if seq_opt.is_some() {
+                      if was_empty && first_appended.is_none() {
+                          first_appended = Some(it.clone());
+                      }
+                      appended_count += 1;
+                  }
+              }
+              if has_close {
+                  self.closed.store(true, Ordering::Release);
+              }
+              let prev_ms = self.last_seal_ms.load(Ordering::Acquire);
+              if appended_count == 0 && !has_close {
+                  (None, None, false, false, prev_ms)
+              } else {
+                  let pending = self
+                      .unsealed_count
+                      .fetch_add(appended_count, Ordering::AcqRel)
+                      + appended_count;
+                  let now_ms = now_unix_ms();
+                  let should_seal_now = if has_close {
+                      true
+                  } else if self.batch_size > 1 {
+                      was_empty || pending >= self.batch_size
+                  } else {
+                      let idle =
+                          prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= ADAPTIVE_BURST_WINDOW_MS;
+                      was_empty || idle || pending >= ADAPTIVE_MAX_BATCH_ITEMS
+                  };
+                  if should_seal_now {
+                      self.unsealed_count.store(0, Ordering::Release);
+                      self.flush_scheduled.store(false, Ordering::Release);
+                      let h = match db::seal_stream_auto(&mut store, &self.stream_id, now) {
+                          Ok(h) => h,
+                          Err(e) => {
+                              let _ = store.discard_unsealed_tail(&self.stream_id);
+                              return Err(e);
+                          }
+                      };
+                      self.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                      (h, first_appended, appended_count > 0, false, prev_ms)
+                  } else {
+                      let arm_timer =
+                          self.batch_size <= 1 && !self.flush_scheduled.swap(true, Ordering::AcqRel);
+                      (None, first_appended, appended_count > 0, arm_timer, prev_ms)
+                  }
+              }
+          };
+
+          if let Some(first_it) = first_item_opt {
+              if let Ok(mut mg) = self.metadata.lock() {
+                  if mg.is_none() {
+                      ,*mg = Some(first_it);
+                  }
+              }
+          }
+          if did_append {
+              db::notify_local_stream(&self.peer.db_path, &self.stream_id);
+          }
+          if let Some(head) = head_opt {
+              self.peer
+                  .notify_local_head(self.stream_id.clone(), head);
+          }
+          drop(_guard);
+
+          if need_timer {
+              let elapsed = now_unix_ms().saturating_sub(prev_seal_ms);
+              let sleep_ms = ADAPTIVE_BURST_WINDOW_MS.saturating_sub(elapsed).max(5);
+              let flush_pipe = self.clone();
+              tokio::spawn(async move {
+                  tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                  let _ = flush_pipe.flush_pending_async().await;
+              });
+          }
+          Ok(())
+      }
+
       pub fn put(self: &Arc<Self>, item: Item) -> types::Sometime<'static, Result<(), Error>> {
           if self.closed.load(Ordering::Acquire) {
               return types::Sometime::Now(Err(super::closed_error(false)));
@@ -23886,118 +24849,8 @@ Implement the =handoff= type
           if matches!(item, Item::Error(_)) {
               return types::Sometime::Now(Err(p2p_err("cannot put an Error value into a stream")));
           }
-
-          let writer_guard = current_scoped_writer_root();
-          let scoped_persona = db::current_scoped_persona_root();
-
-          // Putting `🔳` (empty) flushes/closes this stream handle cleanly (matching `Handoff`).
-          if !axiom::is_truthy(&item) {
-              let this = self.clone();
-              let stream_id = self.stream_id.clone();
-              let peer = self.peer.clone();
-              let wlock = self.writer_lock.clone();
-              return types::Sometime::Future(Box::pin(async move {
-                  let _guard = wlock.lock().await;
-                  let head_opt = {
-                      let mut store = peer
-                          .store
-                          .lock()
-                          .map_err(|_| p2p_err("store lock poisoned"))?;
-                      if let Some(ref w) = writer_guard {
-                          check_writer_root_on_store(&store, &stream_id, w)?;
-                      }
-                      if let Some(ref p) = scoped_persona {
-                          if !store
-                              .persona_has_stream(p, &stream_id)
-                              .map_err(db::store_err)?
-                          {
-                              return Err(p2p_err(format!(
-                                  "stream-put: stream '{stream_id}' is not accessible to active persona"
-                              )));
-                          }
-                      }
-                      this.closed.store(true, Ordering::Release);
-                      this.unsealed_count.store(0, Ordering::Release);
-                      db::seal_stream_auto(&mut store, &stream_id, db::now_unix())?
-                  };
-                  if let Some(head) = head_opt {
-                      db::notify_local_stream(&peer.db_path, &stream_id);
-                      peer.notify_local_head(stream_id, head);
-                  }
-                  Ok(())
-              }));
-          }
-
           let this = self.clone();
-          let stream_id = self.stream_id.clone();
-          let peer = self.peer.clone();
-          let wlock = self.writer_lock.clone();
-          types::Sometime::Future(Box::pin(async move {
-              let _guard = wlock.lock().await;
-              let (head_opt, was_first, did_append) = {
-                  let mut store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
-                  if let Some(ref w) = writer_guard {
-                      check_writer_root_on_store(&store, &stream_id, w)?;
-                  }
-                  if let Some(ref p) = scoped_persona {
-                      if !store
-                          .persona_has_stream(p, &stream_id)
-                          .map_err(db::store_err)?
-                      {
-                          return Err(p2p_err(format!(
-                              "stream-put: stream '{stream_id}' is not accessible to active persona"
-                          )));
-                      }
-                  }
-                  let is_first = store
-                      .stream_info(&stream_id)
-                      .map(|inf| inf.next_seq == 0)
-                      .unwrap_or(false);
-                  let now = db::now_unix();
-                  let appended_seq = db::append_kcats_item_to_stream_ext(
-                      &mut store,
-                      &stream_id,
-                      &item,
-                      now,
-                      this.skip_unchanged,
-                  )?;
-                  if appended_seq.is_none() {
-                      (None, false, false)
-                  } else {
-                      let pending = this.unsealed_count.fetch_add(1, Ordering::AcqRel) + 1;
-                      let h = if is_first || pending >= this.batch_size.max(1) {
-                          this.unsealed_count.store(0, Ordering::Release);
-                          match db::seal_stream_auto(&mut store, &stream_id, now) {
-                              Ok(h) => h,
-                              Err(e) => {
-                                  let _ = store.discard_unsealed_tail(&stream_id);
-                                  return Err(e);
-                              }
-                          }
-                      } else {
-                          None
-                      };
-                      (h, is_first, true)
-                  }
-              };
-              if was_first {
-                  if let Ok(mut mg) = this.metadata.lock() {
-                      if mg.is_none() {
-                          ,*mg = Some(item);
-                      }
-                  }
-              }
-              if did_append {
-                  db::notify_local_stream(&peer.db_path, &stream_id);
-              }
-              if let Some(head) = head_opt {
-                  peer.notify_local_head(stream_id, head);
-              }
-              Ok(())
-          }))
+          types::Sometime::Future(Box::pin(async move { this.put_batch(&[item]).await }))
       }
   }
 
@@ -24231,24 +25084,29 @@ Implement the =handoff= type
           },
       };
 
-      let pubkey_opt: Option<[u8; 32]> = match a.get(&fit!("pubkey")) {
+      let pubkey_opt: Option<Vec<u8>> = match a.get(&fit!("pubkey")) {
           Some(v) if axiom::is_truthy(&v) => match &v {
-              Item::Bytes(_) | Item::String(_) => Some(db::decode_digest_item(&v, "stream pubkey")?),
+              Item::Bytes(b) => Some((**b).clone()),
+              Item::String(s) => Some(graph_store::decode_b64_or_hex(s.as_str()).map_err(db::store_err)?),
               _ => {
                   let ka = assoc::Associative::try_derive(v)?;
                   let pb = ka
                       .get(&fit!("public"))
                       .ok_or_else(|| p2p_err("pubkey association missing [public]"))?;
-                  Some(db::decode_digest_item(&pb, "stream pubkey")?)
+                  match pb {
+                      Item::Bytes(b) => Some((*b).clone()),
+                      Item::String(s) => Some(graph_store::decode_b64_or_hex(s.as_str()).map_err(db::store_err)?),
+                      other => Some(Bytes::try_derive(other)?),
+                  }
               }
           },
           _ => None,
       };
 
-      let (auth_mode, key_opt) = if let Some(sh) = script_hash_opt {
-          ("script", Some(sh))
+      let (auth_mode, key_opt): (&str, Option<Vec<u8>>) = if let Some(sh) = script_hash_opt {
+          ("script", Some(sh.to_vec()))
       } else {
-          ("ed25519", pubkey_opt)
+          (RAW_SIG_AUTH_MODE, pubkey_opt)
       };
 
       {
@@ -24262,8 +25120,8 @@ Implement the =handoff= type
                   .map_err(db::store_err)?;
               if !already_granted {
                   if let Ok(existing) = store.stream_info(&stream_id) {
-                      if let Some(pk) = key_opt {
-                          if pk != existing.pubkey {
+                      if let Some(ref pk) = key_opt {
+                          if pk.as_slice() != existing.pubkey.as_slice() {
                               return Err(p2p_err(format!(
                                   "stream '{stream_id}' pubkey/script-hash mismatch"
                               )));
@@ -24316,9 +25174,9 @@ Implement the =handoff= type
                   "stream"
               }
           });
-          if let Some(pk) = key_opt {
+          if let Some(ref pk) = key_opt {
               store
-                  .ensure_stream_with_auth(&stream_id, &pk, kind, encrypted, auth_mode, root_id_opt.as_ref())
+                  .ensure_stream_with_auth(&stream_id, pk, kind, encrypted, auth_mode, root_id_opt.as_ref())
                   .map_err(db::store_err)?;
           } else {
               // Must already exist locally
@@ -24671,6 +25529,35 @@ Implement the =handoff= type
           Err(e) => return types::Sometime::Now(Err(e)),
       };
       types::Sometime::Future(Box::pin(async move {
+          // Flush any adaptive burst-coalesced unsealed tails before stopping the swarm actor.
+          let flushed_heads: Vec<(String, StreamHead)> = {
+              let mut heads = Vec::new();
+              if let Ok(mut store) = handle.store.lock() {
+                  let unsealed_streams: Vec<String> = store
+                      .connection()
+                      .prepare(
+                          "SELECT identifier FROM identities WHERE kind != 'view' AND next_seq > sealed_seq",
+                      )
+                      .ok()
+                      .and_then(|mut st| {
+                          st.query_map([], |r| r.get::<_, String>(0))
+                              .ok()
+                              .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                      })
+                      .unwrap_or_default();
+                  let now = db::now_unix();
+                  for sid in unsealed_streams {
+                      if let Ok(Some(h)) = db::seal_stream_auto(&mut store, &sid, now) {
+                          heads.push((sid, h));
+                      }
+                  }
+              }
+              heads
+          };
+          for (sid, h) in flushed_heads {
+              db::notify_local_stream(&handle.db_path, &sid);
+              handle.notify_local_head(sid, h);
+          }
           let (tx, rx) = oneshot::channel();
           if handle.cmd_tx.send(PeerCommand::Stop(tx)).is_ok() {
               let _ = rx.await;
@@ -24763,6 +25650,8 @@ Implement the =handoff= type
                   batch_size: 1,
                   skip_unchanged: false,
                   unsealed_count: AtomicUsize::new(0),
+                  last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+                  flush_scheduled: AtomicBool::new(false),
               });
               return Ok(Item::StreamIn(pipe));
           }
@@ -24944,10 +25833,10 @@ Implement the =handoff= type
                               } else {
                                   let matched_pk = opts
                                       .script_hash
-                                      .is_some_and(|sh| sh == existing.pubkey)
+                                      .is_some_and(|sh| sh.as_slice() == existing.pubkey.as_slice())
                                       || opts.explicit_sk.is_some_and(|sk| {
-                                          SigningKey::from_bytes(&sk).verifying_key().to_bytes()
-                                              == existing.pubkey
+                                          SigningKey::from_bytes(&sk).verifying_key().as_bytes()
+                                              == existing.pubkey.as_slice()
                                       });
                                   if !matched_pk {
                                       return Err(p2p_err(format!(
@@ -25005,11 +25894,13 @@ Implement the =handoff= type
                       batch_size: opts.batch_size,
                       skip_unchanged: opts.skip_unchanged,
                       unsealed_count: AtomicUsize::new(0),
+                      last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+                      flush_scheduled: AtomicBool::new(false),
                   })));
               }
           }
 
-          // Create brand-new stream (either `auth_mode == "script"` or `auth_mode == "ed25519"`)
+          // Create brand-new stream (either `auth_mode == "script"` or `auth_mode == "ml-dsa-65"`)
           let secret = opts.secret_opt.unwrap_or_else(generate_stream_secret);
           let (derived_id, derived_key) = derive_stream_capability(&secret);
           let stream_id = opts.explicit_id.unwrap_or(derived_id);
@@ -25067,7 +25958,7 @@ Implement the =handoff= type
                   .explicit_sk
                   .unwrap_or_else(|| generate_signing_key().to_bytes());
               let sk = SigningKey::from_bytes(&sk_bytes);
-              let pk = sk.verifying_key().to_bytes();
+              let pk = sk.verifying_key().to_vec();
 
               let store = peer
                   .store
@@ -25079,7 +25970,7 @@ Implement the =handoff= type
                       &pk,
                       &opts.kind,
                       opts.encrypted,
-                      "ed25519",
+                      RAW_SIG_AUTH_MODE,
                       opts.root_id.as_ref(),
                   )
                   .map_err(db::store_err)?;
@@ -25150,6 +26041,8 @@ Implement the =handoff= type
               batch_size: opts.batch_size,
               skip_unchanged: opts.skip_unchanged,
               unsealed_count: AtomicUsize::new(0),
+              last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+              flush_scheduled: AtomicBool::new(false),
           })))
       }))
   }
@@ -25160,23 +26053,39 @@ Implement the =handoff= type
       let scoped_persona = db::current_scoped_persona_root();
       match target {
           Item::StreamIn(s) => {
-              let store = s
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
-              if let Some(ref p) = scoped_persona {
-                  if !store
-                      .persona_has_stream(p, &s.stream_id)
-                      .map_err(db::store_err)?
-                  {
-                      return Err(p2p_err(format!(
-                          "stream-info: stream '{}' is not accessible to active persona",
-                          s.stream_id
-                      )));
+              let (flushed_head, info_res) = {
+                  let mut store = s
+                      .peer
+                      .store
+                      .lock()
+                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  if let Some(ref p) = scoped_persona {
+                      if !store
+                          .persona_has_stream(p, &s.stream_id)
+                          .map_err(db::store_err)?
+                      {
+                          return Err(p2p_err(format!(
+                              "stream-info: stream '{}' is not accessible to active persona",
+                              s.stream_id
+                          )));
+                      }
                   }
+                  let fh = if s.batch_size <= 1 && s.unsealed_count.load(Ordering::Acquire) > 0 {
+                      s.unsealed_count.store(0, Ordering::Release);
+                      s.flush_scheduled.store(false, Ordering::Release);
+                      let h = db::seal_stream_auto(&mut store, &s.stream_id, db::now_unix())?;
+                      s.last_seal_ms.store(now_unix_ms(), Ordering::Release);
+                      h
+                  } else {
+                      None
+                  };
+                  (fh, build_stream_info_assoc(&store, &s.stream_id))
+              };
+              if let Some(h) = flushed_head {
+                  db::notify_local_stream(&s.peer.db_path, &s.stream_id);
+                  s.peer.notify_local_head(s.stream_id.clone(), h);
               }
-              build_stream_info_assoc(&store, &s.stream_id)
+              info_res
           }
           other => {
               let stream_id: String = other.try_fit()?;
@@ -25200,19 +26109,24 @@ Implement the =handoff= type
 
   /// `stream-share`: `( peer_assoc stream_pipe_or_id_str -- ✅ )`
   pub fn stream_share(peer_item: Item, target: Item) -> types::Sometime<'static, axiom::ItemResult> {
-      let res = (|| -> Result<(Arc<PeerHandle>, String), Error> {
+      let res = (|| -> Result<(Arc<PeerHandle>, String, Option<Arc<StreamIn>>), Error> {
           let peer = lookup_peer_handle(&peer_item)?;
-          let sid = match target {
-              Item::StreamIn(s) => s.stream_id.clone(),
-              other => String::try_derive(other)?,
+          let (sid, pipe_opt) = match target {
+              Item::StreamIn(s) => (s.stream_id.clone(), Some(s)),
+              other => (String::try_derive(other)?, None),
           };
-          Ok((peer, sid))
+          Ok((peer, sid, pipe_opt))
       })();
-      let (peer, stream_id) = match res {
+      let (peer, stream_id, pipe_opt) = match res {
           Ok(v) => v,
           Err(e) => return types::Sometime::Now(Err(e)),
       };
       types::Sometime::Future(Box::pin(async move {
+          if let Some(ref s) = pipe_opt {
+              if s.batch_size <= 1 {
+                  s.flush_pending_async().await?;
+              }
+          }
           peer.share_stream(stream_id, true).await?;
           Ok(fit!("✅"))
       }))
@@ -25564,7 +26478,7 @@ Implement the =handoff= type
 
   struct ChildRef {
       hash: [u8; 32],
-      pubkey: Option<[u8; 32]>,
+      pubkey: Option<Vec<u8>>,
       label: String,
       is_dh: bool,
       child_lock_edn: Option<String>,
@@ -25623,28 +26537,42 @@ Implement the =handoff= type
                       _ => None,
                   })
                   .unwrap_or_default();
-              let is_dh = type_str == "dh-key"
+              let is_dh = type_str == "kem-key"
+                  || type_str == "dh-key"
                   || type_str == "DiffieHellmanKey"
-                  || label == "dh-x25519"
+                  || label.starts_with("kem-")
+                  || label.starts_with("dh-")
                   || a.get(&fit!("algorithm"))
                       .and_then(|v| String::try_derive(v).ok())
                       .as_deref()
-                      == Some("x25519");
+                      .is_some_and(|alg| alg.contains("kem") || alg == "x25519");
 
-              let pk_opt: Option<[u8; 32]> = a
+              let pk_opt: Option<Vec<u8>> = a
                   .get(&fit!("pubkey"))
                   .or_else(|| a.get(&fit!("public")))
-                  .and_then(|v| Bytes::try_derive(v).ok())
-                  .and_then(|b| b.try_into().ok());
+                  .and_then(|v| match v {
+                      Item::Bytes(b) => Some((*b).clone()),
+                      Item::String(s) => graph_store::decode_b64_or_hex(s.as_str()).ok(),
+                      other => Bytes::try_derive(other).ok(),
+                  })
+                  .filter(|b| !b.is_empty());
 
               let child_lock_edn = a.get(&fit!("child-lock")).map(|v| v.emit()).or_else(|| {
                   if !is_dh && a.get(&fit!("child-hash")).is_none() {
-                      if let Some(pk) = pk_opt {
-                          let pub_assoc: Item = assoc::Association::derive_iter([
-                              (fit!("public"), pk.to_vec().fit()),
-                              (fit!("type"), fit!("elliptic-curve-key")),
-                          ])
-                          .fit();
+                      if let Some(ref pk) = pk_opt {
+                          let mut pairs = Vec::new();
+                          for (k, v) in a.clone().into_iter() {
+                              if k != fit!("secret") && k != fit!("label") {
+                                  pairs.push((k, v));
+                              }
+                          }
+                          if !pairs.iter().any(|(k, _)| k == &fit!("public")) {
+                              pairs.push((fit!("public"), pk.clone().fit()));
+                          }
+                          if !pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                              pairs.push((fit!("type"), fit!("signing-key")));
+                          }
+                          let pub_assoc: Item = assoc::Association::derive_iter(pairs).fit();
                           return Some(format!("[{} ⚓ verify]", pub_assoc.emit()));
                       }
                   }
@@ -25713,6 +26641,8 @@ Implement the =handoff= type
                   let b: Bytes = v.try_fit()?;
                   b.try_into()
                       .map_err(|_| p2p_err("child-hash must be 32 bytes"))?
+              } else if let Some(v) = a.get(&fit!("key_hash")).or_else(|| a.get(&fit!("key-hash"))) {
+                  db::decode_digest_item(&v, "key_hash")?
               } else if !is_dh {
                   if let Some(ref c_edn) = child_lock_edn {
                       db::hash_kcats_item(&c_edn.clone().fit())
@@ -25720,15 +26650,15 @@ Implement the =handoff= type
                       let b: Bytes = v.try_fit()?;
                       b.try_into()
                           .map_err(|_| p2p_err("script-hash must be 32 bytes"))?
-                  } else if let Some(pk) = pk_opt {
-                      pk
+                  } else if let Some(ref pk) = pk_opt {
+                      graph_store::pubkey_digest_32(pk)
                   } else {
                       return Err(p2p_err(
                           "child reference must be 32-byte hash, base64 string, or auth/key assoc",
                       ));
                   }
-              } else if let Some(pk) = pk_opt {
-                  pk
+              } else if let Some(ref pk) = pk_opt {
+                  graph_store::pubkey_digest_32(pk)
               } else {
                   return Err(p2p_err(
                       "child reference must be 32-byte hash, base64 string, or auth/key assoc",
@@ -25804,24 +26734,28 @@ Implement the =handoff= type
       stream_id: &str,
   ) -> Result<([u8; 32], Vec<[u8; 32]>, Option<[u8; 32]>), Error> {
       let info = store.stream_info(stream_id).map_err(db::store_err)?;
+      let root_hash_32 = graph_store::pubkey_digest_32(&info.pubkey);
       let kr = store
           .get_keyring(stream_id)
           .map_err(db::store_err)?
           .ok_or_else(|| p2p_err(format!("no local keyring entry for '{stream_id}'")))?;
       let (Some(ref auth_edn), Some(ref signer_edn)) = (kr.auth_script, kr.signer_prog) else {
-          return Ok((info.pubkey, vec![info.pubkey], Some(info.pubkey)));
+          return Ok((root_hash_32, vec![root_hash_32], Some(root_hash_32)));
       };
       db::ensure_head_verifier_registered();
+      for (h, edn) in db::collect_static_preimages_from_keyring(auth_edn, signer_edn) {
+          let _ = store.put_lock_script(&h, &edn);
+      }
       let probe = b"subverse-revoke-auth-probe";
       let sig_payload = db::run_script_signer(auth_edn, signer_edn, probe).map_err(db::store_err)?;
       let verifier = graph_store::default_head_verifier()
           .ok_or_else(|| p2p_err("no script HeadVerifier registered"))?;
       let verified = verifier
-          .verify_script_head_with_preimages(&info.pubkey, probe, &sig_payload, &|h| {
+          .verify_script_head_with_preimages(&root_hash_32, probe, &sig_payload, &|h| {
               store.get_lock_script(h).ok().flatten()
           })
           .map_err(db::store_err)?;
-      Ok((info.pubkey, verified.trace, verified.signer_hash))
+      Ok((root_hash_32, verified.trace, verified.signer_hash))
   }
 
   fn ensure_subverse_identity_node(
@@ -25941,20 +26875,22 @@ Implement the =handoff= type
                   preimages.push((top_hash, top_edn.clone()));
                   (top_edn, top_hash, top_signer)
               }
-          } else if let (Some(pub_v), Some(sec_v)) = (a.get(&fit!("public")), a.get(&fit!("secret")))
-          {
-              // Raw cold Ed25519 keypair: build inner `p2pk` R and top-level `T = hash(R) delegated-by`!
-              let pub_assoc: Item = assoc::Association::derive_iter([
-                  (fit!("public"), pub_v.clone()),
-                  (fit!("type"), fit!("elliptic-curve-key")),
-              ])
-              .fit();
-              let full_key: Item = assoc::Association::derive_iter([
-                  (fit!("public"), pub_v),
-                  (fit!("secret"), sec_v),
-                  (fit!("type"), fit!("elliptic-curve-key")),
-              ])
-              .fit();
+          } else if a.get(&fit!("public")).is_some() && a.get(&fit!("secret")).is_some() {
+              // Raw cold SLH-DSA / ML-DSA keypair: build inner `p2pk` R and top-level `T = hash(R) delegated-by`!
+              let mut pub_pairs = Vec::new();
+              let mut full_pairs = Vec::new();
+              for (k, v) in a.clone().into_iter() {
+                  full_pairs.push((k.clone(), v.clone()));
+                  if k != fit!("secret") {
+                      pub_pairs.push((k, v));
+                  }
+              }
+              if !pub_pairs.iter().any(|(k, _)| k == &fit!("type")) {
+                  pub_pairs.push((fit!("type"), fit!("signing-key")));
+                  full_pairs.push((fit!("type"), fit!("signing-key")));
+              }
+              let pub_assoc: Item = assoc::Association::derive_iter(pub_pairs).fit();
+              let full_key: Item = assoc::Association::derive_iter(full_pairs).fit();
               let inner_str = format!("[{} ⚓ verify]", pub_assoc.emit());
               let inner_parsed = crate::serialize::parse(inner_str)?;
               let inner_item = inner_parsed
@@ -25975,7 +26911,7 @@ Implement the =handoff= type
               (top_edn, top_hash, top_signer)
           } else {
               return Err(p2p_err(
-                  "root-create requires an auth bundle [[lock ...] [signer ...]] or Ed25519 keypair",
+                  "root-create requires an auth bundle [[lock ...] [signer ...]] or signing keypair",
               ));
           };
 
@@ -26048,6 +26984,8 @@ Implement the =handoff= type
               batch_size: 1,
               skip_unchanged: false,
               unsealed_count: AtomicUsize::new(0),
+              last_seal_ms: std::sync::atomic::AtomicU64::new(0),
+              flush_scheduled: AtomicBool::new(false),
           })))
       }))
   }
@@ -26087,10 +27025,15 @@ Implement the =handoff= type
               if cref.is_dh {
                   let dh_id = format!("dh_{child_b64}");
                   let eff_label = if cref.label.is_empty() {
-                      "dh-x25519".to_string()
+                      "kem-ml-kem-1024-p384".to_string()
                   } else {
                       cref.label
                   };
+                  let full_pk_b64 = cref
+                      .pubkey
+                      .as_ref()
+                      .map(|b| graph_store::encode_b64(b))
+                      .unwrap_or_else(|| child_b64.clone());
                   store
                       .append_node_upsert(
                           &s.stream_id,
@@ -26098,8 +27041,9 @@ Implement the =handoff= type
                           "DiffieHellmanKey",
                           &eff_label,
                           &serde_json::json!({
-                              "pubkey": child_b64,
-                              "algorithm": "x25519",
+                              "pubkey": full_pk_b64,
+                              "key_hash": child_b64,
+                              "algorithm": "ml-kem-1024-p384",
                               "label": eff_label,
                               "status": "active",
                           }),
@@ -27756,8 +28700,8 @@ Implement the =handoff= type
           let store_a = Arc::new(Mutex::new(GraphStore::open(&db_a_path).unwrap()));
           let store_b = Arc::new(Mutex::new(GraphStore::open(&db_b_path).unwrap()));
 
-          let kp = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-          let pk_bytes = kp.verifying_key().to_bytes();
+          let kp = generate_signing_key();
+          let pk_bytes = kp.verifying_key().to_vec();
           let sid = "snippet_stream_misregistered_as_root".to_string();
 
           {
@@ -29414,6 +30358,7 @@ Implement the =handoff= type
                                           subscribed: true,
                                           peers: Vec::new(),
                                           is_source: false,
+                                          preimages: Vec::new(),
                                       })
                                       .collect();
                                   let _ = stalled_swarm
@@ -29428,6 +30373,7 @@ Implement the =handoff= type
                                           stream_id,
                                           chunks: vec![chunk0.clone()],
                                           historical_heads: Vec::new(),
+                                          preimages: Vec::new(),
                                       },
                                   );
                               }
@@ -29466,6 +30412,7 @@ Implement the =handoff= type
                   consistency_proof: Some(cproof_1_to_2),
                   peers_sample: Vec::new(),
                   is_source: false,
+                  preimages: Vec::new(),
               },
           );
 
@@ -29535,6 +30482,7 @@ Implement the =handoff= type
                   consistency_proof: Some(cproof_2_to_3),
                   peers_sample: Vec::new(),
                   is_source: false,
+                  preimages: Vec::new(),
               },
           );
 
@@ -29554,6 +30502,7 @@ Implement the =handoff= type
                                   stream_id,
                                   chunks: vec![corrupt_chunk1.clone()],
                                   historical_heads: Vec::new(),
+                                  preimages: Vec::new(),
                               },
                           );
                           break;

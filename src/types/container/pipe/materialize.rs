@@ -776,10 +776,18 @@ mod tests {
     #[tokio::test]
     async fn round_trip_flatten_hydrate_and_incremental_patch() {
         let sk = generate_signing_key();
-        let pk = sk.verifying_key().to_bytes();
+        let pk = sk.verifying_key().to_vec();
+        let pk_hash = graph_store::pubkey_digest_32(&pk);
         let mut store = GraphStore::open_in_memory().unwrap();
         store
-            .create_stream_with_auth("alice_raw", &pk, "stream", false, "ed25519", Some(&pk))
+            .create_stream_with_auth(
+                "alice_raw",
+                &pk,
+                "stream",
+                false,
+                graph_store::RAW_SIG_AUTH_MODE,
+                Some(&pk_hash),
+            )
             .unwrap();
         store
             .ensure_view_stream("view:alice_raw", Some("alice_raw"), &pk)
