@@ -65,11 +65,7 @@ impl StreamIn {
             return Ok(());
         }
         let head_opt = {
-            let mut store = self
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&self.peer.store);
             let info = store.stream_info(&self.stream_id).map_err(db::store_err)?;
             self.unsealed_count.store(0, Ordering::Release);
             if info.next_seq <= info.sealed_seq {
@@ -109,11 +105,7 @@ impl StreamIn {
         let _guard = self.writer_lock.lock().await;
 
         let (head_opt, first_item_opt, did_append, need_timer, prev_seal_ms) = {
-            let mut store = self
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&self.peer.store);
             if let Some(ref w) = writer_guard {
                 check_writer_root_on_store(&store, &self.stream_id, w)?;
             }
@@ -310,10 +302,7 @@ fn ensure_stream_from_spec(
 
     // Shorthand: existing `StreamIn`, bare string `stream_id`, or 32-byte ID already registered in SQLite.
     if let Item::StreamIn(s) = spec_item {
-        let store = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let store = db::lock_shared_store(&peer.store);
         let info = store.stream_info(&s.stream_id).map_err(db::store_err)?;
         if let Some(ref p) = scoped_persona {
             if !store
@@ -338,10 +327,7 @@ fn ensure_stream_from_spec(
             .try_into()
             .map_err(|_| p2p_err("stream id bytes must be 32 bytes"))?;
         let sid = super::structural_query::encode_b64_nopad(&arr);
-        let store = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let store = db::lock_shared_store(&peer.store);
         let info = store.stream_info(&sid).map_err(db::store_err)?;
         if let Some(ref p) = scoped_persona {
             if !store
@@ -362,10 +348,7 @@ fn ensure_stream_from_spec(
         });
     }
     if let Item::String(s) = spec_item {
-        let store = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let store = db::lock_shared_store(&peer.store);
         let info = store.stream_info(&s).map_err(db::store_err)?;
         if let Some(ref p) = scoped_persona {
             if !store
@@ -491,10 +474,7 @@ fn ensure_stream_from_spec(
     };
 
     {
-        let mut store = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?;
+        let mut store = db::lock_shared_store(&peer.store);
         if let Some(ref p) = scoped_persona {
             let already_granted = store
                 .persona_has_stream(p, &stream_id)
@@ -982,10 +962,7 @@ pub fn stream_open(
             let wlock = writer_lock_for(&peer.db_path, &stream_id);
             let (tail_head, existing_meta) = {
                 let _wg = wlock.lock().await;
-                let mut store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let mut store = db::lock_shared_store(&peer.store);
                 if let Some(ref w) = writer_guard {
                     check_writer_root_on_store(&store, &stream_id, w)?;
                 }
@@ -1169,20 +1146,14 @@ pub fn stream_open(
             .or_else(|| opts.secret_opt.as_ref().map(|s| derive_stream_capability(s).0));
         if let Some(ref existing_id) = resume_id_opt {
             let exists_locally = {
-                let store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let store = db::lock_shared_store(&peer.store);
                 store.stream_info(existing_id).is_ok()
             };
             if exists_locally {
                 let wlock = writer_lock_for(&peer.db_path, existing_id);
                 let (tail_head, existing_meta) = {
                     let _wg = wlock.lock().await;
-                    let mut store = peer
-                        .store
-                        .lock()
-                        .map_err(|_| p2p_err("store lock poisoned"))?;
+                    let mut store = db::lock_shared_store(&peer.store);
                     if let Some(ref w) = writer_guard {
                         check_writer_root_on_store(&store, existing_id, w)?;
                     }
@@ -1295,10 +1266,7 @@ pub fn stream_open(
             let sh = opts.script_hash.ok_or_else(|| {
                 p2p_err("script stream requires [lock ...] or [script-hash ...]")
             })?;
-            let store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&peer.store);
             store
                 .ensure_stream_with_auth(
                     &stream_id,
@@ -1341,10 +1309,7 @@ pub fn stream_open(
             let sk = SigningKey::from_bytes(&sk_bytes);
             let pk = sk.verifying_key().to_vec();
 
-            let store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&peer.store);
             store
                 .ensure_stream_with_auth(
                     &stream_id,
@@ -1381,10 +1346,7 @@ pub fn stream_open(
 
         let initial_meta = opts.metadata;
         let meta_head = if let Some(ref meta_item) = initial_meta {
-            let mut store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&peer.store);
             let now = db::now_unix();
             db::append_kcats_item_to_stream(&mut store, &stream_id, meta_item, now)?;
             match db::seal_stream_auto(&mut store, &stream_id, now) {
@@ -1435,11 +1397,7 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
     match target {
         Item::StreamIn(s) => {
             let (flushed_head, info_res) = {
-                let mut store = s
-                    .peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let mut store = db::lock_shared_store(&s.peer.store);
                 if let Some(ref p) = scoped_persona {
                     if !store
                         .persona_has_stream(p, &s.stream_id)
@@ -1472,7 +1430,7 @@ pub fn stream_info(target: Item) -> axiom::ItemResult {
             let stream_id: String = other.try_fit()?;
             let db_path = db::resolve_db_path()?;
             let shared = db::open_shared_store(&db_path)?;
-            let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&shared);
             if let Some(ref p) = scoped_persona {
                 if !store
                     .persona_has_stream(p, &stream_id)
@@ -1533,10 +1491,7 @@ pub fn stream_sync(
 
     types::Sometime::Future(Box::pin(async move {
         let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
-        let initial_tree_size = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
+        let initial_tree_size = db::lock_shared_store(&peer.store)
             .stream_info(&spec.stream_id)
             .map_err(db::store_err)?
             .tree_size;
@@ -1553,10 +1508,7 @@ pub fn stream_sync(
         let deadline = tokio::time::Instant::now() + Duration::from_millis(spec.timeout_ms);
         loop {
             let done = {
-                let store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let store = db::lock_shared_store(&peer.store);
                 let info = store.stream_info(&spec.stream_id).map_err(db::store_err)?;
                 let missing = store
                     .missing_chunk_indices(&spec.stream_id)
@@ -1572,10 +1524,7 @@ pub fn stream_sync(
         }
 
         let (should_unwatch, info_res) = {
-            let store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&peer.store);
             let is_followed = store
                 .list_followed_streams()
                 .ok()
@@ -1633,10 +1582,7 @@ pub fn stream_follow(
     types::Sometime::Future(Box::pin(async move {
         for spec in specs {
             {
-                let store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let store = db::lock_shared_store(&peer.store);
                 store
                     .set_stream_followed(&spec.stream_id, true, spec.share)
                     .map_err(db::store_err)?;
@@ -1667,10 +1613,7 @@ pub fn stream_unfollow(
     types::Sometime::Future(Box::pin(async move {
         for sid in sids {
             {
-                let store = peer
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let store = db::lock_shared_store(&peer.store);
                 store
                     .set_stream_followed(&sid, false, false)
                     .map_err(db::store_err)?;
@@ -1687,10 +1630,7 @@ fn resolve_blob_ref_for_peer(peer: &PeerHandle, blob_item: Item) -> Result<BlobR
     match blob_item {
         Item::Bytes(_) | Item::String(_) => {
             let root = db::decode_digest_item(&blob_item, "merkle_root")?;
-            let store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&peer.store);
             store
                 .blob_ref(&root)
                 .map_err(db::store_err)?
@@ -1746,10 +1686,7 @@ pub fn blob_sync(
         let _ = peer
             .ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 8000)
             .await;
-        let status = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
+        let status = db::lock_shared_store(&peer.store)
             .blob_status(&blob_ref.merkle_root)
             .map_err(db::store_err)?
             .ok_or_else(|| p2p_err("missing registered blob status"))?;
@@ -1774,10 +1711,7 @@ pub fn blob_get(
     types::Sometime::Future(Box::pin(async move {
         peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
             .await?;
-        let bytes = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
+        let bytes = db::lock_shared_store(&peer.store)
             .read_blob_all(&blob_ref.merkle_root, blob_ref.key.as_ref())
             .map_err(db::store_err)?;
         Ok(bytes.fit())
@@ -1810,10 +1744,7 @@ pub fn blob_slice(
             blob_chunk_range_for_slice(blob_ref.byte_size, blob_ref.chunk_size, offset, len);
         peer.ensure_blob_chunks(&blob_ref, start_chunk, end_chunk, 10_000)
             .await?;
-        let bytes = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
+        let bytes = db::lock_shared_store(&peer.store)
             .read_blob_slice(&blob_ref.merkle_root, offset, len, blob_ref.key.as_ref())
             .map_err(db::store_err)?;
         Ok(bytes.fit())
@@ -1837,10 +1768,7 @@ pub fn blob_file(
     types::Sometime::Future(Box::pin(async move {
         peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
             .await?;
-        let path = peer
-            .store
-            .lock()
-            .map_err(|_| p2p_err("store lock poisoned"))?
+        let path = db::lock_shared_store(&peer.store)
             .export_blob_file(
                 &blob_ref.merkle_root,
                 if blob_ref.filename.is_empty() {
@@ -2150,13 +2078,13 @@ fn ensure_subverse_identity_node(
         .map_err(db::store_err)?
         .is_none()
     {
-        let short = &root_stream_id[..root_stream_id.len().min(12)];
+        let short: String = root_stream_id.chars().take(12).collect();
         store
             .append_node_upsert(
                 root_stream_id,
                 &ident_node_id,
                 "SubverseIdentity",
-                short,
+                &short,
                 &serde_json::json!({
                     "address": root_stream_id,
                     "status": "active",
@@ -2316,10 +2244,7 @@ pub fn root_create(
         let wlock = writer_lock_for(&peer.db_path, &stream_id);
         let tail_head = {
             let _wg = wlock.lock().await;
-            let mut store = peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&peer.store);
             for (h, edn) in &preimages {
                 store.put_lock_script(h, edn).map_err(db::store_err)?;
             }
@@ -2393,11 +2318,7 @@ pub fn root_assign(
     types::Sometime::Future(Box::pin(async move {
         let _wg = s.writer_lock.lock().await;
         let head_opt = {
-            let mut store = s
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&s.peer.store);
             let now = db::now_unix();
             let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
             let child_b64 = graph_store::encode_b64(&cref.hash);
@@ -2609,11 +2530,7 @@ pub fn root_revoke(
     types::Sometime::Future(Box::pin(async move {
         let _wg = s.writer_lock.lock().await;
         let head_opt = {
-            let mut store = s
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&s.peer.store);
             let (root_id, trace, signer_hash) =
                 active_root_stream_signer(&store, &s.stream_id)?;
             if !store
@@ -2754,11 +2671,7 @@ pub fn root_revoke_self(
     types::Sometime::Future(Box::pin(async move {
         let _wg = s.writer_lock.lock().await;
         let head_opt = {
-            let mut store = s
-                .peer
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let mut store = db::lock_shared_store(&s.peer.store);
             let (root_id, trace, signer_hash) =
                 active_root_stream_signer(&store, &s.stream_id)?;
             if !store
@@ -2771,14 +2684,14 @@ pub fn root_revoke_self(
             }
             let now = db::now_unix();
             let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
-            let short = &s.stream_id[..s.stream_id.len().min(12)];
+            let short: String = s.stream_id.chars().take(12).collect();
 
             store
                 .append_node_upsert(
                     &s.stream_id,
                     &ident_node_id,
                     "SubverseIdentity",
-                    short,
+                    &short,
                     &serde_json::json!({
                         "address": s.stream_id,
                         "status": "revoked",

@@ -1290,13 +1290,16 @@ where
             Ok('\t')
         }
         s if s.starts_with('u') && s.len() >= 5 => {
-            let unicode_repr = &s[1..5];
-            if let Ok(u) = u16::from_str_radix(unicode_repr, 16) {
-                if let Some(chr) = char::from_u32(u as u32) {
-                    for _ in 0..5 {
-                        iter.next();
+            if let Some(unicode_repr) = s.get(1..5) {
+                if let Ok(u) = u16::from_str_radix(unicode_repr, 16) {
+                    if let Some(chr) = char::from_u32(u as u32) {
+                        for _ in 0..5 {
+                            iter.next();
+                        }
+                        Ok(chr)
+                    } else {
+                        Err(ParserError::InvalidCharacterSpecification)
                     }
-                    Ok(chr)
                 } else {
                     Err(ParserError::InvalidCharacterSpecification)
                 }

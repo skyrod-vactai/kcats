@@ -351,7 +351,7 @@ fn insert_line_breaks(input: &str, max_items: usize, max_chars: usize) -> String
     let mut current_line_length = 0;
     let mut open_list_stack: Vec<(usize, usize)> = Vec::new();
     open_list_stack.push((0, 0));
-    let mut last_char: char = '\n';
+    let mut escaped = false;
     let mut in_string: bool = false;
     let mut in_tag = false;
     let mut chars = input.chars().peekable(); // Convert to a Peekable iterator
@@ -359,38 +359,56 @@ fn insert_line_breaks(input: &str, max_items: usize, max_chars: usize) -> String
     while let Some(c) = chars.next() {
         current_line_length += 1;
 
+        if in_string {
+            result.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        if escaped {
+            result.push(c);
+            escaped = false;
+            continue;
+        }
+
         match c {
+            '\\' => {
+                escaped = true;
+                result.push(c);
+            }
             '"' => {
-                if last_char != '\\' {
-                    in_string = !in_string;
-                }
+                in_string = true;
                 result.push(c);
             }
             '[' => {
-                if !in_string && last_char != '\\' {
-                    open_list_stack.push((0, 0)); // Start a new list
-                }
+                open_list_stack.push((0, 0)); // Start a new list
                 result.push(c);
             }
             ']' => {
                 result.push(c);
-                if !in_string && last_char != '\\' {
-                    let (last_count, break_count) = open_list_stack.pop().unwrap();
-                    //println!("items, breaks: {}, {}", last_count, break_count);
-                    if (last_count == 1 || last_count >= 6 || break_count > 0)
-                        && chars.peek() != Some(&']')
-                    {
-                        // Only add a newline if the next character is not a closing bracket
-                        result.push('\n');
-                        let (_, break_count) = open_list_stack.last_mut().unwrap();
-                        *break_count += 1;
-                        current_line_length = 0;
+                if open_list_stack.len() > 1 {
+                    if let Some((last_count, break_count)) = open_list_stack.pop() {
+                        if (last_count == 1 || last_count >= 6 || break_count > 0)
+                            && chars.peek() != Some(&']')
+                        {
+                            // Only add a newline if the next character is not a closing bracket
+                            result.push('\n');
+                            if let Some((_, parent_break_count)) = open_list_stack.last_mut() {
+                                *parent_break_count += 1;
+                            }
+                            current_line_length = 0;
+                        }
                     }
                 }
             }
             ' ' => {
-                if !in_string {
-                    let (last_count, break_count) = open_list_stack.last_mut().unwrap();
+                if let Some((last_count, break_count)) = open_list_stack.last_mut() {
                     if in_tag {
                         in_tag = false;
                     } else {
@@ -402,27 +420,22 @@ fn insert_line_breaks(input: &str, max_items: usize, max_chars: usize) -> String
                         result.push('\n');
                         *break_count += 1;
                         current_line_length = 0;
-                        //*last_count = 0;
                     }
                 }
                 result.push(c);
             }
             '#' => {
-                if !in_string {
-                    in_tag = true;
-                }
+                in_tag = true;
                 result.push(c);
             }
             _ => {
                 result.push(c);
             }
         }
-        last_char = c;
     }
     if result.ends_with('\n') {
         result.pop();
     }
-    //println!("broken output: {:?}", result);
     result
 }
 

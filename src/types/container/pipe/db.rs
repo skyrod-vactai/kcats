@@ -821,12 +821,35 @@ pub fn notify_local_stream(path: &Path, stream_id: &str) {
     }
 }
 
+/// Locks a shared `GraphStore` mutex, recovering cleanly if a prior holder unwound.
+///
+/// `GraphStore` holds only a `rusqlite::Connection` (whose `Transaction`/`Savepoint`
+/// guards roll back automatically on drop) plus immutable config (`blob_dir`, hooks).
+/// Recovering the guard and rolling back any stray non-autocommit SQLite transaction
+/// prevents a single background-task panic from permanently bricking the node until force-stop.
+pub fn lock_shared_store<'a>(
+    shared: &'a Mutex<GraphStore>,
+) -> std::sync::MutexGuard<'a, GraphStore> {
+    match shared.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!(
+                "[graph_store] WARN: recovering poisoned GraphStore mutex after prior thread panic"
+            );
+            let guard = poisoned.into_inner();
+            shared.clear_poison();
+            if !guard.connection().is_autocommit() {
+                let _ = guard.connection().execute_batch("ROLLBACK");
+            }
+            guard
+        }
+    }
+}
+
 pub(crate) fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
     let path = resolve_db_path()?;
     let shared = open_shared_store(&path)?;
-    let mut guard = shared
-        .lock()
-        .map_err(|_| db_err("database store lock poisoned"))?;
+    let mut guard = lock_shared_store(&shared);
     f(&mut guard)
 }
 
@@ -1184,58 +1207,56 @@ pub fn graph_watch_at(
         loop {
             let mut batch_items: Vec<Item> = Vec::new();
             let frontier_opt: Result<u64, Error> = {
-                match store_feeder.lock() {
-                    Ok(store) => match store.commit_frontier() {
-                        Ok(frontier) => {
-                            if frontier > cursor {
-                                let query_str = if compiled_feeder.is_incremental {
-                                    super::structural_query::build_delta_cypher(
-                                        &compiled_feeder,
-                                        cursor,
-                                        frontier,
-                                    )
-                                } else {
-                                    compiled_feeder.cypher.clone()
-                                };
-                                let mut cfg = build_compile_config(&compiled_feeder.trust_scope);
-                                cfg.persona_root = scoped_persona.clone();
-                                match gs_execute_cypher(
-                                    store.connection(),
-                                    &query_str,
-                                    &HashMap::new(),
-                                    cfg,
-                                ) {
-                                    Ok(res) => {
-                                        for row in res.rows {
-                                            let converted = if let Some(ref alias) = single_alias {
-                                                match row.get(alias) {
-                                                    Some(v) => json_to_item(v),
-                                                    None => json_to_item(&Value::Object(row)),
-                                                }
-                                            } else {
-                                                json_to_item(&Value::Object(row))
-                                            };
-                                            if let Ok(item) = converted {
-                                                if !compiled_feeder.is_incremental {
-                                                    let key = item.emit();
-                                                    if !seen_non_inc.insert(key) {
-                                                        continue;
-                                                    }
-                                                }
-                                                batch_items.push(item);
-                                            }
-                                        }
-                                        Ok(frontier)
-                                    }
-                                    Err(e) => Err(store_err(e)),
-                                }
+                let store = lock_shared_store(&store_feeder);
+                match store.commit_frontier() {
+                    Ok(frontier) => {
+                        if frontier > cursor {
+                            let query_str = if compiled_feeder.is_incremental {
+                                super::structural_query::build_delta_cypher(
+                                    &compiled_feeder,
+                                    cursor,
+                                    frontier,
+                                )
                             } else {
-                                Ok(frontier)
+                                compiled_feeder.cypher.clone()
+                            };
+                            let mut cfg = build_compile_config(&compiled_feeder.trust_scope);
+                            cfg.persona_root = scoped_persona.clone();
+                            match gs_execute_cypher(
+                                store.connection(),
+                                &query_str,
+                                &HashMap::new(),
+                                cfg,
+                            ) {
+                                Ok(res) => {
+                                    for row in res.rows {
+                                        let converted = if let Some(ref alias) = single_alias {
+                                            match row.get(alias) {
+                                                Some(v) => json_to_item(v),
+                                                None => json_to_item(&Value::Object(row)),
+                                            }
+                                        } else {
+                                            json_to_item(&Value::Object(row))
+                                        };
+                                        if let Ok(item) = converted {
+                                            if !compiled_feeder.is_incremental {
+                                                let key = item.emit();
+                                                if !seen_non_inc.insert(key) {
+                                                    continue;
+                                                }
+                                            }
+                                            batch_items.push(item);
+                                        }
+                                    }
+                                    Ok(frontier)
+                                }
+                                Err(e) => Err(store_err(e)),
                             }
+                        } else {
+                            Ok(frontier)
                         }
-                        Err(e) => Err(store_err(e)),
-                    },
-                    Err(_) => Err(db_err("database store lock poisoned")),
+                    }
+                    Err(e) => Err(store_err(e)),
                 }
             };
 
@@ -2413,4 +2434,39 @@ pub fn blob_info(target_item: Item) -> axiom::ItemResult {
         Some(st) => blob_status_to_item(&st),
         None => Item::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_shared_store_recovers_after_panic_and_rolls_back_tx() {
+        let dir = std::env::temp_dir().join(format!(
+            "kcats_poison_recover_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = dir.join("test.db");
+        let shared = open_shared_store(&db_path).expect("open_shared_store");
+
+        // Simulate a thread panicking while holding the mutex mid-BEGIN transaction
+        let shared_panic = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let guard = shared_panic.lock().unwrap();
+            guard.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+            panic!("simulated panic while holding GraphStore mutex");
+        });
+        assert!(handle.join().is_err());
+        assert!(shared.is_poisoned());
+
+        // lock_shared_store must recover, roll back the open tx, and clear poison
+        {
+            let guard = lock_shared_store(&shared);
+            assert!(guard.connection().is_autocommit());
+            let _ = guard.commit_frontier().expect("DB still usable");
+        }
+        assert!(!shared.is_poisoned());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

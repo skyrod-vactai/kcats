@@ -7,9 +7,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
     };
     let store = db::open_shared_store(&db_path)?;
     if !cfg.schemas.is_empty() {
-        let mut guard = store
-            .lock()
-            .map_err(|_| p2p_err("graph store lock poisoned"))?;
+        let mut guard = db::lock_shared_store(&store);
         guard
             .load_schemas(&cfg.schemas)
             .map_err(|e| p2p_err(format!("failed to load schemas: {e}")))?;
@@ -3352,7 +3350,8 @@ pub(super) fn handle_inbound_request(
 
     match request {
         StreamWireRequest::GetHeads { entries } => {
-            let resp = if let Ok(guard) = store_actor.lock() {
+            let resp = {
+                let guard = db::lock_shared_store(store_actor);
                 let mut out_entries = Vec::with_capacity(entries.len().min(HEAD_BATCH_SIZE * 2));
                 for req_entry in entries.into_iter().take(HEAD_BATCH_SIZE * 2) {
                     let head_opt = guard.latest_head(&req_entry.stream_id).ok().flatten();
@@ -3513,8 +3512,6 @@ pub(super) fn handle_inbound_request(
                 StreamWireResponse::Heads {
                     entries: out_entries,
                 }
-            } else {
-                StreamWireResponse::Error("store lock poisoned".into())
             };
             let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
         }
@@ -3572,7 +3569,8 @@ pub(super) fn handle_inbound_request(
                 }
             }
 
-            let resp = if let Ok(guard) = store_actor.lock() {
+            let resp = {
+                let guard = db::lock_shared_store(store_actor);
                 let is_root = guard
                     .stream_info(&stream_id)
                     .map(|i| i.kind == "root")
@@ -3629,8 +3627,6 @@ pub(super) fn handle_inbound_request(
                     historical_heads,
                     preimages: preimage_map.into_iter().collect(),
                 }
-            } else {
-                StreamWireResponse::Error("store lock poisoned".into())
             };
             let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
         }
@@ -3638,7 +3634,8 @@ pub(super) fn handle_inbound_request(
             merkle_root,
             chunk_indices,
         } => {
-            let resp = if let Ok(guard) = store_actor.lock() {
+            let resp = {
+                let guard = db::lock_shared_store(store_actor);
                 let mut chunks = Vec::new();
                 let mut accumulated_wire_bytes: usize = 0;
                 for idx in chunk_indices.into_iter().take(16) {
@@ -3668,8 +3665,6 @@ pub(super) fn handle_inbound_request(
                     merkle_root,
                     chunks,
                 }
-            } else {
-                StreamWireResponse::Error("store lock poisoned".into())
             };
             let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
         }

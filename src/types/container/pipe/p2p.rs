@@ -113,7 +113,7 @@ pub fn check_writer_root_for_stream(stream_id: &str) -> Result<(), Error> {
         return Ok(());
     };
     let shared = db::open_shared_store(&db_path)?;
-    let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+    let store = db::lock_shared_store(&shared);
     check_writer_root_on_store(&store, stream_id, &active_w)
 }
 
@@ -3288,10 +3288,7 @@ impl PeerHandle {
         timeout_ms: u64,
     ) -> Result<(), Error> {
         let missing = {
-            let store = self
-                .store
-                .lock()
-                .map_err(|_| p2p_err("store lock poisoned"))?;
+            let store = db::lock_shared_store(&self.store);
             store
                 .register_blob_manifest(blob_ref)
                 .map_err(db::store_err)?;
@@ -3315,10 +3312,7 @@ impl PeerHandle {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let still_missing = {
-                let store = self
-                    .store
-                    .lock()
-                    .map_err(|_| p2p_err("store lock poisoned"))?;
+                let store = db::lock_shared_store(&self.store);
                 store
                     .missing_blob_chunks_in_range(&blob_ref.merkle_root, start_chunk, end_chunk)
                     .map_err(db::store_err)?
