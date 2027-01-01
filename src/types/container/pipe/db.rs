@@ -774,7 +774,40 @@ pub fn notify_db_commit(path: &Path, notice: CommitNotice) {
     }
 }
 
+static LAST_PANIC_SUMMARY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static PANIC_RECORDER_INIT: Once = Once::new();
+
+fn ensure_panic_recorder_installed() {
+    PANIC_RECORDER_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            let summary = format!("thread '{thread_name}' panicked at {loc}: {payload}");
+            let mut slot = LAST_PANIC_SUMMARY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(summary);
+            prev(info);
+        }));
+    });
+}
+
 pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
+    ensure_panic_recorder_installed();
     ensure_head_verifier_registered();
     let key = canonical_db_key(path);
     let mut guard = STORE_CACHE
@@ -833,8 +866,13 @@ pub fn lock_shared_store<'a>(
     match shared.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
+            let last_panic = LAST_PANIC_SUMMARY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "<no panic recorded>".to_string());
             eprintln!(
-                "[graph_store] WARN: recovering poisoned GraphStore mutex after prior thread panic"
+                "[graph_store] WARN: recovering poisoned GraphStore mutex (last panic: {last_panic})"
             );
             let guard = poisoned.into_inner();
             shared.clear_poison();

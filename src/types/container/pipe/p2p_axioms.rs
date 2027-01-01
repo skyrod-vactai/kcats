@@ -35,12 +35,10 @@ impl StreamIn {
                 return guard.clone();
             }
         }
-        let fetched = self
-            .peer
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
+        let fetched = {
+            let s = db::lock_shared_store(&self.peer.store);
+            db::read_first_stream_item(&s, &self.stream_id)
+        };
         if let Some(ref m) = fetched {
             if let Ok(mut guard) = self.metadata.lock() {
                 *guard = Some(m.clone());
@@ -50,11 +48,8 @@ impl StreamIn {
     }
 
     pub fn read_items(&self) -> Vec<Item> {
-        self.peer
-            .store
-            .lock()
-            .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
-            .unwrap_or_default()
+        let s = db::lock_shared_store(&self.peer.store);
+        db::read_stream_items_from_store(&s, &self.stream_id)
     }
 
     /// Flushes any pending unsealed burst items on this stream into a single signed Merkle chunk.
@@ -893,7 +888,8 @@ pub fn peer_stop(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult>
         // Flush any adaptive burst-coalesced unsealed tails before stopping the swarm actor.
         let flushed_heads: Vec<(String, StreamHead)> = {
             let mut heads = Vec::new();
-            if let Ok(mut store) = handle.store.lock() {
+            {
+                let mut store = db::lock_shared_store(&handle.store);
                 let unsealed_streams: Vec<String> = store
                     .connection()
                     .prepare(
@@ -1227,7 +1223,8 @@ pub fn stream_open(
                     (h, meta)
                 };
                 if opts.share {
-                    if let Ok(store) = peer.store.lock() {
+                    {
+                        let store = db::lock_shared_store(&peer.store);
                         let _ = store.set_stream_followed(existing_id, true, opts.provide_dht);
                     }
                     peer.share_stream(existing_id.clone(), opts.provide_dht)
@@ -1361,7 +1358,8 @@ pub fn stream_open(
         };
 
         if opts.share {
-            if let Ok(store) = peer.store.lock() {
+            {
+                let store = db::lock_shared_store(&peer.store);
                 let _ = store.set_stream_followed(&stream_id, true, opts.provide_dht);
             }
             peer.share_stream(stream_id.clone(), opts.provide_dht)
@@ -2276,11 +2274,10 @@ pub fn root_create(
             db::notify_local_stream(&peer.db_path, &stream_id);
             peer.notify_local_head(stream_id.clone(), h);
         }
-        let root_meta = peer
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| db::read_first_stream_item(&s, &stream_id));
+        let root_meta = {
+            let s = db::lock_shared_store(&peer.store);
+            db::read_first_stream_item(&s, &stream_id)
+        };
         Ok(Item::StreamIn(Arc::new(StreamIn {
             stream_id,
             peer,

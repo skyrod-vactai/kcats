@@ -236,7 +236,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
 
     tokio::spawn(async move {
         let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
-        if let Ok(guard) = store_actor.lock() {
+        {
+            let guard = db::lock_shared_store(&store_actor);
             if let Ok(followed) = guard.list_followed_streams() {
                 for (sid, share) in followed {
                     let ts = guard.stream_info(&sid).map(|i| i.tree_size).unwrap_or(0);
@@ -412,7 +413,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                     // Reconcile volunteer relay, AutoNAT, and Kademlia Server/Client mode on policy changes
                     let (net_snap, pow_snap) = current_platform_snapshots();
                     let low_power_idle = is_low_power_idle(ephemeral, &pow_snap, app_foreground);
-                    if last_policy_eval.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
+                    if last_policy_eval.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30)) {
                         last_policy_eval = Some(now);
                         let want_kad_server = relay_server_mode == RelayServerMode::Always
                             || (!ephemeral
@@ -484,7 +485,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                     if !ephemeral
                         && peer_book_dirty
                         && !peer_book.is_empty()
-                        && last_book_save.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
+                        && last_book_save.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
                     {
                         last_book_save = Some(now);
                         peer_book_dirty = false;
@@ -506,7 +507,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 || !pending_relay_addrs.is_empty()
                                 || !peer_book.is_empty())
                             && last_low_power_relay_dial.is_none_or(|t| {
-                                now.duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
+                                now.saturating_duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
                             })
                         {
                             last_low_power_relay_dial = Some(now);
@@ -530,7 +531,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     None => true,
                                     Some((fails, last_try)) => {
                                         let backoff_secs = 15u64 << fails.min(5);
-                                        now.duration_since(last_try) >= Duration::from_secs(backoff_secs)
+                                        now.saturating_duration_since(last_try) >= Duration::from_secs(backoff_secs)
                                     }
                                 };
                                 if should_dial {
@@ -557,7 +558,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         }
                                         let backoff_secs = 10u64 << entry.fail_count.min(5);
                                         if entry.last_dial_attempt.is_some_and(|t| {
-                                            now.duration_since(t) < Duration::from_secs(backoff_secs)
+                                            now.saturating_duration_since(t) < Duration::from_secs(backoff_secs)
                                         }) {
                                             return None;
                                         }
@@ -599,7 +600,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         // Periodic volunteer relay DHT announcement refresh (every 10m)
                         if relay_active
                             && last_relay_announce
-                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(600))
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(600))
                         {
                             let _ = swarm.behaviour_mut().kad.start_providing(relay_key.clone());
                             last_relay_announce = Some(now);
@@ -612,7 +613,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             } else {
                                 Duration::from_secs(900)
                             };
-                            if last_kad_walk.is_none_or(|t| now.duration_since(t) >= walk_interval)
+                            if last_kad_walk.is_none_or(|t| now.saturating_duration_since(t) >= walk_interval)
                             {
                                 last_kad_walk = Some(now);
                                 swarm.behaviour_mut().kad.get_closest_peers(PeerId::random());
@@ -625,7 +626,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         if !low_power_idle
                             && relay_hubs.len() < target_relays
                             && last_relay_discovery.is_none_or(|t| {
-                                now.duration_since(t) >= Duration::from_secs(relay_discovery_backoff_secs)
+                                now.saturating_duration_since(t) >= Duration::from_secs(relay_discovery_backoff_secs)
                             })
                         {
                             last_relay_discovery = Some(now);
@@ -642,7 +643,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         for (sid, st) in tracked.iter_mut() {
                             st.retain_active_subscribers(now);
                             st.rejected_subscribe_peers
-                                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+                                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
                             prune_excess_upstreams(
                                 &mut swarm,
                                 sid,
@@ -654,7 +655,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             );
                         }
                         recent_transfers
-                            .retain(|_, (_, _, _, ts)| now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
+                            .retain(|_, (_, _, _, ts)| now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
                         let (_, base_max_peers) =
                             compute_peer_budgets(&net_snap, &pow_snap, relay_active, app_foreground);
                         let eff_max_peers = max_peers_override.unwrap_or(base_max_peers);
@@ -708,7 +709,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             if has_role || has_work {
                                 protected.insert(pid);
                             } else {
-                                let idle = now.duration_since(
+                                let idle = now.saturating_duration_since(
                                     last_activity.get(&pid).copied().unwrap_or(now),
                                 );
                                 if idle >= unused_grace {
@@ -802,10 +803,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             }
 
                             let local_tree_size = if st.has_local_head {
-                                store_actor
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.stream_info(stream_id).ok().map(|i| i.tree_size))
+                                db::lock_shared_store(&store_actor)
+                                    .stream_info(stream_id)
+                                    .map(|i| i.tree_size)
                                     .unwrap_or(0)
                             } else {
                                 0
@@ -834,7 +834,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 && !low_power_idle
                                 && st
                                     .last_upstream_topup
-                                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15))
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
                             {
                                 st.last_upstream_topup = Some(now);
                                 let needed = TARGET_PUSH_UPSTREAMS
@@ -871,7 +871,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         }
                                         Some(last_t) => {
                                             let interval = dht_backoff_delay(st.dht_backoff_step);
-                                            let elapsed = now.duration_since(last_t);
+                                            let elapsed = now.saturating_duration_since(last_t);
                                             if elapsed >= interval {
                                                 st.last_dht_query = Some(now);
                                                 st.dht_backoff_step = (st.dht_backoff_step + 1)
@@ -905,7 +905,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 && !st.known_swarm_peers.is_empty()
                                 && st
                                     .last_explorer_probe
-                                    .is_none_or(|t| now.duration_since(t) >= EXPLORER_CHURN_INTERVAL)
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= EXPLORER_CHURN_INTERVAL)
                             {
                                 st.last_explorer_probe = Some(now);
                                 let cands: Vec<PeerId> = st
@@ -985,7 +985,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 if net_snap.online
                                     && !low_power_idle
                                     && dial_cooldowns.get(&hub_pid).is_none_or(|t| {
-                                        now.duration_since(*t) >= Duration::from_secs(30)
+                                        now.saturating_duration_since(*t) >= Duration::from_secs(30)
                                     })
                                 {
                                     let known = peer_book
@@ -1014,7 +1014,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     if let Some(fast_delay) = relay_fast_poll_delay(fast_num) {
                                         let elapsed = last_relay_poll
                                             .get(&hub_pid)
-                                            .map(|t| now.duration_since(*t));
+                                            .map(|t| now.saturating_duration_since(*t));
                                         if elapsed.is_none_or(|e| e >= fast_delay) {
                                             last_relay_poll.insert(hub_pid, now);
                                             let next_num = fast_num.saturating_add(1);
@@ -1119,7 +1119,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         let mut trigger_dht = false;
                         if let Some(tb) = tracked_blobs.get_mut(&root) {
                             if swarm.connected_peers().next().is_some()
-                                && tb.last_dht_query.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+                                && tb.last_dht_query.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
                             {
                                 tb.last_dht_query = Some(now);
                                 trigger_dht = true;
@@ -1256,7 +1256,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 + shared_blobs.values().filter(|&&started| started).count();
                             let lan_peer_count = mdns_peers.len();
                             recent_transfers.retain(|_, (_, _, _, ts)| {
-                                now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW
+                                now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW
                             });
                             let mut recent_list: Vec<RecentTransferSample> = recent_transfers
                                 .iter()
@@ -1270,7 +1270,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         direction: direction.clone(),
                                         chunks: *chunks,
                                         bytes: *bytes,
-                                        age_ms: now.duration_since(*ts).as_millis() as u64,
+                                        age_ms: now.saturating_duration_since(*ts).as_millis() as u64,
                                     }
                                 })
                                 .collect();
@@ -1603,17 +1603,14 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
                             let now = tokio::time::Instant::now();
-                            let (local_tree_size, has_missing, local_head, is_writer) = store_actor
-                                .lock()
-                                .ok()
-                                .map(|g| {
-                                    let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
-                                    let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
-                                    let lh = g.latest_head(&stream_id).ok().flatten();
-                                    let iw = store_has_write_key(&g, &stream_id);
-                                    (ts, miss, lh, iw)
-                                })
-                                .unwrap_or((0, false, None, false));
+                            let (local_tree_size, has_missing, local_head, is_writer) = {
+                                let g = db::lock_shared_store(&store_actor);
+                                let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                let lh = g.latest_head(&stream_id).ok().flatten();
+                                let iw = store_has_write_key(&g, &stream_id);
+                                (ts, miss, lh, iw)
+                            };
                             let has_peers = swarm.connected_peers().next().is_some();
                             let (net_s, pow_s) = current_platform_snapshots();
                             let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
@@ -1679,16 +1676,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::WatchStream { stream_id, share, reply } => {
-                            let (local_tree_size, has_missing, is_writer) = store_actor
-                                .lock()
-                                .ok()
-                                .map(|g| {
-                                    let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
-                                    let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
-                                    let iw = store_has_write_key(&g, &stream_id);
-                                    (ts, miss, iw)
-                                })
-                                .unwrap_or((0, false, false));
+                            let (local_tree_size, has_missing, is_writer) = {
+                                let g = db::lock_shared_store(&store_actor);
+                                let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                let iw = store_has_write_key(&g, &stream_id);
+                                (ts, miss, iw)
+                            };
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                             let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
@@ -1805,9 +1799,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         PeerCommand::NotifyLocalHead { stream_id, head } => {
                             let now = tokio::time::Instant::now();
                             let has_peers = swarm.connected_peers().next().is_some();
-                            let (is_writer, is_root_stream, root_related_peers) =
-                                if let Ok(g) = store_actor.lock() {
-                                    let mut is_root = false;
+                            let (is_writer, is_root_stream, root_related_peers) = {
+                                let g = db::lock_shared_store(&store_actor);
+                                let mut is_root = false;
                                     let mut related = Vec::new();
                                     if let Ok(info) = g.stream_info(&stream_id) {
                                         if info.kind == "root" {
@@ -1850,9 +1844,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         }
                                     }
                                     (store_has_write_key(&g, &stream_id) || is_root, is_root, related)
-                                } else {
-                                    (false, false, Vec::new())
-                                };
+                            };
                             let (net_s, pow_s) = current_platform_snapshots();
                             let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
                                 compute_downstream_fanout_cap(
@@ -1926,10 +1918,10 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         PeerCommand::PushHeadToPeer { target_peer, stream_id } => {
                             if target_peer != local_peer_id {
                                 let now = tokio::time::Instant::now();
-                                let local_head = store_actor
-                                    .lock()
+                                let local_head = db::lock_shared_store(&store_actor)
+                                    .latest_head(&stream_id)
                                     .ok()
-                                    .and_then(|g| g.latest_head(&stream_id).ok().flatten());
+                                    .flatten();
                                 if let Some(head) = local_head {
                                     let st = tracked.entry(stream_id.clone()).or_default();
                                     st.has_local_head = true;
@@ -1952,19 +1944,17 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     );
                                     if is_conn {
                                         let cproof = if prev_kts > 0 && head.tree_size > prev_kts {
-                                            store_actor.lock().ok().and_then(|g| {
-                                                g.consistency_proof(&stream_id, prev_kts, head.tree_size)
-                                                    .ok()
-                                            })
+                                            db::lock_shared_store(&store_actor)
+                                                .consistency_proof(&stream_id, prev_kts, head.tree_size)
+                                                .ok()
                                         } else {
                                             None
                                         };
                                         let from_ts = if cproof.is_some() { prev_kts } else { 0 };
-                                        let preimages = store_actor
-                                            .lock()
-                                            .ok()
-                                            .map(|g| db::collect_head_preimages(&g, &head.signature))
-                                            .unwrap_or_default();
+                                        let preimages = {
+                                            let g = db::lock_shared_store(&store_actor);
+                                            db::collect_head_preimages(&g, &head.signature)
+                                        };
                                         swarm.behaviour_mut().stream_rr.send_request(
                                             &target_peer,
                                             StreamWireRequest::PushHead {
@@ -2007,10 +1997,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
                                 dht_query_streams.insert(qid, stream_id.clone());
                             }
-                            let local_tree_size = store_actor
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
+                            let local_tree_size = db::lock_shared_store(&store_actor)
+                                .stream_info(&stream_id)
+                                .map(|i| i.tree_size)
                                 .unwrap_or(0);
                             let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                             let share_flag = st.shared;
@@ -2063,7 +2052,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             tb.waiters.retain(|w| !w.is_closed());
                             let trigger_dht = connected_nonempty
                                 && tb.last_dht_query.is_none_or(|t| {
-                                    tokio::time::Instant::now().duration_since(t) >= Duration::from_secs(2)
+                                    tokio::time::Instant::now().saturating_duration_since(t) >= Duration::from_secs(2)
                                 });
                             if trigger_dht {
                                 tb.last_dht_query = Some(tokio::time::Instant::now());
@@ -2331,9 +2320,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         .map(|s| s.known_tree_size)
                                         .unwrap_or(0);
                                     let cproof = if prev_kts > 0 && head.tree_size > prev_kts {
-                                        store_actor.lock().ok().and_then(|g| {
-                                            g.consistency_proof(&sid, prev_kts, head.tree_size).ok()
-                                        })
+                                        db::lock_shared_store(&store_actor)
+                                            .consistency_proof(&sid, prev_kts, head.tree_size)
+                                            .ok()
                                     } else {
                                         None
                                     };
@@ -2361,11 +2350,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                     let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                     let preimages = if prev_kts == 0 {
-                                        store_actor
-                                            .lock()
-                                            .ok()
-                                            .map(|g| db::collect_head_preimages(&g, &head.signature))
-                                            .unwrap_or_default()
+                                        let g = db::lock_shared_store(&store_actor);
+                                        db::collect_head_preimages(&g, &head.signature)
                                     } else {
                                         Vec::new()
                                     };
@@ -2478,7 +2464,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let do_full_sync = full_sync_cooldown.is_zero()
                                 || last_peer_full_sync
                                     .get(&peer_id)
-                                    .is_none_or(|t| now.duration_since(*t) >= full_sync_cooldown);
+                                    .is_none_or(|t| now.saturating_duration_since(*t) >= full_sync_cooldown);
                             if do_full_sync {
                                 last_peer_full_sync.insert(peer_id, now);
                             }
@@ -2520,10 +2506,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         st.watch_started_at = Some(now);
                                     }
                                     let kts = if st.has_local_head {
-                                        store_actor
-                                            .lock()
-                                            .ok()
-                                            .and_then(|g| g.stream_info(sid).ok().map(|i| i.tree_size))
+                                        db::lock_shared_store(&store_actor)
+                                            .stream_info(sid)
+                                            .map(|i| i.tree_size)
                                             .unwrap_or(0)
                                     } else {
                                         0
@@ -2886,7 +2871,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         .get(&peer_id)
                                         .is_some_and(|until| now < *until)
                                     || dial_cooldowns.get(&peer_id).is_some_and(|t| {
-                                        now.duration_since(*t) < Duration::from_secs(30)
+                                        now.saturating_duration_since(*t) < Duration::from_secs(30)
                                     });
                                 if !skip_mdns_dial {
                                     dial_cooldowns.insert(peer_id, now);
@@ -2943,7 +2928,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 && !swarm.is_connected(&provider)
                                                 && dial_cooldowns
                                                     .get(&provider)
-                                                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                                                    .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10))
                                             {
                                                 dial_cooldowns.insert(provider, now);
                                                 let _ = swarm.dial(provider);
@@ -2964,10 +2949,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                     st.record_swarm_peer(local_peer_id, p);
                                                 }
                                                 let kts = if st.has_local_head {
-                                                    store_actor
-                                                        .lock()
-                                                        .ok()
-                                                        .and_then(|g| g.stream_info(&sid).ok().map(|i| i.tree_size))
+                                                    db::lock_shared_store(&store_actor)
+                                                        .stream_info(&sid)
+                                                        .map(|i| i.tree_size)
                                                         .unwrap_or(0)
                                                 } else {
                                                     0
@@ -3529,10 +3513,10 @@ pub(super) fn handle_inbound_request(
                 let is_writer = tracked
                     .get(&stream_id)
                     .is_some_and(|st| st.is_local_writer)
-                    || store_actor
-                        .lock()
-                        .ok()
-                        .is_some_and(|g| store_has_write_key(&g, &stream_id));
+                    || {
+                        let g = db::lock_shared_store(store_actor);
+                        store_has_write_key(&g, &stream_id)
+                    };
                 let eff_f_cap = if is_writer {
                     fanout_cap_override.unwrap_or_else(|| base_f_cap.max(4))
                 } else {
@@ -3692,7 +3676,8 @@ pub(super) fn handle_inbound_request(
 
             let mut bad_head_auth = false;
             let mut missing_preimage_fetch = false;
-            let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+            let (prev_ts, new_ts, missing) = {
+                let mut guard = db::lock_shared_store(store_actor);
                 if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
                     bad_head_auth = true;
                 }
@@ -3742,8 +3727,6 @@ pub(super) fn handle_inbound_request(
                     .unwrap_or(0);
                 let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                 (prev_ts, new_ts, miss)
-            } else {
-                (0, 0, Vec::new())
             };
 
             if bad_head_auth {
@@ -3866,7 +3849,7 @@ pub(super) fn handle_inbound_request(
                                 u.last_pushed_tree_size = head.tree_size;
                             }
                         } else if head.tree_size == prev_first_ts && peer != first_peer {
-                            let lag_ms = now.duration_since(first_at).as_secs_f64() * 1000.0;
+                            let lag_ms = now.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
                             if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
                                 u.ema_lag_ms = if u.samples == 0 {
                                     lag_ms
@@ -4167,7 +4150,8 @@ pub(super) fn handle_inbound_response(
                     }
                 }
 
-                let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                let (prev_ts, new_ts, missing) = {
+                    let mut guard = db::lock_shared_store(store_actor);
                     let preimage_ok = db::ingest_verified_wire_preimages(&guard, &preimages).is_ok();
                     if !preimage_ok {
                         bad_auth_penalty_bytes = bad_auth_penalty_bytes.saturating_add(1024);
@@ -4223,8 +4207,6 @@ pub(super) fn handle_inbound_response(
                         .unwrap_or(0);
                     let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                     (prev_ts, new_ts, miss)
-                } else {
-                    (0, 0, Vec::new())
                 };
 
                 if up_to_date {
@@ -4252,7 +4234,7 @@ pub(super) fn handle_inbound_response(
                     st.chunk_retry_backoff.clear();
                     for (&up_pid, u) in st.subscribed_upstreams.iter_mut() {
                         if up_pid != peer
-                            && now.duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
+                            && now.saturating_duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
                             && u.last_pushed_tree_size < new_ts
                         {
                             u.ema_lag_ms = if u.samples == 0 {
@@ -4398,7 +4380,8 @@ pub(super) fn handle_inbound_response(
                 failed_chunks,
                 good_bytes,
                 bad_auth_bytes,
-            ) = if let Ok(mut guard) = store_actor.lock() {
+            ) = {
+                let mut guard = db::lock_shared_store(store_actor);
                 let mut bad_bytes: usize = 0;
                 if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
                     bad_bytes = bad_bytes.saturating_add(1024);
@@ -4460,8 +4443,6 @@ pub(super) fn handle_inbound_response(
                 let latest = guard.latest_head(&stream_id).ok().flatten();
                 let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                 (new_ts, latest, miss, ingested, failed, good, bad_bytes)
-            } else {
-                (0, None, Vec::new(), Vec::new(), Vec::new(), 0, 0)
             };
 
             if good_bytes > 0 || bad_auth_bytes > 0 {
@@ -4717,7 +4698,8 @@ pub(super) fn handle_inbound_response(
                     let mut ingested_any = false;
                     let mut ingested_bytes: usize = 0;
                     let mut bad_bytes: usize = 0;
-                    if let Ok(guard) = store_actor.lock() {
+                    {
+                        let guard = db::lock_shared_store(store_actor);
                         for c in &chunks {
                             match guard.ingest_blob_chunk(c) {
                                 Ok(newly_inserted) => {

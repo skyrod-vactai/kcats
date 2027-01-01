@@ -718,7 +718,7 @@ fn dial_discovered_provider(
     }
     if dial_cooldowns
         .get(&provider)
-        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10))
+        .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(10))
     {
         return;
     }
@@ -831,10 +831,10 @@ fn record_recent_transfer(
     bytes: u64,
 ) {
     let now = tokio::time::Instant::now();
-    map.retain(|_, (_, _, _, ts)| now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
+    map.retain(|_, (_, _, _, ts)| now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
     let key = format!("{direction}:{target_id}");
     if let Some((dir, prev_chunks, prev_bytes, ts)) = map.get_mut(&key) {
-        if dir == direction && now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW {
+        if dir == direction && now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW {
             *prev_chunks = prev_chunks.saturating_add(chunks);
             *prev_bytes = prev_bytes.saturating_add(bytes);
             *ts = now;
@@ -1681,7 +1681,7 @@ struct TrackedBlob {
 impl TrackedBlob {
     fn add_recent_bytes(&mut self, bytes: usize, now: tokio::time::Instant) {
         if let Some(prev) = self.recent_bytes_updated_at {
-            let dt = now.duration_since(prev).as_secs_f64();
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
             if dt > 0.0 {
                 self.recent_bytes *=
                     (-dt * (std::f64::consts::LN_2 / STREAM_RECENT_BYTES_HALF_LIFE_SECS)).exp();
@@ -1705,12 +1705,13 @@ fn dispatch_blob_batches(
     if tb.wanted_chunks.is_empty() {
         return;
     }
-    let missing_set: HashSet<u64> = store_actor
-        .lock()
-        .ok()
-        .and_then(|g| g.missing_blob_chunks(&merkle_root).ok())
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default();
+    let missing_set: HashSet<u64> = {
+        let g = db::lock_shared_store(store_actor);
+        g.missing_blob_chunks(&merkle_root)
+            .ok()
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default()
+    };
     tb.wanted_chunks.retain(|idx| missing_set.contains(idx));
     if tb.wanted_chunks.is_empty() {
         tb.version = tb.version.wrapping_add(1);
@@ -1901,7 +1902,7 @@ struct TrackedStream {
 impl TrackedStream {
     fn decayed_recent_bytes(&mut self, now: tokio::time::Instant) -> f64 {
         if let Some(prev) = self.recent_bytes_updated_at {
-            let dt = now.duration_since(prev).as_secs_f64();
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
             if dt > 0.0 {
                 self.recent_bytes *=
                     (-dt * (std::f64::consts::LN_2 / STREAM_RECENT_BYTES_HALF_LIFE_SECS)).exp();
@@ -1957,7 +1958,7 @@ impl TrackedStream {
     fn retain_active_subscribers(&mut self, now: tokio::time::Instant) {
         self.subscribers.retain(|_, sub| {
             sub.disconnected_at
-                .is_none_or(|disc_ts| now.duration_since(disc_ts) <= OFFLINE_SUBSCRIBER_TTL)
+                .is_none_or(|disc_ts| now.saturating_duration_since(disc_ts) <= OFFLINE_SUBSCRIBER_TTL)
         });
     }
 }
@@ -2010,10 +2011,10 @@ fn schedule_stream_dht_and_peers(
         && (!unsynced.is_empty() || any_inflight)
         && st
             .watch_started_at
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
     if waiting_direct {
         let rem = Duration::from_millis(500)
-            .saturating_sub(now.duration_since(st.watch_started_at.unwrap()));
+            .saturating_sub(now.saturating_duration_since(st.watch_started_at.unwrap()));
         *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
     } else if !skip_dht {
         match st.last_dht_query {
@@ -2026,7 +2027,7 @@ fn schedule_stream_dht_and_peers(
             }
             Some(last_t) => {
                 let interval = dht_backoff_delay(st.dht_backoff_step);
-                let elapsed = now.duration_since(last_t);
+                let elapsed = now.saturating_duration_since(last_t);
                 if elapsed >= interval {
                     st.last_dht_query = Some(now);
                     st.dht_backoff_step =
@@ -2279,7 +2280,7 @@ fn prune_excess_upstreams(
         return;
     }
     if let Some((first_ts, _, first_at)) = st.first_head_arrival {
-        if now.duration_since(first_at) >= HEDGE_MIN_DELAY {
+        if now.saturating_duration_since(first_at) >= HEDGE_MIN_DELAY {
             for u in st.subscribed_upstreams.values_mut() {
                 if u.subscribed_at <= first_at && u.last_pushed_tree_size < first_ts {
                     u.ema_lag_ms = if u.samples == 0 {
@@ -2302,7 +2303,7 @@ fn prune_excess_upstreams(
     let newest_age = st
         .subscribed_upstreams
         .values()
-        .map(|u| now.duration_since(u.subscribed_at))
+        .map(|u| now.saturating_duration_since(u.subscribed_at))
         .min()
         .unwrap_or(Duration::ZERO);
     if !any_measured
@@ -2505,11 +2506,10 @@ fn dispatch_or_queue_head_push(
                     .filter(|wp| wp.peer_id != target_pid.to_string())
                     .cloned()
                     .collect();
-                let preimages = store_actor
-                    .lock()
-                    .ok()
-                    .map(|g| db::collect_head_preimages(&g, &head.signature))
-                    .unwrap_or_default();
+                let preimages = {
+                    let g = db::lock_shared_store(store_actor);
+                    db::collect_head_preimages(&g, &head.signature)
+                };
                 swarm.behaviour_mut().stream_rr.send_request(
                     &target_pid,
                     StreamWireRequest::PushHead {
@@ -2529,7 +2529,7 @@ fn dispatch_or_queue_head_push(
                     .insert(stream_id.to_string(), head.clone());
                 let cooled = push_dial_cooldowns
                     .get(&target_pid)
-                    .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(2));
                 if cooled {
                     push_dial_cooldowns.insert(target_pid, now);
                     dial_peer_with_relays(
@@ -2557,10 +2557,9 @@ fn dispatch_or_queue_head_push(
         }
         if swarm.is_connected(&sub_pid) {
             let cproof = if prev_known_ts > 0 && head.tree_size > prev_known_ts {
-                store_actor.lock().ok().and_then(|g| {
-                    g.consistency_proof(stream_id, prev_known_ts, head.tree_size)
-                        .ok()
-                })
+                let g = db::lock_shared_store(store_actor);
+                g.consistency_proof(stream_id, prev_known_ts, head.tree_size)
+                    .ok()
             } else {
                 None
             };
@@ -2574,11 +2573,10 @@ fn dispatch_or_queue_head_push(
                 .cloned()
                 .collect();
             let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
-            let preimages = store_actor
-                .lock()
-                .ok()
-                .map(|g| db::collect_head_preimages(&g, &head.signature))
-                .unwrap_or_default();
+            let preimages = {
+                let g = db::lock_shared_store(store_actor);
+                db::collect_head_preimages(&g, &head.signature)
+            };
             swarm.behaviour_mut().stream_rr.send_request(
                 &sub_pid,
                 StreamWireRequest::PushHead {
@@ -2598,7 +2596,7 @@ fn dispatch_or_queue_head_push(
                 .insert(stream_id.to_string(), head.clone());
             let cooled = push_dial_cooldowns
                 .get(&sub_pid)
-                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(2));
             if cooled {
                 push_dial_cooldowns.insert(sub_pid, now);
                 dial_peer_with_relays(
@@ -2628,7 +2626,7 @@ fn flush_peer_head_queue(
     let Some(q) = peer_head_queues.get_mut(&peer_id) else {
         return;
     };
-    if !q.identify_done && now.duration_since(q.connected_at) < Duration::from_millis(120) {
+    if !q.identify_done && now.saturating_duration_since(q.connected_at) < Duration::from_millis(120) {
         return;
     }
     let mut inflight_for_peer = inflight_head_batches
@@ -2677,7 +2675,7 @@ fn flush_all_ready_head_queues(
         if let Some(q) = peer_head_queues.get(&pid) {
             if !q.pending_order.is_empty() && !q.identify_done {
                 let rem = Duration::from_millis(120)
-                    .saturating_sub(now.duration_since(q.connected_at));
+                    .saturating_sub(now.saturating_duration_since(q.connected_at));
                 next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
             }
         }
@@ -2819,21 +2817,20 @@ fn schedule_fair_chunk_downloads(
     let pending_dials = dial_cooldowns
         .iter()
         .filter(|(pid, ts)| {
-            now.duration_since(**ts) < Duration::from_secs(5) && !connected.contains(pid)
+            now.saturating_duration_since(**ts) < Duration::from_secs(5) && !connected.contains(pid)
         })
         .count();
     let mut cur_socket_count = connected.len().saturating_add(pending_dials);
 
     for (stream_id, _) in candidate_streams {
-        let (local_tree_size, missing) = if let Ok(guard) = store_actor.lock() {
+        let (local_tree_size, missing) = {
+            let guard = db::lock_shared_store(store_actor);
             let ts = guard
                 .stream_info(&stream_id)
                 .map(|i| i.tree_size)
                 .unwrap_or(0);
             let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
             (ts, miss)
-        } else {
-            (0, Vec::new())
         };
         let Some(st) = tracked.get_mut(&stream_id) else {
             continue;
@@ -2866,7 +2863,7 @@ fn schedule_fair_chunk_downloads(
                     .map(|&ms| Duration::from_millis((ms as u64).saturating_mul(3)))
                     .unwrap_or(HEDGE_MIN_DELAY)
                     .max(HEDGE_MIN_DELAY);
-                let elapsed = now.duration_since(req.sent_at);
+                let elapsed = now.saturating_duration_since(req.sent_at);
                 if elapsed >= hedge_delay {
                     let alt = connected
                         .iter()
@@ -3042,7 +3039,7 @@ fn schedule_fair_chunk_downloads(
                         && !evicted_peers.get(&pid).is_some_and(|until| now < *until)
                         && dial_cooldowns
                             .get(&pid)
-                            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                            .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10))
                 })
                 .filter_map(|pid| {
                     let sc = peer_book
@@ -3089,7 +3086,7 @@ fn schedule_fair_chunk_downloads(
                     .get(&stream_id)
                     .is_some_and(|s| {
                         s.last_straggler_swap
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15))
+                            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
                     });
             if can_swap_straggler {
                 let (best_cand, best_cand_sc) = swarm_cands[0];
@@ -3099,7 +3096,7 @@ fn schedule_fair_chunk_downloads(
                     .filter(|&pid| {
                         connected_since
                             .get(&pid)
-                            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(15))
+                            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(15))
                             && !peer_has_any_subscription_or_role(
                                 pid,
                                 tracked,
