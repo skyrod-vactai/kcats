@@ -3393,6 +3393,7 @@ pub struct PeerHandle {
     cmd_tx: mpsc::UnboundedSender<PeerCommand>,
     listen_addrs: Mutex<Vec<String>>,
     peer_count_rx: tokio::sync::watch::Receiver<usize>,
+    pub(super) demand_watchers: Arc<Mutex<Vec<flume::Sender<Item>>>>,
 }
 
 static NEXT_PEER_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -3434,6 +3435,26 @@ impl PeerHandle {
             target_peer,
             stream_id,
         });
+    }
+
+    pub fn subscribe_demand_receiver(&self) -> flume::Receiver<Item> {
+        let (tx, rx) = flume::bounded(1024);
+        if let Ok(mut guard) = self.demand_watchers.lock() {
+            guard.retain(|s| !s.is_disconnected());
+            guard.push(tx);
+        }
+        rx
+    }
+
+    pub fn subscribe_demand_pipe(&self) -> super::channel::Handoff<Item> {
+        let (id_alloc, _) = super::channel::Handoff::<Item>::unbounded_sink();
+        let rx = self.subscribe_demand_receiver();
+        super::channel::Handoff {
+            receiver: Some(rx),
+            sender: None,
+            bidirectional: false,
+            id: id_alloc.id,
+        }
     }
 
     pub fn to_assoc(&self) -> Item {

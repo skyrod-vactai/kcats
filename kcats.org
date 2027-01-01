@@ -9321,6 +9321,7 @@ We'll define some words as axioms (not in terms of other words, only defined in 
           entries.push(("peer-connect", Box::leak(Box::new(f_async2_push(p2p::peer_connect)))));
           entries.push(("peer-relay", Box::leak(Box::new(f_async2_push(p2p::peer_relay)))));
           entries.push(("peer-peers", Box::leak(Box::new(f_async1(p2p::peer_peers)))));
+          entries.push(("peer-demand", Box::leak(Box::new(f_stack1(p2p::peer_demand)))));
           entries.push(("dht-put", Box::leak(Box::new(f_async3_push(p2p::dht_put)))));
           entries.push(("dht-get", Box::leak(Box::new(f_async2_push(p2p::dht_get)))));
           entries.push(("peer-stop", Box::leak(Box::new(f_async1(p2p::peer_stop)))));
@@ -19707,6 +19708,7 @@ Implement the =handoff= type
       cmd_tx: mpsc::UnboundedSender<PeerCommand>,
       listen_addrs: Mutex<Vec<String>>,
       peer_count_rx: tokio::sync::watch::Receiver<usize>,
+      pub(super) demand_watchers: Arc<Mutex<Vec<flume::Sender<Item>>>>,
   }
 
   static NEXT_PEER_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -19748,6 +19750,26 @@ Implement the =handoff= type
               target_peer,
               stream_id,
           });
+      }
+
+      pub fn subscribe_demand_receiver(&self) -> flume::Receiver<Item> {
+          let (tx, rx) = flume::bounded(1024);
+          if let Ok(mut guard) = self.demand_watchers.lock() {
+              guard.retain(|s| !s.is_disconnected());
+              guard.push(tx);
+          }
+          rx
+      }
+
+      pub fn subscribe_demand_pipe(&self) -> super::channel::Handoff<Item> {
+          let (id_alloc, _) = super::channel::Handoff::<Item>::unbounded_sink();
+          let rx = self.subscribe_demand_receiver();
+          super::channel::Handoff {
+              receiver: Some(rx),
+              sender: None,
+              bidirectional: false,
+              id: id_alloc.id,
+          }
       }
 
       pub fn to_assoc(&self) -> Item {
@@ -20455,6 +20477,8 @@ Implement the =handoff= type
 
       let store_actor = store.clone();
       let db_path_actor = db_path.clone();
+      let demand_watchers: Arc<Mutex<Vec<flume::Sender<Item>>>> = Arc::new(Mutex::new(Vec::new()));
+      let demand_watchers_actor = demand_watchers.clone();
 
       tokio::spawn(async move {
           let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
@@ -20507,6 +20531,7 @@ Implement the =handoff= type
           let mut inflight_head_batches: HashMap<OutboundRequestId, (PeerId, Vec<GetHeadEntry>)> =
               HashMap::new();
           let mut pre_subscriptions: HashMap<PeerId, VecDeque<PreSubEntry>> = HashMap::new();
+          let mut recent_demands: HashMap<String, tokio::time::Instant> = HashMap::new();
           let mut explorer_probe_peers: HashMap<String, PeerId> = HashMap::new();
           #[allow(unused_mut)]
           let mut fanout_cap_override: Option<usize> = None;
@@ -21927,16 +21952,40 @@ Implement the =handoff= type
                               let _ = reply.send(Ok(()));
                           }
                           PeerCommand::WatchStream { stream_id, share, reply } => {
-                              let (local_tree_size, has_missing, is_writer) = {
+                              let (local_tree_size, has_missing, is_writer, root_provider_peers) = {
                                   let g = db::lock_shared_store(&store_actor);
-                                  let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                  let info_opt = g.stream_info(&stream_id).ok();
+                                  let ts = info_opt.as_ref().map(|i| i.tree_size).unwrap_or(0);
                                   let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
                                   let iw = store_has_write_key(&g, &stream_id);
-                                  (ts, miss, iw)
+                                  let mut rpeers = Vec::new();
+                                  if ts == 0 {
+                                      if let Some(rb) = info_opt.and_then(|i| i.root_id) {
+                                          for (other_sid, other_st) in tracked.iter() {
+                                              if other_sid == &stream_id {
+                                                  continue;
+                                              }
+                                              if g.stream_info(other_sid)
+                                                  .is_ok_and(|oi| oi.root_id == Some(rb))
+                                              {
+                                                  for &pid in other_st.subscribed_upstreams.keys() {
+                                                      if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                          rpeers.push(pid);
+                                                      }
+                                                  }
+                                                  for &pid in &other_st.known_swarm_peers {
+                                                      if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                          rpeers.push(pid);
+                                                      }
+                                                  }
+                                              }
+                                          }
+                                      }
+                                  }
+                                  (ts, miss, iw, rpeers)
                               };
                               let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                               let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
-                              let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
                               let now = tokio::time::Instant::now();
                               let (net_s, pow_s) = current_platform_snapshots();
                               let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
@@ -21949,14 +21998,33 @@ Implement the =handoff= type
                                   )
                               });
                               let st = tracked.entry(stream_id.clone()).or_default();
+                              for &rpid in &root_provider_peers {
+                                  st.record_swarm_peer(local_peer_id, rpid);
+                              }
+                              if !root_provider_peers.is_empty()
+                                  && !root_provider_peers.iter().any(|p| connected.contains(p))
+                              {
+                                  for &rpid in root_provider_peers.iter().take(2) {
+                                      dial_peer_with_relays(
+                                          &mut swarm,
+                                          rpid,
+                                          &relay_hubs,
+                                          &mut kad_addrs,
+                                          &peer_book,
+                                          &known_listen_addrs,
+                                          allow_loopback,
+                                      );
+                                  }
+                              }
                               st.want_sync = true;
                               st.has_local_head = local_tree_size > 0;
                               st.has_missing_chunks = has_missing;
                               st.is_local_writer |= is_writer;
-                              if was_watching {
-                                  st.synced_peers.clear();
-                                  st.head_fail_backoff.clear();
+                              if local_tree_size == 0 && !st.is_local_writer {
+                                  st.providing_started = false;
                               }
+                              st.synced_peers.clear();
+                              st.head_fail_backoff.clear();
                               st.watch_started_at = Some(now);
                               st.dht_backoff_step = 0;
                               st.last_dht_query = None;
@@ -22025,6 +22093,11 @@ Implement the =handoff= type
                               let mut unsub_peers = Vec::new();
                               let remove_entry = if let Some(st) = tracked.get_mut(&stream_id) {
                                   st.want_sync = false;
+                                  st.synced_peers.clear();
+                                  if !st.is_local_writer {
+                                      st.shared = false;
+                                      st.provide_dht = false;
+                                  }
                                   unsub_peers.extend(st.subscribed_upstreams.drain().map(|(p, _)| p));
                                   !st.shared
                                       && st.subscribers.is_empty()
@@ -23402,6 +23475,75 @@ Implement the =handoff= type
                               last_activity.insert(peer, tokio::time::Instant::now());
                               match message {
                                   request_response::Message::Request { request, channel, .. } => {
+                                      if let StreamWireRequest::GetHeads { ref entries } = request {
+                                          let has_watchers = demand_watchers_actor
+                                              .lock()
+                                              .ok()
+                                              .is_some_and(|g| g.iter().any(|tx| !tx.is_disconnected()));
+                                          if has_watchers {
+                                              let now_d = tokio::time::Instant::now();
+                                              recent_demands.retain(|_, ts| {
+                                                  now_d.saturating_duration_since(*ts)
+                                                      < Duration::from_secs(2)
+                                              });
+                                              let mut demanded: Vec<(String, u64, bool)> = Vec::new();
+                                              {
+                                                  let g = db::lock_shared_store(&store_actor);
+                                                  for req_entry in entries.iter().take(HEAD_BATCH_SIZE * 2) {
+                                                      let has_head = tracked
+                                                          .get(&req_entry.stream_id)
+                                                          .is_some_and(|st| st.has_local_head)
+                                                          || g.latest_head(&req_entry.stream_id)
+                                                              .ok()
+                                                              .flatten()
+                                                              .is_some();
+                                                      if !has_head {
+                                                          record_pre_subscription(
+                                                              &mut pre_subscriptions,
+                                                              peer,
+                                                              &req_entry.stream_id,
+                                                              req_entry.known_tree_size,
+                                                              req_entry.share,
+                                                          );
+                                                          if !recent_demands
+                                                              .contains_key(&req_entry.stream_id)
+                                                          {
+                                                              recent_demands.insert(
+                                                                  req_entry.stream_id.clone(),
+                                                                  now_d,
+                                                              );
+                                                              demanded.push((
+                                                                  req_entry.stream_id.clone(),
+                                                                  req_entry.known_tree_size,
+                                                                  req_entry.subscribe,
+                                                              ));
+                                                          }
+                                                      }
+                                                  }
+                                              }
+                                              if !demanded.is_empty() {
+                                                  if let Ok(mut wg) = demand_watchers_actor.lock() {
+                                                      wg.retain(|tx| !tx.is_disconnected());
+                                                      let pid_str = peer.to_string();
+                                                      for (sid, kts, sub) in demanded {
+                                                          let ev: Item = assoc::Association::derive_iter([
+                                                              (fit!("stream_id"), sid.fit()),
+                                                              (fit!("peer_id"), pid_str.clone().fit()),
+                                                              (
+                                                                  fit!("known_tree_size"),
+                                                                  Item::Int(kts as i64),
+                                                              ),
+                                                              (fit!("subscribe"), sub.fit()),
+                                                          ])
+                                                          .fit();
+                                                          for tx in wg.iter() {
+                                                              let _ = tx.try_send(ev.clone());
+                                                          }
+                                                      }
+                                                  }
+                                              }
+                                          }
+                                      }
                                       if handle_inbound_request(
                                           &mut swarm,
                                           &store_actor,
@@ -23593,6 +23735,7 @@ Implement the =handoff= type
           cmd_tx,
           listen_addrs: Mutex::new(initial_addrs),
           peer_count_rx,
+          demand_watchers,
       });
 
       if let Ok(mut reg) = PEER_REGISTRY.lock() {
@@ -25918,6 +26061,21 @@ Implement the =handoff= type
           let out: coll::List = peers.into_iter().map(Item::derive).collect();
           Ok(out.fit())
       }))
+  }
+
+  /// `peer-demand`: `( peer_assoc -- demand_handoff_pipe )`
+  /// Returns a bounded non-blocking handoff receiver pipe emitting
+  /// `[[stream_id "..."] [peer_id "..."] [known_tree_size N] [subscribe bool]]`
+  /// whenever a remote peer requests `GetHeads` for a stream not yet hosted locally.
+  pub fn peer_demand(peer_item: Item) -> axiom::ItemResult {
+      let handle = lookup_peer_handle(&peer_item)?;
+      Ok(Item::Handoff(Box::new(handle.subscribe_demand_pipe())))
+  }
+
+  /// Native Rust subscription helper for `GetHeads` misses on `peer_item`.
+  pub fn subscribe_peer_demand(peer_item: &Item) -> Result<flume::Receiver<Item>, Error> {
+      let handle = lookup_peer_handle(peer_item)?;
+      Ok(handle.subscribe_demand_receiver())
   }
 
   /// Query live runtime networking status (listen addrs, external addrs, connected peers, NAT, relay role, known peers).
@@ -31612,6 +31770,108 @@ Implement the =handoff= type
       );
   }
 
+  #[test]
+  fn peer_demand_notifies_on_cold_get_heads_and_pushes_when_stream_created() {
+      let rt = tokio::runtime::Runtime::new().unwrap();
+      rt.block_on(async {
+          let tmp_dir = std::env::temp_dir().join(format!(
+              "kcats_peer_demand_{}",
+              uuid::Uuid::new_v4()
+          ));
+          std::fs::create_dir_all(&tmp_dir).unwrap();
+          let mk_peer = |name: &str| {
+              let db_path = tmp_dir.join(format!("{name}.db"));
+              let listen_list: coll::List =
+                  vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                      .into_iter()
+                      .collect();
+              assoc::Association::derive_iter([
+                  (fit!("listen"), listen_list.fit()),
+                  (fit!("mdns"), false.fit()),
+                  (fit!("relay-server"), "never".to_string().fit()),
+                  (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+              ])
+              .fit()
+          };
+
+          let bridge = peer_start(mk_peer("bridge")).into_future().await.unwrap();
+          let client = peer_start(mk_peer("client")).into_future().await.unwrap();
+          let bridge_h = lookup_peer_handle(&bridge).unwrap();
+          let client_h = lookup_peer_handle(&client).unwrap();
+
+          let demand_rx = subscribe_peer_demand(&bridge).unwrap();
+          let bridge_addrs = bridge_h.refresh_addrs().await;
+          let dial_addr = format!("{}/p2p/{}", bridge_addrs[0], bridge_h.peer_id);
+          let _ = peer_connect(client.clone(), dial_addr.fit())
+              .into_future()
+              .await
+              .unwrap();
+
+          let sk = graph_store::generate_signing_key();
+          let pk = sk.verifying_key().to_bytes();
+          let sid = "cold_demanded_quadkey_v1".to_string();
+
+          // Client follows `sid` BEFORE bridge has created it!
+          let follow_spec = assoc::Association::derive_iter([
+              (fit!("id"), sid.clone().fit()),
+              (fit!("pubkey"), pk.to_vec().fit()),
+              (fit!("encrypted"), false.fit()),
+          ])
+          .fit();
+          stream_follow(client.clone(), follow_spec)
+              .into_future()
+              .await
+              .unwrap();
+
+          // Bridge receives demand notification for `sid`!
+          let ev = tokio::time::timeout(Duration::from_secs(3), demand_rx.recv_async())
+              .await
+              .expect("bridge should receive peer-demand event on cold GetHeads")
+              .unwrap();
+          let ev_assoc = assoc::Associative::try_derive(ev).unwrap();
+          let demanded_sid: String = ev_assoc.get(&fit!("stream_id")).unwrap().try_fit().unwrap();
+          assert_eq!(demanded_sid, sid);
+
+          // Bridge now materializes, seals, and shares `sid` -> pre_subscriptions pushes immediately to client!
+          {
+              let mut g = bridge_h.store.lock().unwrap();
+              g.create_stream(&sid, &pk, "stream", false).unwrap();
+              g.put_keyring(&sid, Some(&sk.to_bytes()), None, None)
+                  .unwrap();
+              g.append_node_upsert(
+                  &sid,
+                  "tile:2:1:1",
+                  "MapTile",
+                  "Tile 2/1/1",
+                  &serde_json::json!({"z": 2, "x": 1, "y": 1}),
+                  100,
+              )
+              .unwrap();
+              let _ = g.seal_chunk(&sid, &sk, None, 101).unwrap();
+          }
+          bridge_h.share_stream(sid.clone(), true).await.unwrap();
+
+          tokio::time::timeout(Duration::from_secs(3), async {
+              loop {
+                  let synced = {
+                      let g = db::lock_shared_store(&client_h.store);
+                      g.stream_info(&sid).is_ok_and(|i| i.tree_size == 1)
+                          && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                  };
+                  if synced {
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(30)).await;
+              }
+          })
+          .await
+          .expect("client must automatically receive pre-subscribed cold stream once bridge materializes it");
+
+          let _ = peer_stop(bridge).into_future().await;
+          let _ = peer_stop(client).into_future().await;
+          let _ = std::fs::remove_dir_all(&tmp_dir);
+      });
+  }
 #+end_src
 * Issues
 ** INPROGRESS [#C] Use a single word for all derivation/conversion  :stdlib:

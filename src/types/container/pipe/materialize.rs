@@ -77,6 +77,7 @@ const SANDBOX_REVOKED_WORDS: &[&str] = &[
     "handoff",
     "identity-status",
     "peer-connect",
+    "peer-demand",
     "peer-peers",
     "peer-relay",
     "peer-start",

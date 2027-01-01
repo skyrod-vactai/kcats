@@ -3681,3 +3681,106 @@ fn relay_net_groups_deduplicate_same_host_volunteers_across_pending_dual_stack_a
         "same-host sibling volunteer must be evicted while independent /48 relay is preserved"
     );
 }
+
+#[test]
+fn peer_demand_notifies_on_cold_get_heads_and_pushes_when_stream_created() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kcats_peer_demand_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mk_peer = |name: &str| {
+            let db_path = tmp_dir.join(format!("{name}.db"));
+            let listen_list: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                    .into_iter()
+                    .collect();
+            assoc::Association::derive_iter([
+                (fit!("listen"), listen_list.fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("relay-server"), "never".to_string().fit()),
+                (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+            ])
+            .fit()
+        };
+
+        let bridge = peer_start(mk_peer("bridge")).into_future().await.unwrap();
+        let client = peer_start(mk_peer("client")).into_future().await.unwrap();
+        let bridge_h = lookup_peer_handle(&bridge).unwrap();
+        let client_h = lookup_peer_handle(&client).unwrap();
+
+        let demand_rx = subscribe_peer_demand(&bridge).unwrap();
+        let bridge_addrs = bridge_h.refresh_addrs().await;
+        let dial_addr = format!("{}/p2p/{}", bridge_addrs[0], bridge_h.peer_id);
+        let _ = peer_connect(client.clone(), dial_addr.fit())
+            .into_future()
+            .await
+            .unwrap();
+
+        let sk = graph_store::generate_signing_key();
+        let pk = sk.verifying_key().to_bytes();
+        let sid = "cold_demanded_quadkey_v1".to_string();
+
+        // Client follows `sid` BEFORE bridge has created it!
+        let follow_spec = assoc::Association::derive_iter([
+            (fit!("id"), sid.clone().fit()),
+            (fit!("pubkey"), pk.to_vec().fit()),
+            (fit!("encrypted"), false.fit()),
+        ])
+        .fit();
+        stream_follow(client.clone(), follow_spec)
+            .into_future()
+            .await
+            .unwrap();
+
+        // Bridge receives demand notification for `sid`!
+        let ev = tokio::time::timeout(Duration::from_secs(3), demand_rx.recv_async())
+            .await
+            .expect("bridge should receive peer-demand event on cold GetHeads")
+            .unwrap();
+        let ev_assoc = assoc::Associative::try_derive(ev).unwrap();
+        let demanded_sid: String = ev_assoc.get(&fit!("stream_id")).unwrap().try_fit().unwrap();
+        assert_eq!(demanded_sid, sid);
+
+        // Bridge now materializes, seals, and shares `sid` -> pre_subscriptions pushes immediately to client!
+        {
+            let mut g = bridge_h.store.lock().unwrap();
+            g.create_stream(&sid, &pk, "stream", false).unwrap();
+            g.put_keyring(&sid, Some(&sk.to_bytes()), None, None)
+                .unwrap();
+            g.append_node_upsert(
+                &sid,
+                "tile:2:1:1",
+                "MapTile",
+                "Tile 2/1/1",
+                &serde_json::json!({"z": 2, "x": 1, "y": 1}),
+                100,
+            )
+            .unwrap();
+            let _ = g.seal_chunk(&sid, &sk, None, 101).unwrap();
+        }
+        bridge_h.share_stream(sid.clone(), true).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let synced = {
+                    let g = db::lock_shared_store(&client_h.store);
+                    g.stream_info(&sid).is_ok_and(|i| i.tree_size == 1)
+                        && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                };
+                if synced {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("client must automatically receive pre-subscribed cold stream once bridge materializes it");
+
+        let _ = peer_stop(bridge).into_future().await;
+        let _ = peer_stop(client).into_future().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    });
+}

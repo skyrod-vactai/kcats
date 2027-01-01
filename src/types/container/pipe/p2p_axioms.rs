@@ -739,6 +739,21 @@ pub fn peer_peers(peer_item: Item) -> types::Sometime<'static, axiom::ItemResult
     }))
 }
 
+/// `peer-demand`: `( peer_assoc -- demand_handoff_pipe )`
+/// Returns a bounded non-blocking handoff receiver pipe emitting
+/// `[[stream_id "..."] [peer_id "..."] [known_tree_size N] [subscribe bool]]`
+/// whenever a remote peer requests `GetHeads` for a stream not yet hosted locally.
+pub fn peer_demand(peer_item: Item) -> axiom::ItemResult {
+    let handle = lookup_peer_handle(&peer_item)?;
+    Ok(Item::Handoff(Box::new(handle.subscribe_demand_pipe())))
+}
+
+/// Native Rust subscription helper for `GetHeads` misses on `peer_item`.
+pub fn subscribe_peer_demand(peer_item: &Item) -> Result<flume::Receiver<Item>, Error> {
+    let handle = lookup_peer_handle(peer_item)?;
+    Ok(handle.subscribe_demand_receiver())
+}
+
 /// Query live runtime networking status (listen addrs, external addrs, connected peers, NAT, relay role, known peers).
 pub fn peer_runtime_info(peer_item: Item) -> types::Sometime<'static, Result<PeerRuntimeInfo, Error>> {
     let handle = match lookup_peer_handle(&peer_item) {

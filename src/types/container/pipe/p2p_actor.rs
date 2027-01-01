@@ -233,6 +233,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
 
     let store_actor = store.clone();
     let db_path_actor = db_path.clone();
+    let demand_watchers: Arc<Mutex<Vec<flume::Sender<Item>>>> = Arc::new(Mutex::new(Vec::new()));
+    let demand_watchers_actor = demand_watchers.clone();
 
     tokio::spawn(async move {
         let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
@@ -285,6 +287,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         let mut inflight_head_batches: HashMap<OutboundRequestId, (PeerId, Vec<GetHeadEntry>)> =
             HashMap::new();
         let mut pre_subscriptions: HashMap<PeerId, VecDeque<PreSubEntry>> = HashMap::new();
+        let mut recent_demands: HashMap<String, tokio::time::Instant> = HashMap::new();
         let mut explorer_probe_peers: HashMap<String, PeerId> = HashMap::new();
         #[allow(unused_mut)]
         let mut fanout_cap_override: Option<usize> = None;
@@ -1705,16 +1708,40 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::WatchStream { stream_id, share, reply } => {
-                            let (local_tree_size, has_missing, is_writer) = {
+                            let (local_tree_size, has_missing, is_writer, root_provider_peers) = {
                                 let g = db::lock_shared_store(&store_actor);
-                                let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                let info_opt = g.stream_info(&stream_id).ok();
+                                let ts = info_opt.as_ref().map(|i| i.tree_size).unwrap_or(0);
                                 let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
                                 let iw = store_has_write_key(&g, &stream_id);
-                                (ts, miss, iw)
+                                let mut rpeers = Vec::new();
+                                if ts == 0 {
+                                    if let Some(rb) = info_opt.and_then(|i| i.root_id) {
+                                        for (other_sid, other_st) in tracked.iter() {
+                                            if other_sid == &stream_id {
+                                                continue;
+                                            }
+                                            if g.stream_info(other_sid)
+                                                .is_ok_and(|oi| oi.root_id == Some(rb))
+                                            {
+                                                for &pid in other_st.subscribed_upstreams.keys() {
+                                                    if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                        rpeers.push(pid);
+                                                    }
+                                                }
+                                                for &pid in &other_st.known_swarm_peers {
+                                                    if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                        rpeers.push(pid);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (ts, miss, iw, rpeers)
                             };
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
-                            let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
                             let now = tokio::time::Instant::now();
                             let (net_s, pow_s) = current_platform_snapshots();
                             let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
@@ -1727,14 +1754,33 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 )
                             });
                             let st = tracked.entry(stream_id.clone()).or_default();
+                            for &rpid in &root_provider_peers {
+                                st.record_swarm_peer(local_peer_id, rpid);
+                            }
+                            if !root_provider_peers.is_empty()
+                                && !root_provider_peers.iter().any(|p| connected.contains(p))
+                            {
+                                for &rpid in root_provider_peers.iter().take(2) {
+                                    dial_peer_with_relays(
+                                        &mut swarm,
+                                        rpid,
+                                        &relay_hubs,
+                                        &mut kad_addrs,
+                                        &peer_book,
+                                        &known_listen_addrs,
+                                        allow_loopback,
+                                    );
+                                }
+                            }
                             st.want_sync = true;
                             st.has_local_head = local_tree_size > 0;
                             st.has_missing_chunks = has_missing;
                             st.is_local_writer |= is_writer;
-                            if was_watching {
-                                st.synced_peers.clear();
-                                st.head_fail_backoff.clear();
+                            if local_tree_size == 0 && !st.is_local_writer {
+                                st.providing_started = false;
                             }
+                            st.synced_peers.clear();
+                            st.head_fail_backoff.clear();
                             st.watch_started_at = Some(now);
                             st.dht_backoff_step = 0;
                             st.last_dht_query = None;
@@ -1803,6 +1849,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let mut unsub_peers = Vec::new();
                             let remove_entry = if let Some(st) = tracked.get_mut(&stream_id) {
                                 st.want_sync = false;
+                                st.synced_peers.clear();
+                                if !st.is_local_writer {
+                                    st.shared = false;
+                                    st.provide_dht = false;
+                                }
                                 unsub_peers.extend(st.subscribed_upstreams.drain().map(|(p, _)| p));
                                 !st.shared
                                     && st.subscribers.is_empty()
@@ -3180,6 +3231,75 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             last_activity.insert(peer, tokio::time::Instant::now());
                             match message {
                                 request_response::Message::Request { request, channel, .. } => {
+                                    if let StreamWireRequest::GetHeads { ref entries } = request {
+                                        let has_watchers = demand_watchers_actor
+                                            .lock()
+                                            .ok()
+                                            .is_some_and(|g| g.iter().any(|tx| !tx.is_disconnected()));
+                                        if has_watchers {
+                                            let now_d = tokio::time::Instant::now();
+                                            recent_demands.retain(|_, ts| {
+                                                now_d.saturating_duration_since(*ts)
+                                                    < Duration::from_secs(2)
+                                            });
+                                            let mut demanded: Vec<(String, u64, bool)> = Vec::new();
+                                            {
+                                                let g = db::lock_shared_store(&store_actor);
+                                                for req_entry in entries.iter().take(HEAD_BATCH_SIZE * 2) {
+                                                    let has_head = tracked
+                                                        .get(&req_entry.stream_id)
+                                                        .is_some_and(|st| st.has_local_head)
+                                                        || g.latest_head(&req_entry.stream_id)
+                                                            .ok()
+                                                            .flatten()
+                                                            .is_some();
+                                                    if !has_head {
+                                                        record_pre_subscription(
+                                                            &mut pre_subscriptions,
+                                                            peer,
+                                                            &req_entry.stream_id,
+                                                            req_entry.known_tree_size,
+                                                            req_entry.share,
+                                                        );
+                                                        if !recent_demands
+                                                            .contains_key(&req_entry.stream_id)
+                                                        {
+                                                            recent_demands.insert(
+                                                                req_entry.stream_id.clone(),
+                                                                now_d,
+                                                            );
+                                                            demanded.push((
+                                                                req_entry.stream_id.clone(),
+                                                                req_entry.known_tree_size,
+                                                                req_entry.subscribe,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !demanded.is_empty() {
+                                                if let Ok(mut wg) = demand_watchers_actor.lock() {
+                                                    wg.retain(|tx| !tx.is_disconnected());
+                                                    let pid_str = peer.to_string();
+                                                    for (sid, kts, sub) in demanded {
+                                                        let ev: Item = assoc::Association::derive_iter([
+                                                            (fit!("stream_id"), sid.fit()),
+                                                            (fit!("peer_id"), pid_str.clone().fit()),
+                                                            (
+                                                                fit!("known_tree_size"),
+                                                                Item::Int(kts as i64),
+                                                            ),
+                                                            (fit!("subscribe"), sub.fit()),
+                                                        ])
+                                                        .fit();
+                                                        for tx in wg.iter() {
+                                                            let _ = tx.try_send(ev.clone());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if handle_inbound_request(
                                         &mut swarm,
                                         &store_actor,
@@ -3371,6 +3491,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         cmd_tx,
         listen_addrs: Mutex::new(initial_addrs),
         peer_count_rx,
+        demand_watchers,
     });
 
     if let Ok(mut reg) = PEER_REGISTRY.lock() {
