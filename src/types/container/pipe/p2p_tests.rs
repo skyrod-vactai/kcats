@@ -215,7 +215,10 @@ fn kad_address_hygiene_filters_unroutable_and_caps_per_peer() {
     assert_eq!(capped.len(), MAX_KAD_ADDRS_PER_PEER);
     assert_eq!(capped[0], global_v6);
     assert_eq!(capped[1], lan);
-    assert!(!capped.contains(&circuit), "circuit tier should sort after direct addrs");
+    assert!(
+        capped.contains(&circuit),
+        "reserved circuit budget must preserve /p2p-circuit fallback alongside direct addrs"
+    );
 }
 
 #[test]
@@ -333,6 +336,11 @@ fn power_aware_budgets_and_idle_delays_quiet_down_on_battery_background() {
     assert_eq!(
         compute_next_maint_delay(true, false, false, false, false, true, true, true, 60),
         Duration::from_secs(60)
+    );
+    assert_eq!(
+        compute_next_maint_delay(false, false, false, false, false, true, true, true, 15),
+        Duration::from_secs(5),
+        "foreground empty-mesh retry must stay fast (2..5s) rather than falling through to 30s"
     );
 }
 
@@ -660,12 +668,12 @@ fn ipv6_first_priority_peer_book_merge_and_dial_ordering() {
             vec![
                 p2p_suffixed(&global_v6),
                 p2p_suffixed(&same_lan_v4),
-                p2p_suffixed(&pub_v4),
                 p2p_suffixed(&v6_circuit),
+                p2p_suffixed(&pub_v4),
                 p2p_suffixed(&pub_v4_circuit),
+                p2p_suffixed(&lan_circuit),
                 p2p_suffixed(&off_lan_v4),
                 p2p_suffixed(&cgnat_v4),
-                p2p_suffixed(&lan_circuit),
             ]
         );
     });
@@ -1320,6 +1328,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
         let mut recent_a = HashMap::new();
         let mut recent_b = HashMap::new();
         let mut pending_pushes_b = HashMap::new();
+        let mut inflight_pushes_b = HashMap::new();
         let mut push_cd_b = HashMap::new();
         let mut kad_addrs_a = HashMap::new();
         let mut kad_addrs_b = HashMap::new();
@@ -1433,6 +1442,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &HashMap::new(),
                                 &mut recent_b,
                                 &mut pending_pushes_b,
+                                &mut inflight_pushes_b,
                                 &mut push_cd_b,
                                 peer,
                                 request_id,
@@ -1576,6 +1586,7 @@ fn chunk_retry_backoff_progression_and_misregistered_root_stream_backoff() {
                                 &HashMap::new(),
                                 &mut recent_b,
                                 &mut pending_pushes_b,
+                                &mut inflight_pushes_b,
                                 &mut push_cd_b,
                                 peer,
                                 request_id,
@@ -3781,6 +3792,189 @@ fn peer_demand_notifies_on_cold_get_heads_and_pushes_when_stream_created() {
 
         let _ = peer_stop(bridge).into_future().await;
         let _ = peer_stop(client).into_future().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    });
+}
+
+#[test]
+fn reconnect_via_relay_instantly_catches_up_behind_heads_despite_stale_swarm_peers_and_port_rotation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kcats_reconnect_behind_head_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mk_peer = |name: &str, relay_always: bool| {
+            let db_path = tmp_dir.join(format!("{name}.db"));
+            let listen_list: coll::List =
+                vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                    .into_iter()
+                    .collect();
+            assoc::Association::derive_iter([
+                (fit!("listen"), listen_list.fit()),
+                (fit!("mdns"), false.fit()),
+                (
+                    fit!("relay-server"),
+                    if relay_always {
+                        "always".to_string().fit()
+                    } else {
+                        "never".to_string().fit()
+                    },
+                ),
+                (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+            ])
+            .fit()
+        };
+
+        let hub1 = peer_start(mk_peer("hub1", true)).into_future().await.unwrap();
+        let hub2 = peer_start(mk_peer("hub2", true)).into_future().await.unwrap();
+        let hub1_info = peer_runtime_info(hub1.clone()).into_future().await.unwrap();
+        let hub2_info = peer_runtime_info(hub2.clone()).into_future().await.unwrap();
+        let hub1_addr = hub1_info.listen_addrs[0].clone();
+        let hub2_addr = hub2_info.listen_addrs[0].clone();
+
+        let writer = peer_start(mk_peer("writer", false)).into_future().await.unwrap();
+        let reader = peer_start(mk_peer("reader", false)).into_future().await.unwrap();
+        let writer_h = lookup_peer_handle(&writer).unwrap();
+        let reader_h = lookup_peer_handle(&reader).unwrap();
+
+        let _ = peer_relay(writer.clone(), hub1_addr.clone().fit())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_relay(reader.clone(), hub1_addr.clone().fit())
+            .into_future()
+            .await
+            .unwrap();
+
+        // Writer opens a stream and publishes chunk #1 (`tree_size = 1`).
+        let sk = graph_store::generate_signing_key();
+        let pk = sk.verifying_key().to_bytes();
+        let sid = "behind_head_catchup_v1".to_string();
+        {
+            let mut g = writer_h.store.lock().unwrap();
+            g.create_stream(&sid, &pk, "stream", false).unwrap();
+            g.put_keyring(&sid, Some(&sk.to_bytes()), None, None)
+                .unwrap();
+            g.append_node_upsert(
+                &sid,
+                "msg:1",
+                "Message",
+                "Msg 1",
+                &serde_json::json!({"body": "initial"}),
+                100,
+            )
+            .unwrap();
+            let _ = g.seal_chunk(&sid, &sk, None, 101).unwrap();
+        }
+        writer_h.share_stream(sid.clone(), true).await.unwrap();
+
+        // Reader follows `sid` and catches up to `tree_size = 1` (`has_local_head = true`,
+        // `known_swarm_peers` populated with writer's initial port / hub1 circuit).
+        let follow_spec = assoc::Association::derive_iter([
+            (fit!("id"), sid.clone().fit()),
+            (fit!("pubkey"), pk.to_vec().fit()),
+            (fit!("encrypted"), false.fit()),
+        ])
+        .fit();
+        stream_follow(reader.clone(), follow_spec)
+            .into_future()
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let synced = {
+                    let g = db::lock_shared_store(&reader_h.store);
+                    g.stream_info(&sid).is_ok_and(|i| i.tree_size == 1)
+                        && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                };
+                if synced {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("initial tree_size=1 sync via hub1 should succeed");
+
+        // Reader goes offline; meanwhile hub1 shuts down, writer rotates its port via
+        // `peer_refresh_network`, moves exclusively to `hub2`, and appends 3 new chunks (`tree_size = 4`).
+        let _ = peer_remove_relay(reader.clone(), hub1_addr.clone().fit())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_refresh_network(reader.clone())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_remove_relay(writer.clone(), hub1_addr.fit())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_stop(hub1).into_future().await;
+        let _ = peer_refresh_network(writer.clone())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_relay(writer.clone(), hub2_addr.clone().fit())
+            .into_future()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        for seq in 2..=4u64 {
+            let head = {
+                let mut g = writer_h.store.lock().unwrap();
+                g.append_node_upsert(
+                    &sid,
+                    &format!("msg:{seq}"),
+                    "Message",
+                    &format!("Msg {seq}"),
+                    &serde_json::json!({"body": format!("offline-{seq}")}),
+                    100 + seq as i64,
+                )
+                .unwrap();
+                g.seal_chunk(&sid, &sk, None, 101 + seq as i64)
+                    .unwrap()
+                    .expect("sealed head")
+            };
+            writer_h.notify_local_head(sid.clone(), head);
+        }
+
+        // Reader comes back online onto `hub2` (green bars!). Even though reader already had
+        // `has_local_head = true` (`tree_size = 1`) and stale `known_swarm_peers` pointing at
+        // writer's dead old port/hub1, reader must discover writer on `hub2` and catch up to
+        // `tree_size = 4` within seconds!
+        let _ = peer_refresh_network(reader.clone())
+            .into_future()
+            .await
+            .unwrap();
+        let _ = peer_relay(reader.clone(), hub2_addr.fit())
+            .into_future()
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let caught_up = {
+                    let g = db::lock_shared_store(&reader_h.store);
+                    g.stream_info(&sid).is_ok_and(|i| i.tree_size == 4)
+                        && g.missing_chunk_indices(&sid).is_ok_and(|m| m.is_empty())
+                };
+                if caught_up {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("reader must catch up from tree_size=1 to tree_size=4 within <4s after reconnecting to relay");
+
+        let _ = peer_stop(reader).into_future().await;
+        let _ = peer_stop(writer).into_future().await;
+        let _ = peer_stop(hub2).into_future().await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     });
 }

@@ -138,6 +138,8 @@ const MAX_PEX_PEERS_PER_STREAM: usize = 64;
 const PEX_WIRE_SAMPLE_SIZE: usize = 16;
 const MAX_PRE_SUBS_PER_PEER: usize = 64;
 const TARGET_PUSH_UPSTREAMS: usize = 2;
+const MAX_CONCURRENT_STREAM_DHT_QUERIES: usize = 12;
+const FOREGROUND_ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(30);
 const HEDGE_MIN_DELAY: Duration = Duration::from_millis(400);
 const EXPLORER_CHURN_INTERVAL: Duration = Duration::from_secs(600);
 const STREAM_RECENT_BYTES_HALF_LIFE_SECS: f64 = 10.0;
@@ -598,15 +600,39 @@ fn is_circuit_via_peer(ma: &Multiaddr, hub_pid: PeerId) -> bool {
     false
 }
 
+fn host_has_global_ipv6_route() -> bool {
+    let Ok(sock) = std::net::UdpSocket::bind("[::]:0") else {
+        return false;
+    };
+    if sock.connect("[2001:4860:4860::8888]:80").is_err() {
+        return false;
+    }
+    match sock.local_addr() {
+        Ok(std::net::SocketAddr::V6(v6)) => {
+            let ip = *v6.ip();
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !is_outbound_only_tunnel_ipv6(ip)
+                && (ip.segments()[0] & 0xe000) == 0x2000
+        }
+        _ => false,
+    }
+}
+
 fn select_preferred_socket_addr(addrs: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
+    let has_v4 = addrs.iter().any(|sa| matches!(sa, std::net::SocketAddr::V4(_)));
+    let has_v6 = addrs.iter().any(|sa| matches!(sa, std::net::SocketAddr::V6(_)));
+    let prefer_v6 = !has_v4 || !has_v6 || host_has_global_ipv6_route();
     let rank = |sa: &std::net::SocketAddr| -> u8 {
         match sa {
             std::net::SocketAddr::V6(v6) => {
                 let ip = *v6.ip();
                 let seg0 = ip.segments()[0];
-                if !ip.is_loopback()
+                let base = if !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
+                    && !is_outbound_only_tunnel_ipv6(ip)
                     && (seg0 & 0xe000) == 0x2000
                 {
                     0
@@ -618,7 +644,8 @@ fn select_preferred_socket_addr(addrs: &[std::net::SocketAddr]) -> Option<std::n
                     1
                 } else {
                     3
-                }
+                };
+                if prefer_v6 { base } else { base + 5 }
             }
             std::net::SocketAddr::V4(v4) => {
                 if is_public_ipv4(*v4.ip()) {
@@ -1152,10 +1179,12 @@ fn compute_next_maint_delay(
         } else {
             Duration::from_secs(600)
         }
+    } else if connected_empty && online && has_relays {
+        Duration::from_secs(relay_retry_secs.clamp(2, 5))
     } else if has_fast_dht_retry {
         Duration::from_secs(2)
     } else {
-        Duration::from_secs(30)
+        Duration::from_secs(15)
     }
 }
 
@@ -2114,6 +2143,7 @@ fn head_fail_backoff_delay(failures: u8) -> Option<Duration> {
 
 #[derive(Default)]
 struct TrackedStream {
+    root_id: Option<[u8; 32]>,
     shared: bool,
     provide_dht: bool,
     providing_started: bool,
@@ -2143,6 +2173,14 @@ struct TrackedStream {
 }
 
 impl TrackedStream {
+    fn reset_recovery_backoff(&mut self) {
+        self.dht_backoff_step = 0;
+        self.last_dht_query = None;
+        self.last_upstream_topup = None;
+        self.head_fail_backoff.clear();
+        self.rejected_subscribe_peers.clear();
+    }
+
     fn decayed_recent_bytes(&mut self, now: tokio::time::Instant) -> f64 {
         if let Some(prev) = self.recent_bytes_updated_at {
             let dt = now.saturating_duration_since(prev).as_secs_f64();
@@ -2229,6 +2267,28 @@ fn any_inflight_or_queued_head_for_stream(
             .any(|(_, entries)| entries.iter().any(|e| e.stream_id == stream_id))
 }
 
+fn propagate_root_swarm_peer(
+    tracked: &mut HashMap<String, TrackedStream>,
+    local_peer_id: PeerId,
+    root_id: Option<[u8; 32]>,
+    provider: PeerId,
+) {
+    let Some(rid) = root_id else {
+        return;
+    };
+    if provider == local_peer_id {
+        return;
+    }
+    for other_st in tracked.values_mut() {
+        if other_st.want_sync && other_st.root_id == Some(rid) {
+            other_st.record_swarm_peer(local_peer_id, provider);
+            if other_st.subscribed_upstreams.is_empty() {
+                other_st.last_upstream_topup = None;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schedule_stream_dht_and_peers(
     stream_id: &str,
@@ -2237,6 +2297,8 @@ fn schedule_stream_dht_and_peers(
     unsynced: &[PeerId],
     peer_head_queues: &HashMap<PeerId, PeerHeadQueue>,
     inflight_head_batches: &HashMap<OutboundRequestId, (PeerId, Vec<GetHeadEntry>)>,
+    active_dht_streams: &HashSet<String>,
+    dht_slots_used: &mut usize,
     local_tree_size: u64,
     now: tokio::time::Instant,
     low_power_idle: bool,
@@ -2260,8 +2322,17 @@ fn schedule_stream_dht_and_peers(
             .saturating_sub(now.saturating_duration_since(st.watch_started_at.unwrap()));
         *next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
     } else if !skip_dht {
+        if active_dht_streams.contains(stream_id) {
+            return;
+        }
         match st.last_dht_query {
             None => {
+                if *dht_slots_used >= MAX_CONCURRENT_STREAM_DHT_QUERIES {
+                    let retry = Duration::from_millis(250);
+                    *next_dht_wait = Some(next_dht_wait.map_or(retry, |cur| cur.min(retry)));
+                    return;
+                }
+                *dht_slots_used += 1;
                 st.last_dht_query = Some(now);
                 st.dht_backoff_step = 0;
                 dht_queries.push((stream_id.to_string(), derive_dht_key(stream_id)));
@@ -2272,6 +2343,12 @@ fn schedule_stream_dht_and_peers(
                 let interval = dht_backoff_delay(st.dht_backoff_step);
                 let elapsed = now.saturating_duration_since(last_t);
                 if elapsed >= interval {
+                    if *dht_slots_used >= MAX_CONCURRENT_STREAM_DHT_QUERIES {
+                        let retry = Duration::from_millis(250);
+                        *next_dht_wait = Some(next_dht_wait.map_or(retry, |cur| cur.min(retry)));
+                        return;
+                    }
+                    *dht_slots_used += 1;
                     st.last_dht_query = Some(now);
                     st.dht_backoff_step =
                         (st.dht_backoff_step + 1).min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
@@ -2676,6 +2753,7 @@ fn dispatch_or_queue_head_push(
     known_listen_addrs: &[Multiaddr],
     allow_loopback: bool,
     pending_head_pushes: &mut HashMap<PeerId, HashMap<String, StreamHead>>,
+    inflight_head_pushes: &mut HashMap<OutboundRequestId, (PeerId, String, StreamHead)>,
     push_dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
 ) {
     let now = tokio::time::Instant::now();
@@ -2753,7 +2831,7 @@ fn dispatch_or_queue_head_push(
                     let g = db::lock_shared_store(store_actor);
                     db::collect_head_preimages(&g, &head.signature)
                 };
-                swarm.behaviour_mut().stream_rr.send_request(
+                let req_id = swarm.behaviour_mut().stream_rr.send_request(
                     &target_pid,
                     StreamWireRequest::PushHead {
                         stream_id: stream_id.to_string(),
@@ -2765,6 +2843,7 @@ fn dispatch_or_queue_head_push(
                         preimages,
                     },
                 );
+                inflight_head_pushes.insert(req_id, (target_pid, stream_id.to_string(), head.clone()));
             } else {
                 pending_head_pushes
                     .entry(target_pid)
@@ -2807,7 +2886,6 @@ fn dispatch_or_queue_head_push(
                 None
             };
             if let Some(sub) = st.subscribers.get_mut(&sub_pid) {
-                sub.known_tree_size = head.tree_size;
                 sub.disconnected_at = None;
             }
             let filtered_sample: Vec<WirePeerAddr> = peers_sample
@@ -2820,7 +2898,7 @@ fn dispatch_or_queue_head_push(
                 let g = db::lock_shared_store(store_actor);
                 db::collect_head_preimages(&g, &head.signature)
             };
-            swarm.behaviour_mut().stream_rr.send_request(
+            let req_id = swarm.behaviour_mut().stream_rr.send_request(
                 &sub_pid,
                 StreamWireRequest::PushHead {
                     stream_id: stream_id.to_string(),
@@ -2832,6 +2910,7 @@ fn dispatch_or_queue_head_push(
                     preimages,
                 },
             );
+            inflight_head_pushes.insert(req_id, (sub_pid, stream_id.to_string(), head.clone()));
         } else {
             pending_head_pushes
                 .entry(sub_pid)
@@ -3700,7 +3779,7 @@ fn resolve_active_route_listen_addrs() -> Vec<Multiaddr> {
 }
 
 fn default_platform_listen_addrs() -> Vec<Multiaddr> {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         resolve_active_route_listen_addrs()
     } else {
         default_dual_stack_listen_addrs()

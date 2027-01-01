@@ -42,12 +42,12 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         )
         .map_err(|e| p2p_err(format!("tcp transport init failed: {e}")))?
         .with_quic_config(|mut qcfg| {
-            if cfg!(target_os = "android") {
-                qcfg.keep_alive_interval = Duration::from_secs(90);
-                qcfg.max_idle_timeout = 300_000;
+            if cfg!(any(target_os = "android", target_os = "ios")) {
+                qcfg.keep_alive_interval = Duration::from_secs(30);
+                qcfg.max_idle_timeout = 90_000;
             } else {
-                qcfg.keep_alive_interval = Duration::from_secs(45);
-                qcfg.max_idle_timeout = 180_000;
+                qcfg.keep_alive_interval = Duration::from_secs(15);
+                qcfg.max_idle_timeout = 45_000;
             }
             qcfg
         })
@@ -57,7 +57,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
             let peer_id = key.public().to_peer_id();
             let mut kad_cfg = kad::Config::default();
             kad_cfg.set_protocol_names(vec![SUBVERSE_KAD_PROTOCOL]);
-            kad_cfg.set_query_timeout(Duration::from_secs(15));
+            kad_cfg.set_query_timeout(Duration::from_secs(8));
             let mut kad_store_cfg = MemoryStoreConfig::default();
             kad_store_cfg.max_providers_per_key = 100;
             let mut kad = kad::Behaviour::with_config(
@@ -109,10 +109,10 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                 None
             };
 
-            let ping_interval = if cfg!(target_os = "android") {
-                Duration::from_secs(120)
+            let ping_interval = if cfg!(any(target_os = "android", target_os = "ios")) {
+                Duration::from_secs(45)
             } else {
-                Duration::from_secs(90)
+                Duration::from_secs(25)
             };
 
             let stream_rr = request_response::cbor::Behaviour::new(
@@ -137,7 +137,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                 ping: ping::Behaviour::new(
                     ping::Config::new()
                         .with_interval(ping_interval)
-                        .with_timeout(Duration::from_secs(20)),
+                        .with_timeout(Duration::from_secs(10)),
                 ),
                 kad,
                 mdns: Toggle::from(mdns_opt),
@@ -242,13 +242,16 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
             let guard = db::lock_shared_store(&store_actor);
             if let Ok(followed) = guard.list_followed_streams() {
                 for (sid, share) in followed {
-                    let ts = guard.stream_info(&sid).map(|i| i.tree_size).unwrap_or(0);
+                    let info_opt = guard.stream_info(&sid).ok();
+                    let ts = info_opt.as_ref().map(|i| i.tree_size).unwrap_or(0);
+                    let rid = info_opt.and_then(|i| i.root_id);
                     let miss = !guard
                         .missing_chunk_indices(&sid)
                         .unwrap_or_default()
                         .is_empty();
                     let is_writer = store_has_write_key(&guard, &sid);
                     let st = tracked.entry(sid).or_default();
+                    st.root_id = st.root_id.or(rid);
                     st.want_sync = true;
                     st.has_local_head = ts > 0;
                     st.has_missing_chunks = miss;
@@ -275,6 +278,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         let mut recent_transfers: HashMap<String, (String, u32, u64, tokio::time::Instant)> =
             HashMap::new();
         let mut pending_head_pushes: HashMap<PeerId, HashMap<String, StreamHead>> = HashMap::new();
+        let mut inflight_head_pushes: HashMap<OutboundRequestId, (PeerId, String, StreamHead)> =
+            HashMap::new();
         let mut push_dial_cooldowns: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
         let mut active_circuit_listeners: HashMap<PeerId, ListenerId> = initial_circuit_listeners;
         let mut connected_endpoints: HashMap<PeerId, Multiaddr> = HashMap::new();
@@ -314,7 +319,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         let mut relay_active = initial_relay_active;
         let mut kad_is_server = initial_kad_server;
         let mut autonat_active = initial_autonat_active;
-        let mut app_foreground = !cfg!(target_os = "android");
+        let mut app_foreground = !cfg!(any(target_os = "android", target_os = "ios"));
         let mut kad_bootstrapped = false;
         let relay_key = relay_rendezvous_record_key();
         let mut last_relay_announce: Option<tokio::time::Instant> = None;
@@ -325,6 +330,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
         let mut last_book_save: Option<tokio::time::Instant> = None;
         let mut last_low_power_relay_dial: Option<tokio::time::Instant> = None;
         let mut low_power_relay_backoff_secs: u64 = 15;
+        let mut last_anti_entropy_sweep: Option<tokio::time::Instant> = None;
         let mut ready_tx_opt = Some(ready_tx);
         let maint_sleep = tokio::time::sleep(Duration::from_millis(500));
         tokio::pin!(maint_sleep);
@@ -506,12 +512,17 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         for st in tracked.values_mut() {
                             st.retain_active_subscribers(now);
                         }
+                        let eff_empty_backoff = if low_power_idle {
+                            low_power_relay_backoff_secs.clamp(15, 300)
+                        } else {
+                            low_power_relay_backoff_secs.clamp(2, 5)
+                        };
                         if net_snap.online
                             && (!relay_hubs.is_empty()
                                 || !pending_relay_addrs.is_empty()
                                 || !peer_book.is_empty())
                             && last_low_power_relay_dial.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
+                                now.saturating_duration_since(t) >= Duration::from_secs(eff_empty_backoff)
                             })
                         {
                             last_low_power_relay_dial = Some(now);
@@ -534,7 +545,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 let should_dial = match pending_relay_cooldowns.get(pending).copied() {
                                     None => true,
                                     Some((fails, last_try)) => {
-                                        let backoff_secs = 15u64 << fails.min(5);
+                                        let backoff_secs = if low_power_idle {
+                                            15u64 << fails.min(5)
+                                        } else {
+                                            (2u64 << fails.min(2)).min(5)
+                                        };
                                         now.saturating_duration_since(last_try) >= Duration::from_secs(backoff_secs)
                                     }
                                 };
@@ -549,7 +564,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 }
                             }
                             if !peer_book.is_empty() {
-                                let direct_budget: usize = if low_power_idle { 1 } else { 3 };
+                                let direct_budget: usize = if low_power_idle { 1 } else { 4 };
                                 let mut cands: Vec<(PeerId, bool, bool, f64, Vec<Multiaddr>)> = peer_book
                                     .iter()
                                     .filter_map(|(&pid, entry)| {
@@ -560,7 +575,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         if sc <= NEG_SCORE_RECONNECT_BLOCK_THRESHOLD {
                                             return None;
                                         }
-                                        let backoff_secs = 10u64 << entry.fail_count.min(5);
+                                        let backoff_secs = if low_power_idle {
+                                            10u64 << entry.fail_count.min(5)
+                                        } else {
+                                            (3u64 << entry.fail_count.min(2)).min(8)
+                                        };
                                         if entry.last_dial_attempt.is_some_and(|t| {
                                             now.saturating_duration_since(t) < Duration::from_secs(backoff_secs)
                                         }) {
@@ -597,8 +616,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     let _ = dial_peer_ipv6_first(&mut swarm, pid, dial_addrs, false);
                                 }
                             }
-                            low_power_relay_backoff_secs =
-                                (low_power_relay_backoff_secs * 2).min(300);
+                            low_power_relay_backoff_secs = if low_power_idle {
+                                (low_power_relay_backoff_secs * 2).min(300)
+                            } else {
+                                (low_power_relay_backoff_secs.max(2) + 1).min(5)
+                            };
                         }
                     } else {
                         // Periodic volunteer relay DHT announcement refresh (every 10m)
@@ -759,8 +781,53 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         let mut queries_to_send: Vec<(PeerId, String, u64, bool, bool)> = Vec::new();
                         let mut dht_queries: Vec<(String, [u8; 32])> = Vec::new();
                         let mut topup_dials: Vec<PeerId> = Vec::new();
+                        let active_dht_streams: HashSet<String> =
+                            dht_query_streams.values().cloned().collect();
+                        let mut dht_slots_used: usize = dht_query_streams.len();
 
-                        for (stream_id, st) in tracked.iter_mut() {
+                        let do_anti_entropy_sweep = !low_power_idle
+                            && app_foreground
+                            && !active_connected.is_empty()
+                            && last_anti_entropy_sweep.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= FOREGROUND_ANTI_ENTROPY_INTERVAL
+                            });
+                        if do_anti_entropy_sweep {
+                            last_anti_entropy_sweep = Some(now);
+                        }
+
+                        // Order tracked streams so one representative per distinct `root_id`
+                        // (preferring streams lacking push upstreams or local heads) claims DHT
+                        // query slots first, avoiding thundering-herd Kademlia floods across
+                        // dozens of streams hosted by the same peer.
+                        let mut ordered_stream_ids: Vec<String> = Vec::with_capacity(tracked.len());
+                        {
+                            let mut seen_roots: HashSet<[u8; 32]> = HashSet::new();
+                            let mut primary_sids: Vec<(bool, bool, String)> = Vec::new();
+                            let mut secondary_sids: Vec<(bool, String)> = Vec::new();
+                            for (sid, st) in tracked.iter() {
+                                let no_up = st.subscribed_upstreams.is_empty();
+                                let no_head = !st.has_local_head;
+                                let is_rep = match st.root_id {
+                                    Some(rid) => seen_roots.insert(rid),
+                                    None => true,
+                                };
+                                if is_rep {
+                                    primary_sids.push((!no_up, !no_head, sid.clone()));
+                                } else {
+                                    secondary_sids.push((!no_up, sid.clone()));
+                                }
+                            }
+                            primary_sids.sort();
+                            secondary_sids.sort();
+                            ordered_stream_ids.extend(primary_sids.into_iter().map(|(_, _, s)| s));
+                            ordered_stream_ids.extend(secondary_sids.into_iter().map(|(_, s)| s));
+                        }
+
+                        for stream_id_owned in ordered_stream_ids {
+                            let stream_id = &stream_id_owned;
+                            let Some(st) = tracked.get_mut(stream_id) else {
+                                continue;
+                            };
                             if !active_connected.is_empty()
                                 && st.shared
                                 && st.provide_dht
@@ -776,6 +843,10 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
 
                             if !st.want_sync {
                                 continue;
+                            }
+
+                            if do_anti_entropy_sweep && st.subscribed_upstreams.is_empty() {
+                                st.synced_peers.clear();
                             }
 
                             // Release any expired GetHeads failure backoffs for retry
@@ -832,64 +903,141 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     st.shared,
                                 ));
                             }
-
-                            // Top up K = 2 push upstreams from PEX/DHT if below target
-                            if need_topup
-                                && !low_power_idle
-                                && st
-                                    .last_upstream_topup
-                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
-                            {
-                                st.last_upstream_topup = Some(now);
-                                let needed = TARGET_PUSH_UPSTREAMS
-                                    .saturating_sub(st.subscribed_upstreams.len());
-                                let mut added = 0usize;
-                                for &cand in &st.known_swarm_peers {
-                                    if added >= needed {
-                                        break;
-                                    }
-                                    if cand != local_peer_id
-                                        && !active_connected.contains(&cand)
-                                        && !st.rejected_subscribe_peers.contains_key(&cand)
-                                        && !topup_dials.contains(&cand)
-                                    {
-                                        topup_dials.push(cand);
-                                        added += 1;
+                            if do_anti_entropy_sweep && !st.subscribed_upstreams.is_empty() {
+                                for &up_pid in st.subscribed_upstreams.keys() {
+                                    if active_connected.contains(&up_pid) && !unsynced.contains(&up_pid) {
+                                        queries_to_send.push((
+                                            up_pid,
+                                            stream_id.clone(),
+                                            local_tree_size,
+                                            true,
+                                            st.shared,
+                                        ));
                                     }
                                 }
-                                if added == 0
-                                    && st.subscribed_upstreams.is_empty()
+                            }
+
+                            // Top up K = 2 push upstreams from PEX/DHT if below target
+                            if need_topup && !low_power_idle {
+                                let topup_interval = if st.subscribed_upstreams.is_empty() {
+                                    match st.dht_backoff_step {
+                                        0 => Duration::from_secs(3),
+                                        1 => Duration::from_secs(6),
+                                        _ => Duration::from_secs(15),
+                                    }
+                                } else {
+                                    Duration::from_secs(15)
+                                };
+                                let topup_due = st
+                                    .last_upstream_topup
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= topup_interval);
+                                if !topup_due {
+                                    let rem = topup_interval.saturating_sub(
+                                        now.saturating_duration_since(st.last_upstream_topup.unwrap()),
+                                    );
+                                    next_dht_wait =
+                                        Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
+                                } else {
+                                    st.last_upstream_topup = Some(now);
+                                    let needed = TARGET_PUSH_UPSTREAMS
+                                        .saturating_sub(st.subscribed_upstreams.len());
+                                    let mut added = 0usize;
+                                    let mut rotated: Vec<PeerId> = Vec::new();
+                                    for &cand in &st.known_swarm_peers {
+                                        if added >= needed {
+                                            break;
+                                        }
+                                        let on_cooldown = dial_cooldowns
+                                            .get(&cand)
+                                            .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(8))
+                                            || evicted_peers
+                                                .get(&cand)
+                                                .is_some_and(|until| now < *until);
+                                        if cand != local_peer_id
+                                            && !active_connected.contains(&cand)
+                                            && !st.rejected_subscribe_peers.contains_key(&cand)
+                                            && !on_cooldown
+                                            && !topup_dials.contains(&cand)
+                                        {
+                                            topup_dials.push(cand);
+                                            rotated.push(cand);
+                                            added += 1;
+                                        }
+                                    }
+                                    for rpid in rotated {
+                                        st.record_swarm_peer(local_peer_id, rpid);
+                                    }
+                                    next_dht_wait = Some(
+                                        next_dht_wait.map_or(topup_interval, |cur| cur.min(topup_interval)),
+                                    );
+                                }
+
+                                // Never allow cached `known_swarm_peers` (whose IPs or relays may have
+                                // changed while offline) to starve Kademlia provider discovery when we
+                                // still have zero connected push upstreams!
+                                if st.subscribed_upstreams.is_empty()
                                     && !active_connected.is_empty()
+                                    && st.has_local_head
+                                    && !active_dht_streams.contains(stream_id)
                                 {
                                     match st.last_dht_query {
                                         None => {
-                                            st.last_dht_query = Some(now);
-                                            st.dht_backoff_step = 0;
-                                            dht_queries.push((
-                                                stream_id.clone(),
-                                                derive_dht_key(stream_id),
-                                            ));
-                                            let wait = dht_backoff_delay(0);
-                                            next_dht_wait =
-                                                Some(next_dht_wait.map_or(wait, |cur| cur.min(wait)));
+                                            if dht_slots_used < MAX_CONCURRENT_STREAM_DHT_QUERIES {
+                                                dht_slots_used += 1;
+                                                st.last_dht_query = Some(now);
+                                                st.dht_backoff_step = 0;
+                                                dht_queries.push((
+                                                    stream_id.clone(),
+                                                    derive_dht_key(stream_id),
+                                                ));
+                                                let wait = dht_backoff_delay(0);
+                                                next_dht_wait = Some(
+                                                    next_dht_wait.map_or(wait, |cur| cur.min(wait)),
+                                                );
+                                            } else {
+                                                let retry = Duration::from_millis(250);
+                                                next_dht_wait = Some(
+                                                    next_dht_wait.map_or(retry, |cur| cur.min(retry)),
+                                                );
+                                            }
                                         }
                                         Some(last_t) => {
                                             let interval = dht_backoff_delay(st.dht_backoff_step);
                                             let elapsed = now.saturating_duration_since(last_t);
                                             if elapsed >= interval {
-                                                st.last_dht_query = Some(now);
-                                                st.dht_backoff_step = (st.dht_backoff_step + 1)
-                                                    .min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
-                                                dht_queries.push((
-                                                    stream_id.clone(),
-                                                    derive_dht_key(stream_id),
-                                                ));
-                                                let next_int =
-                                                    dht_backoff_delay(st.dht_backoff_step);
-                                                next_dht_wait = Some(
-                                                    next_dht_wait
-                                                        .map_or(next_int, |cur| cur.min(next_int)),
-                                                );
+                                                if dht_slots_used < MAX_CONCURRENT_STREAM_DHT_QUERIES {
+                                                    dht_slots_used += 1;
+                                                    st.last_dht_query = Some(now);
+                                                    st.dht_backoff_step = (st.dht_backoff_step + 1)
+                                                        .min((DHT_BACKOFF_SCHEDULE.len() - 1) as u8);
+                                                    st.synced_peers.clear();
+                                                    for &pid in &active_connected {
+                                                        if !unsynced.contains(&pid) {
+                                                            queries_to_send.push((
+                                                                pid,
+                                                                stream_id.clone(),
+                                                                local_tree_size,
+                                                                true,
+                                                                st.shared,
+                                                            ));
+                                                        }
+                                                    }
+                                                    dht_queries.push((
+                                                        stream_id.clone(),
+                                                        derive_dht_key(stream_id),
+                                                    ));
+                                                    let next_int =
+                                                        dht_backoff_delay(st.dht_backoff_step);
+                                                    next_dht_wait = Some(
+                                                        next_dht_wait
+                                                            .map_or(next_int, |cur| cur.min(next_int)),
+                                                    );
+                                                } else {
+                                                    let retry = Duration::from_millis(250);
+                                                    next_dht_wait = Some(
+                                                        next_dht_wait.map_or(retry, |cur| cur.min(retry)),
+                                                    );
+                                                }
                                             } else {
                                                 let rem = interval.saturating_sub(elapsed);
                                                 next_dht_wait = Some(
@@ -955,12 +1103,41 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     &unsynced,
                                     &peer_head_queues,
                                     &inflight_head_batches,
+                                    &active_dht_streams,
+                                    &mut dht_slots_used,
                                     local_tree_size,
                                     now,
                                     low_power_idle,
                                     &mut queries_to_send,
                                     &mut dht_queries,
                                     &mut next_dht_wait,
+                                );
+                            }
+                        }
+
+                        // Proactively retry pending_head_pushes to offline subscribers once relays are up
+                        if !low_power_idle && !active_connected.is_empty() && !pending_head_pushes.is_empty() {
+                            let pending_push_targets: Vec<PeerId> = pending_head_pushes
+                                .keys()
+                                .copied()
+                                .filter(|pid| {
+                                    !active_connected.contains(pid)
+                                        && push_dial_cooldowns.get(pid).is_none_or(|t| {
+                                            now.saturating_duration_since(*t) >= Duration::from_secs(15)
+                                        })
+                                })
+                                .take(4)
+                                .collect();
+                            for target_pid in pending_push_targets {
+                                push_dial_cooldowns.insert(target_pid, now);
+                                dial_peer_with_relays(
+                                    &mut swarm,
+                                    target_pid,
+                                    &relay_hubs,
+                                    &mut kad_addrs,
+                                    &peer_book,
+                                    &known_listen_addrs,
+                                    allow_loopback,
                                 );
                             }
                         }
@@ -984,12 +1161,17 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
 
                         // Relay maintenance: reconnect dropped relay hubs, and do bounded initial Kademlia
                         // peer bootstrap only when zero non-hub peers are known (0 steady-state polling!).
+                        let relay_redial_cd = if app_foreground {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_secs(30)
+                        };
                         for (&hub_pid, base_addr) in &relay_hubs {
                             if !active_connected.contains(&hub_pid) {
                                 if net_snap.online
                                     && !low_power_idle
                                     && dial_cooldowns.get(&hub_pid).is_none_or(|t| {
-                                        now.saturating_duration_since(*t) >= Duration::from_secs(30)
+                                        now.saturating_duration_since(*t) >= relay_redial_cd
                                     })
                                 {
                                     let known = peer_book
@@ -1327,10 +1509,14 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         .is_none_or(|ep| !is_loopback_multiaddr(ep))
                                 })
                                 .collect();
+                            let stale_set: HashSet<PeerId> = stale_peers.iter().copied().collect();
                             for pid in stale_peers {
                                 let _ = swarm.disconnect_peer_id(pid);
                             }
-                            if !listen_explicit && !ephemeral && cfg!(target_os = "android") {
+                            if !listen_explicit
+                                && !ephemeral
+                                && cfg!(any(target_os = "android", target_os = "ios"))
+                            {
                                 base_listen_addrs = resolve_active_route_listen_addrs();
                             }
                             for addr in &base_listen_addrs {
@@ -1338,14 +1524,29 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     active_base_listeners.push(lid);
                                 }
                             }
-                            // Force immediate policy, relay, circuit, and IPv6 peer recovery
+                            // Force immediate policy, relay, circuit, DHT, and stream head recovery
+                            kad_bootstrapped = false;
+                            last_relay_announce = None;
+                            last_relay_discovery = None;
+                            relay_discovery_backoff_secs = 15;
                             last_policy_eval = None;
-                            low_power_relay_backoff_secs = 15;
+                            low_power_relay_backoff_secs = 2;
                             last_low_power_relay_dial = None;
+                            last_anti_entropy_sweep = None;
                             pending_relay_cooldowns.clear();
                             dial_cooldowns.clear();
+                            push_dial_cooldowns.clear();
                             evicted_peers.clear();
                             last_peer_full_sync.clear();
+                            for st in tracked.values_mut() {
+                                st.providing_started = false;
+                                st.reset_recovery_backoff();
+                                st.synced_peers.retain(|p| !stale_set.contains(p));
+                                st.subscribed_upstreams.retain(|p, _| !stale_set.contains(p));
+                            }
+                            for started in shared_blobs.values_mut() {
+                                *started = false;
+                            }
                             for e in peer_book.values_mut() {
                                 e.last_dial_attempt = None;
                                 e.fail_count = 0;
@@ -1353,6 +1554,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let (net_snap, _) = current_platform_snapshots();
                             if net_snap.online {
                                 let now = tokio::time::Instant::now();
+                                let now_ms = now_unix_ms();
                                 for (&hub_pid, base_addr) in &relay_hubs {
                                     let known = peer_book
                                         .get(&hub_pid)
@@ -1377,8 +1579,10 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     pending_relay_cooldowns.insert(pending.clone(), (1, now));
                                     let _ = swarm.dial(pending.clone());
                                 }
-                                let mut v6_peers: Vec<(
+                                let mut book_cands: Vec<(
                                     PeerId,
+                                    bool,
+                                    f64,
                                     tokio::time::Instant,
                                     Vec<Multiaddr>,
                                 )> = peer_book
@@ -1387,11 +1591,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         if pid == local_peer_id || relay_hubs.contains_key(&pid) {
                                             return None;
                                         }
-                                        let has_v6 = entry.addrs.iter().any(|a| {
-                                            !is_circuit_multiaddr(a)
-                                                && is_global_ipv6_multiaddr(a)
-                                        });
-                                        if !has_v6 {
+                                        let sc = entry.current_score(now_ms);
+                                        if sc <= NEG_SCORE_RECONNECT_BLOCK_THRESHOLD {
                                             return None;
                                         }
                                         let dial_addrs = build_dial_addrs_for_peer(
@@ -1404,12 +1605,23 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         if dial_addrs.is_empty() {
                                             None
                                         } else {
-                                            Some((pid, entry.last_seen, dial_addrs))
+                                            let has_direct_v6 = entry.addrs.iter().any(|a| {
+                                                !is_circuit_multiaddr(a)
+                                                    && is_global_ipv6_multiaddr(a)
+                                            });
+                                            Some((pid, has_direct_v6, sc, entry.last_seen, dial_addrs))
                                         }
                                     })
                                     .collect();
-                                v6_peers.sort_by(|a, b| b.1.cmp(&a.1));
-                                for (pid, _, dial_addrs) in v6_peers.into_iter().take(2) {
+                                book_cands.sort_by(|a, b| {
+                                    b.1.cmp(&a.1)
+                                        .then_with(|| {
+                                            b.2.partial_cmp(&a.2)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                        })
+                                        .then_with(|| b.3.cmp(&a.3))
+                                });
+                                for (pid, _, _, _, dial_addrs) in book_cands.into_iter().take(4) {
                                     if let Some(e) = peer_book.get_mut(&pid) {
                                         e.last_dial_attempt = Some(now);
                                     }
@@ -1426,9 +1638,27 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::UpdatePowerPolicy { app_foreground: fg } => {
+                            let became_fg = fg && !app_foreground;
                             app_foreground = fg;
                             if fg {
                                 evicted_peers.clear();
+                                low_power_relay_backoff_secs = 2;
+                                last_low_power_relay_dial = None;
+                                pending_relay_cooldowns.clear();
+                                dial_cooldowns.clear();
+                            }
+                            if became_fg {
+                                last_peer_full_sync.clear();
+                                last_anti_entropy_sweep = None;
+                                for e in peer_book.values_mut() {
+                                    e.last_dial_attempt = None;
+                                }
+                                for st in tracked.values_mut() {
+                                    if st.want_sync {
+                                        st.reset_recovery_backoff();
+                                        st.synced_peers.clear();
+                                    }
+                                }
                             }
                             last_policy_eval = None;
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::ZERO);
@@ -1635,13 +1865,15 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         }
                         PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
                             let now = tokio::time::Instant::now();
-                            let (local_tree_size, has_missing, local_head, is_writer) = {
+                            let (local_tree_size, stream_root_id, has_missing, local_head, is_writer) = {
                                 let g = db::lock_shared_store(&store_actor);
-                                let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                let info_opt = g.stream_info(&stream_id).ok();
+                                let ts = info_opt.as_ref().map(|i| i.tree_size).unwrap_or(0);
+                                let rid = info_opt.and_then(|i| i.root_id);
                                 let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
                                 let lh = g.latest_head(&stream_id).ok().flatten();
                                 let iw = store_has_write_key(&g, &stream_id);
-                                (ts, miss, lh, iw)
+                                (ts, rid, miss, lh, iw)
                             };
                             let has_peers = swarm.connected_peers().next().is_some();
                             let (net_s, pow_s) = current_platform_snapshots();
@@ -1656,6 +1888,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             });
                             {
                                 let st = tracked.entry(stream_id.clone()).or_default();
+                                st.root_id = st.root_id.or(stream_root_id);
                                 st.shared = true;
                                 st.provide_dht = provide_dht;
                                 st.has_local_head = local_tree_size > 0;
@@ -1701,6 +1934,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         &known_listen_addrs,
                                         allow_loopback,
                                         &mut pending_head_pushes,
+                                        &mut inflight_head_pushes,
                                         &mut push_dial_cooldowns,
                                     );
                                 }
@@ -1708,37 +1942,37 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let _ = reply.send(Ok(()));
                         }
                         PeerCommand::WatchStream { stream_id, share, reply } => {
-                            let (local_tree_size, has_missing, is_writer, root_provider_peers) = {
+                            let (local_tree_size, stream_root_id, has_missing, is_writer, root_provider_peers) = {
                                 let g = db::lock_shared_store(&store_actor);
                                 let info_opt = g.stream_info(&stream_id).ok();
                                 let ts = info_opt.as_ref().map(|i| i.tree_size).unwrap_or(0);
+                                let rid = info_opt.and_then(|i| i.root_id);
                                 let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
                                 let iw = store_has_write_key(&g, &stream_id);
                                 let mut rpeers = Vec::new();
-                                if ts == 0 {
-                                    if let Some(rb) = info_opt.and_then(|i| i.root_id) {
-                                        for (other_sid, other_st) in tracked.iter() {
-                                            if other_sid == &stream_id {
-                                                continue;
-                                            }
-                                            if g.stream_info(other_sid)
-                                                .is_ok_and(|oi| oi.root_id == Some(rb))
-                                            {
-                                                for &pid in other_st.subscribed_upstreams.keys() {
-                                                    if pid != local_peer_id && !rpeers.contains(&pid) {
-                                                        rpeers.push(pid);
-                                                    }
+                                if let Some(rb) = rid {
+                                    for (other_sid, other_st) in tracked.iter() {
+                                        if other_sid == &stream_id {
+                                            continue;
+                                        }
+                                        let same_root = other_st.root_id == Some(rb)
+                                            || g.stream_info(other_sid)
+                                                .is_ok_and(|oi| oi.root_id == Some(rb));
+                                        if same_root {
+                                            for &pid in other_st.subscribed_upstreams.keys() {
+                                                if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                    rpeers.push(pid);
                                                 }
-                                                for &pid in &other_st.known_swarm_peers {
-                                                    if pid != local_peer_id && !rpeers.contains(&pid) {
-                                                        rpeers.push(pid);
-                                                    }
+                                            }
+                                            for &pid in &other_st.known_swarm_peers {
+                                                if pid != local_peer_id && !rpeers.contains(&pid) {
+                                                    rpeers.push(pid);
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                (ts, miss, iw, rpeers)
+                                (ts, rid, miss, iw, rpeers)
                             };
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
@@ -1754,6 +1988,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 )
                             });
                             let st = tracked.entry(stream_id.clone()).or_default();
+                            st.root_id = st.root_id.or(stream_root_id);
                             for &rpid in &root_provider_peers {
                                 st.record_swarm_peer(local_peer_id, rpid);
                             }
@@ -1992,6 +2227,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 &known_listen_addrs,
                                 allow_loopback,
                                 &mut pending_head_pushes,
+                                &mut inflight_head_pushes,
                                 &mut push_dial_cooldowns,
                             );
                         }
@@ -2018,7 +2254,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         SubscriberEntry {
                                             subscribed_at: now,
                                             disconnected_at: if is_conn { None } else { Some(now) },
-                                            known_tree_size: if is_conn { head.tree_size } else { prev_kts },
+                                            known_tree_size: prev_kts,
                                             shares_stream: true,
                                         },
                                     );
@@ -2035,11 +2271,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             let g = db::lock_shared_store(&store_actor);
                                             db::collect_head_preimages(&g, &head.signature)
                                         };
-                                        swarm.behaviour_mut().stream_rr.send_request(
+                                        let req_id = swarm.behaviour_mut().stream_rr.send_request(
                                             &target_peer,
                                             StreamWireRequest::PushHead {
-                                                stream_id,
-                                                head,
+                                                stream_id: stream_id.clone(),
+                                                head: head.clone(),
                                                 from_tree_size: from_ts,
                                                 consistency_proof: cproof,
                                                 peers_sample: Vec::new(),
@@ -2047,6 +2283,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 preimages,
                                             },
                                         );
+                                        inflight_head_pushes
+                                            .insert(req_id, (target_peer, stream_id, head));
                                     } else {
                                         pending_head_pushes
                                             .entry(target_peer)
@@ -2297,6 +2535,9 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     if peer_book.remove(&pid).is_some() {
                                         peer_book_dirty = true;
                                     }
+                                    for st in tracked.values_mut() {
+                                        st.known_swarm_peers.retain(|&p| p != pid);
+                                    }
                                     let _ = swarm.behaviour_mut().kad.remove_peer(&pid);
                                     kad_addrs.remove(&pid);
                                     if wrong_peer_id {
@@ -2367,7 +2608,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             peer_head_queues
                                 .entry(peer_id)
                                 .or_insert_with(|| PeerHeadQueue::new(now, false));
-                            low_power_relay_backoff_secs = 15;
+                            low_power_relay_backoff_secs = 2;
                             last_low_power_relay_dial = None;
 
                             // Re-activate any existing subscriber entries for this reconnected peer
@@ -2378,6 +2619,8 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             }
 
                             let is_known_hub = pending_relay_addrs.remove(&clean_remote);
+                            let is_relay_conn = is_known_hub || relay_hubs.contains_key(&peer_id);
+                            let had_no_active_relays = confirmed_relay_reservations.is_empty();
                             if is_known_hub {
                                 manually_removed_relays.remove(&peer_id);
                                 explicit_relay_hubs.insert(peer_id);
@@ -2394,7 +2637,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     relay_hubs.insert(peer_id, clean_remote.clone());
                                 }
                             }
-                            if is_known_hub || relay_hubs.contains_key(&peer_id) {
+                            if is_relay_conn {
                                 demote_duplicate_volunteer_relays(
                                     &mut swarm,
                                     &mut relay_hubs,
@@ -2406,6 +2649,22 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     &peer_book,
                                     allow_loopback,
                                 );
+                            }
+                            let first_mesh_conn = swarm.connected_peers().count() <= 1;
+                            if first_mesh_conn || is_relay_conn {
+                                for st in tracked.values_mut() {
+                                    if is_relay_conn && had_no_active_relays {
+                                        st.providing_started = false;
+                                    }
+                                    if st.want_sync && st.subscribed_upstreams.is_empty() {
+                                        st.reset_recovery_backoff();
+                                    }
+                                }
+                                if is_relay_conn && had_no_active_relays {
+                                    for started in shared_blobs.values_mut() {
+                                        *started = false;
+                                    }
+                                }
                             }
                             if let Some(pushes) = pending_head_pushes.remove(&peer_id) {
                                 for (sid, head) in pushes {
@@ -2423,7 +2682,6 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     };
                                     if let Some(st) = tracked.get_mut(&sid) {
                                         if let Some(sub) = st.subscribers.get_mut(&peer_id) {
-                                            sub.known_tree_size = head.tree_size;
                                             sub.disconnected_at = None;
                                         }
                                     }
@@ -2450,11 +2708,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     } else {
                                         Vec::new()
                                     };
-                                    swarm.behaviour_mut().stream_rr.send_request(
+                                    let req_id = swarm.behaviour_mut().stream_rr.send_request(
                                         &peer_id,
                                         StreamWireRequest::PushHead {
-                                            stream_id: sid,
-                                            head,
+                                            stream_id: sid.clone(),
+                                            head: head.clone(),
                                             from_tree_size: from_ts,
                                             consistency_proof: cproof,
                                             peers_sample,
@@ -2462,6 +2720,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             preimages,
                                         },
                                     );
+                                    inflight_head_pushes.insert(req_id, (peer_id, sid, head));
                                 }
                             }
                             if (is_known_hub || relay_hubs.contains_key(&peer_id))
@@ -2686,6 +2945,18 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             peer_head_queues.remove(&peer_id);
                             pre_subscriptions.remove(&peer_id);
                             inflight_head_batches.retain(|_, (p, _)| *p != peer_id);
+                            let dead_pushes: Vec<OutboundRequestId> = inflight_head_pushes
+                                .iter()
+                                .filter_map(|(&rid, (p, _, _))| (*p == peer_id).then_some(rid))
+                                .collect();
+                            for rid in dead_pushes {
+                                if let Some((fail_peer, sid, head)) = inflight_head_pushes.remove(&rid) {
+                                    let entry = pending_head_pushes.entry(fail_peer).or_default();
+                                    if entry.get(&sid).is_none_or(|prev| head.tree_size >= prev.tree_size) {
+                                        entry.insert(sid, head);
+                                    }
+                                }
+                            }
                             explorer_probe_peers.retain(|_, p| *p != peer_id);
                             relayed_for_others_clients.remove(&peer_id);
                             relayed_active_circuits.retain(|(s, d), _| *s != peer_id && *d != peer_id);
@@ -2703,6 +2974,11 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 st.head_fail_backoff.remove(&peer_id);
                                 if st.subscribed_upstreams.remove(&peer_id).is_some() {
                                     lost_upstream = true;
+                                    st.last_upstream_topup = None;
+                                    if st.subscribed_upstreams.is_empty() {
+                                        st.dht_backoff_step = 0;
+                                        st.last_dht_query = None;
+                                    }
                                 }
                                 if let Some(sub) = st.subscribers.get_mut(&peer_id) {
                                     if sub.disconnected_at.is_none() {
@@ -2743,19 +3019,23 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 }
                             });
                             if count == 0 {
+                                kad_bootstrapped = false;
                                 for st in tracked.values_mut() {
                                     st.providing_started = false;
+                                    if st.want_sync {
+                                        st.reset_recovery_backoff();
+                                    }
                                 }
                                 for started in shared_blobs.values_mut() {
                                     *started = false;
                                 }
-                                low_power_relay_backoff_secs = 15;
+                                low_power_relay_backoff_secs = 2;
                                 last_low_power_relay_dial = None;
                                 schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(1));
                             } else if relay_hubs.contains_key(&peer_id) {
-                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(2));
+                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_secs(1));
                             } else if lost_upstream {
-                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(200));
+                                schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(150));
                             }
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::Identify(identify::Event::Received { peer_id, info })) => {
@@ -2891,6 +3171,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     }
                                 }
                             }
+                            if relay_hubs.contains_key(&peer_id) {
+                                for st in tracked.values_mut() {
+                                    if st.want_sync && st.subscribed_upstreams.is_empty() {
+                                        st.last_upstream_topup = None;
+                                    }
+                                }
+                            }
                             schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(50));
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::RelayClient(
@@ -2898,6 +3185,12 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                         )) => {
                             confirmed_relay_reservations
                                 .insert(relay_peer_id, tokio::time::Instant::now());
+                            for st in tracked.values_mut() {
+                                if st.want_sync && st.subscribed_upstreams.is_empty() {
+                                    st.last_upstream_topup = None;
+                                }
+                            }
+                            schedule_maint_soon(maint_sleep.as_mut(), Duration::from_millis(50));
                         }
                         SwarmEvent::Behaviour(SubverseBehaviourEvent::RelayServer(ev)) => {
                             match ev {
@@ -3078,7 +3371,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             .cloned()
                                     });
                                     if let Some(sid) = target_sid {
-                                        let (kts, need_query, has_missing, need_upstreams, share_flag) =
+                                        let (kts, s_root_id, need_query, has_missing, need_upstreams, share_flag) =
                                             if let Some(st) = tracked.get_mut(&sid) {
                                                 for &p in &providers {
                                                     st.record_swarm_peer(local_peer_id, p);
@@ -3093,14 +3386,23 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 };
                                                 (
                                                     kts,
+                                                    st.root_id,
                                                     st.want_sync,
                                                     st.has_missing_chunks || !st.has_local_head,
                                                     st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS,
                                                     st.shared,
                                                 )
                                             } else {
-                                                (0, false, false, false, false)
+                                                (0, None, false, false, false, false)
                                             };
+                                        for &p in &providers {
+                                            propagate_root_swarm_peer(
+                                                &mut tracked,
+                                                local_peer_id,
+                                                s_root_id,
+                                                p,
+                                            );
+                                        }
                                         if need_query {
                                             let (net_snap_p, pow_snap_p) =
                                                 current_platform_snapshots();
@@ -3216,13 +3518,23 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         }
                                     }
                                     if step.last {
-                                        dht_query_streams.remove(&query_id);
+                                        if dht_query_streams.remove(&query_id).is_some() {
+                                            schedule_maint_soon(
+                                                maint_sleep.as_mut(),
+                                                Duration::from_millis(50),
+                                            );
+                                        }
                                         dht_query_blobs.remove(&query_id);
                                     }
                                 }
                                 Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. })
                                 | Err(_) => {
-                                    dht_query_streams.remove(&query_id);
+                                    if dht_query_streams.remove(&query_id).is_some() {
+                                        schedule_maint_soon(
+                                            maint_sleep.as_mut(),
+                                            Duration::from_millis(50),
+                                        );
+                                    }
                                     dht_query_blobs.remove(&query_id);
                                 }
                             }
@@ -3363,6 +3675,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         &evicted_peers,
                                         &mut recent_transfers,
                                         &mut pending_head_pushes,
+                                        &mut inflight_head_pushes,
                                         &mut push_dial_cooldowns,
                                         peer,
                                         request_id,
@@ -3384,6 +3697,12 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 peer_book_dirty = true;
                             }
                             let failed_batch = inflight_head_batches.remove(&request_id);
+                            if let Some((fail_peer, sid, head)) = inflight_head_pushes.remove(&request_id) {
+                                let entry = pending_head_pushes.entry(fail_peer).or_default();
+                                if entry.get(&sid).is_none_or(|prev| head.tree_size >= prev.tree_size) {
+                                    entry.insert(sid, head);
+                                }
+                            }
                             flush_peer_head_queue(
                                 &mut swarm,
                                 peer,
@@ -3957,7 +4276,9 @@ pub(super) fn handle_inbound_request(
             let mut need_head_catchup = false;
             let mut sub_flag = false;
             let mut share_flag = false;
+            let mut pushed_root_id: Option<[u8; 32]> = None;
             if let Some(st) = tracked.get_mut(&stream_id) {
+                pushed_root_id = st.root_id;
                 ingest_pex_peers(
                     swarm,
                     st,
@@ -4128,6 +4449,9 @@ pub(super) fn handle_inbound_request(
                     share_flag = st.shared;
                 }
             }
+            if pushed_root_id.is_some() {
+                propagate_root_swarm_peer(tracked, local_peer_id, pushed_root_id, peer);
+            }
             if new_ts != prev_ts {
                 record_recent_transfer(recent_transfers, stream_id.clone(), "down", 0, 0);
                 db::notify_local_stream(db_path, &stream_id);
@@ -4235,6 +4559,7 @@ pub(super) fn handle_inbound_response(
     evicted_peers: &HashMap<PeerId, tokio::time::Instant>,
     recent_transfers: &mut HashMap<String, (String, u32, u64, tokio::time::Instant)>,
     pending_head_pushes: &mut HashMap<PeerId, HashMap<String, StreamHead>>,
+    inflight_head_pushes: &mut HashMap<OutboundRequestId, (PeerId, String, StreamHead)>,
     push_dial_cooldowns: &mut HashMap<PeerId, tokio::time::Instant>,
     peer: PeerId,
     request_id: OutboundRequestId,
@@ -4414,9 +4739,11 @@ pub(super) fn handle_inbound_response(
                     (prev_ts, new_ts, miss)
                 };
 
+                let mut propagate_rid: Option<[u8; 32]> = None;
                 if up_to_date {
                     if new_ts > 0 {
                         st.record_swarm_peer(local_peer_id, peer);
+                        propagate_rid = st.root_id;
                         let have_set = st.peer_chunks.entry(peer).or_default();
                         for &idx in &missing {
                             if idx < new_ts {
@@ -4428,6 +4755,7 @@ pub(super) fn handle_inbound_response(
                     let have_set: HashSet<u64> = have_chunks.into_iter().collect();
                     if !have_set.is_empty() || head.is_some() {
                         st.record_swarm_peer(local_peer_id, peer);
+                        propagate_rid = st.root_id;
                     }
                     st.peer_chunks.insert(peer, have_set);
                 }
@@ -4503,6 +4831,9 @@ pub(super) fn handle_inbound_response(
                             st.shared,
                         ));
                     }
+                }
+                if propagate_rid.is_some() {
+                    propagate_root_swarm_peer(tracked, local_peer_id, propagate_rid, peer);
                 }
             }
 
@@ -4802,6 +5133,7 @@ pub(super) fn handle_inbound_response(
                             known_listen_addrs,
                             allow_loopback,
                             pending_head_pushes,
+                            inflight_head_pushes,
                             push_dial_cooldowns,
                         );
                     }
@@ -5003,6 +5335,14 @@ pub(super) fn handle_inbound_response(
             }
         }
         StreamWireResponse::Ack => {
+            if let Some((ack_peer, sid, ack_head)) = inflight_head_pushes.remove(&request_id) {
+                if let Some(st) = tracked.get_mut(&sid) {
+                    if let Some(sub) = st.subscribers.get_mut(&ack_peer) {
+                        sub.known_tree_size = sub.known_tree_size.max(ack_head.tree_size);
+                        sub.disconnected_at = None;
+                    }
+                }
+            }
             if inflight_head_batches.remove(&request_id).is_some() {
                 flush_peer_head_queue(swarm, peer, peer_head_queues, inflight_head_batches, now);
             }
