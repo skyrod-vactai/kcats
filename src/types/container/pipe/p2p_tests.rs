@@ -3558,3 +3558,126 @@ fn stalled_direct_dials_fall_back_immediately_to_relay_circuit_without_10s_timeo
         let _ = std::fs::remove_dir_all(&tmp_dir);
     });
 }
+
+#[test]
+fn relay_net_groups_deduplicate_same_host_volunteers_across_pending_dual_stack_and_slaac() {
+    let now = tokio::time::Instant::now();
+    let explicit_hub = PeerId::random();
+    let sibling_volunteer = PeerId::random();
+    let independent_volunteer = PeerId::random();
+
+    let pending_v6: Multiaddr = "/ip6/2001:db8:abcd:51b5::100/tcp/41017".parse().unwrap();
+    let sibling_slaac_v6: Multiaddr =
+        "/ip6/2001:db8:abcd:51b5:607e:7b31:8e54:2b65/tcp/41021".parse().unwrap();
+    let independent_v6: Multiaddr = "/ip6/2001:db8:9999:1::1/udp/41017/quic-v1".parse().unwrap();
+
+    // 1. While explicit relay is pending initial dial (not failed), its /48 IPv6 group is reserved.
+    let mut pending_relay_addrs = HashSet::new();
+    pending_relay_addrs.insert(pending_v6.clone());
+    let pending_cooldowns = HashMap::new();
+    let mut relay_hubs = HashMap::new();
+    let mut connected_endpoints = HashMap::new();
+    let mut peer_book = HashMap::new();
+
+    let occupied_during_dial = collect_occupied_relay_net_groups(
+        &relay_hubs,
+        &pending_relay_addrs,
+        &pending_cooldowns,
+        &connected_endpoints,
+        &peer_book,
+        |_| false,
+    );
+    let sibling_groups = collect_peer_relay_net_groups(
+        Some(&sibling_slaac_v6),
+        None,
+        std::iter::once(&sibling_slaac_v6),
+    );
+    assert!(
+        !sibling_groups.is_disjoint(&occupied_during_dial),
+        "SLAAC sibling daemon on same /48 must collide with pending explicit relay"
+    );
+
+    // 2. If explicit relay fails repeatedly (fails > 1), pending reservation releases so sibling can fall back.
+    let mut failed_cooldowns = HashMap::new();
+    failed_cooldowns.insert(pending_v6.clone(), (2u32, now));
+    let occupied_when_down = collect_occupied_relay_net_groups(
+        &relay_hubs,
+        &pending_relay_addrs,
+        &failed_cooldowns,
+        &connected_endpoints,
+        &peer_book,
+        |_| false,
+    );
+    assert!(occupied_when_down.is_empty());
+
+    // 3. If sibling volunteer connected first (or over dual-stack IPv4 while explicit hub connected over IPv6),
+    // once explicit hub is connected, find_duplicate_volunteer_relays demotes the same-host sibling
+    // while preserving an independent volunteer on a distinct /48 (even if both advertise private LAN IPs).
+    let explicit_v4: Multiaddr = "/ip4/203.0.113.10/tcp/41017".parse().unwrap();
+    let shared_docker_lan: Multiaddr = "/ip4/172.17.0.1/tcp/41017".parse().unwrap();
+    let shared_home_lan: Multiaddr = "/ip4/192.168.1.10/tcp/41017".parse().unwrap();
+
+    let _ = upsert_peer_book(
+        &mut peer_book,
+        explicit_hub,
+        vec![
+            pending_v6.clone(),
+            explicit_v4.clone(),
+            shared_docker_lan.clone(),
+            shared_home_lan.clone(),
+        ],
+        Some(true),
+        now,
+        true,
+        false,
+    );
+    let _ = upsert_peer_book(
+        &mut peer_book,
+        sibling_volunteer,
+        vec![sibling_slaac_v6.clone(), shared_docker_lan.clone()],
+        Some(true),
+        now,
+        true,
+        false,
+    );
+    let _ = upsert_peer_book(
+        &mut peer_book,
+        independent_volunteer,
+        vec![
+            independent_v6.clone(),
+            shared_docker_lan,
+            shared_home_lan,
+        ],
+        Some(true),
+        now,
+        true,
+        false,
+    );
+
+    // Explicit hub dialed over IPv4, sibling volunteer dialed over SLAAC IPv6: dual-stack peer_book links them!
+    relay_hubs.insert(explicit_hub, explicit_v4.clone());
+    relay_hubs.insert(sibling_volunteer, sibling_slaac_v6.clone());
+    relay_hubs.insert(independent_volunteer, independent_v6.clone());
+    connected_endpoints.insert(explicit_hub, explicit_v4);
+    connected_endpoints.insert(sibling_volunteer, sibling_slaac_v6);
+    connected_endpoints.insert(independent_volunteer, independent_v6);
+
+    let mut explicit_set = HashSet::new();
+    explicit_set.insert(explicit_hub);
+    let confirmed = HashMap::new();
+
+    let evicted = find_duplicate_volunteer_relays(
+        &relay_hubs,
+        &explicit_set,
+        &connected_endpoints,
+        &peer_book,
+        &confirmed,
+        false,
+        |_| true,
+    );
+    assert_eq!(
+        evicted,
+        vec![sibling_volunteer],
+        "same-host sibling volunteer must be evicted while independent /48 relay is preserved"
+    );
+}

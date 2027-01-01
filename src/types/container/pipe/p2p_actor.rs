@@ -258,6 +258,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                 }
             }
         }
+        let mut explicit_relay_hubs: HashSet<PeerId> = initial_relay_hubs.keys().copied().collect();
         let mut relay_hubs: HashMap<PeerId, Multiaddr> = initial_relay_hubs;
         let mut relay_peer_labels: HashMap<PeerId, String> = initial_relay_labels;
         let mut pending_relay_addrs: HashSet<Multiaddr> = initial_pending_relays;
@@ -1455,6 +1456,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             }
                             if let Some((pid, base_addr)) = extract_peer_id_from_multiaddr(&addr) {
                                 manually_removed_relays.remove(&pid);
+                                explicit_relay_hubs.insert(pid);
                                 if !base_addr.is_empty() {
                                     add_kad_peer_addr_bounded(
                                         &mut swarm,
@@ -1466,6 +1468,19 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     relay_hubs.insert(pid, base_addr);
                                     if let Some(lbl) = label_hint {
                                         relay_peer_labels.insert(pid, lbl);
+                                    }
+                                    if swarm.is_connected(&pid) {
+                                        demote_duplicate_volunteer_relays(
+                                            &mut swarm,
+                                            &mut relay_hubs,
+                                            &explicit_relay_hubs,
+                                            &mut relay_peer_labels,
+                                            &mut confirmed_relay_reservations,
+                                            &mut active_circuit_listeners,
+                                            &connected_endpoints,
+                                            &peer_book,
+                                            allow_loopback,
+                                        );
                                     }
                                 }
                                 let res = swarm.dial(addr.clone()).map_err(|e| e.to_string());
@@ -1480,11 +1495,13 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 .iter()
                                 .find(|(hub_pid, base)| **base == addr && swarm.is_connected(hub_pid))
                             {
+                                let base = base.clone();
+                                explicit_relay_hubs.insert(hub_pid);
                                 if let Some(lbl) = label_hint {
                                     relay_peer_labels.insert(hub_pid, lbl);
                                 }
                                 if !active_circuit_listeners.contains_key(&hub_pid) {
-                                    let mut circuit = base.clone();
+                                    let mut circuit = base;
                                     if !matches!(circuit.iter().last(), Some(Protocol::P2p(_))) {
                                         circuit.push(Protocol::P2p(hub_pid));
                                     }
@@ -1493,6 +1510,17 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         active_circuit_listeners.insert(hub_pid, lid);
                                     }
                                 }
+                                demote_duplicate_volunteer_relays(
+                                    &mut swarm,
+                                    &mut relay_hubs,
+                                    &explicit_relay_hubs,
+                                    &mut relay_peer_labels,
+                                    &mut confirmed_relay_reservations,
+                                    &mut active_circuit_listeners,
+                                    &connected_endpoints,
+                                    &peer_book,
+                                    allow_loopback,
+                                );
                                 let _ = reply.send(Ok(()));
                             } else {
                                 pending_relay_addrs.insert(addr.clone());
@@ -1552,6 +1580,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 .collect();
                             for pid in hubs_to_drop {
                                 manually_removed_relays.insert(pid);
+                                explicit_relay_hubs.remove(&pid);
                                 relay_hubs.remove(&pid);
                                 relay_peer_labels.remove(&pid);
                                 confirmed_relay_reservations.remove(&pid);
@@ -2220,6 +2249,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     let _ = swarm.behaviour_mut().kad.remove_peer(&pid);
                                     kad_addrs.remove(&pid);
                                     if wrong_peer_id {
+                                        explicit_relay_hubs.remove(&pid);
                                         relay_hubs.remove(&pid);
                                     }
                                 }
@@ -2299,6 +2329,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                             let is_known_hub = pending_relay_addrs.remove(&clean_remote);
                             if is_known_hub {
                                 manually_removed_relays.remove(&peer_id);
+                                explicit_relay_hubs.insert(peer_id);
                                 pending_relay_cooldowns.remove(&clean_remote);
                                 relay_hubs.insert(peer_id, clean_remote.clone());
                                 if let Some(lbl) = pending_relay_labels.remove(&clean_remote) {
@@ -2311,6 +2342,19 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 {
                                     relay_hubs.insert(peer_id, clean_remote.clone());
                                 }
+                            }
+                            if is_known_hub || relay_hubs.contains_key(&peer_id) {
+                                demote_duplicate_volunteer_relays(
+                                    &mut swarm,
+                                    &mut relay_hubs,
+                                    &explicit_relay_hubs,
+                                    &mut relay_peer_labels,
+                                    &mut confirmed_relay_reservations,
+                                    &mut active_circuit_listeners,
+                                    &connected_endpoints,
+                                    &peer_book,
+                                    allow_loopback,
+                                );
                             }
                             if let Some(pushes) = pending_head_pushes.remove(&peer_id) {
                                 for (sid, head) in pushes {
@@ -2718,6 +2762,19 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 allow_loopback,
                             );
                             peer_book_dirty |= changed;
+                            if relay_hubs.contains_key(&peer_id) {
+                                demote_duplicate_volunteer_relays(
+                                    &mut swarm,
+                                    &mut relay_hubs,
+                                    &explicit_relay_hubs,
+                                    &mut relay_peer_labels,
+                                    &mut confirmed_relay_reservations,
+                                    &mut active_circuit_listeners,
+                                    &connected_endpoints,
+                                    &peer_book,
+                                    allow_loopback,
+                                );
+                            }
                             let (net_snap_id, pow_snap_id) = current_platform_snapshots();
                             let target_relays_id = desired_inbound_relay_slots(
                                 &net_snap_id,
@@ -2729,10 +2786,14 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                 && !relay_hubs.contains_key(&peer_id)
                                 && relay_hubs.len() < target_relays_id
                             {
-                                let existing_groups: HashSet<String> = relay_hubs
-                                    .values()
-                                    .filter_map(multiaddr_net_group)
-                                    .collect();
+                                let existing_groups = collect_occupied_relay_net_groups(
+                                    &relay_hubs,
+                                    &pending_relay_addrs,
+                                    &pending_relay_cooldowns,
+                                    &connected_endpoints,
+                                    &peer_book,
+                                    |pid| swarm.is_connected(pid),
+                                );
                                 let chosen = addrs_for_book
                                     .iter()
                                     .find(|a| !is_circuit_multiaddr(a) && is_global_ipv6_multiaddr(a))
@@ -2742,7 +2803,7 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                         })
                                     })
                                     .or_else(|| {
-                                        if allow_loopback || relay_hubs.is_empty() {
+                                        if allow_loopback || existing_groups.is_empty() {
                                             addrs_for_book
                                                 .iter()
                                                 .find(|a| !is_circuit_multiaddr(a))
@@ -2755,10 +2816,14 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                     if matches!(base.iter().last(), Some(Protocol::P2p(_))) {
                                         base.pop();
                                     }
+                                    let candidate_groups = collect_peer_relay_net_groups(
+                                        Some(&base),
+                                        connected_endpoints.get(&peer_id),
+                                        addrs_for_book.iter(),
+                                    );
                                     let distinct_ok = allow_loopback
-                                        || relay_hubs.is_empty()
-                                        || multiaddr_net_group(&base)
-                                            .is_none_or(|g| !existing_groups.contains(&g));
+                                        || existing_groups.is_empty()
+                                        || candidate_groups.is_disjoint(&existing_groups);
                                     if distinct_ok {
                                         if let Some(lbl) = extract_host_label_from_multiaddr(&base) {
                                             relay_peer_labels.entry(peer_id).or_insert(lbl);
@@ -2909,6 +2974,14 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                             &pow_snap_k,
                                             relay_server_mode,
                                         );
+                                        let occupied_groups = collect_occupied_relay_net_groups(
+                                            &relay_hubs,
+                                            &pending_relay_addrs,
+                                            &pending_relay_cooldowns,
+                                            &connected_endpoints,
+                                            &peer_book,
+                                            |pid| swarm.is_connected(pid),
+                                        );
                                         for provider in providers {
                                             if provider == local_peer_id {
                                                 continue;
@@ -2923,7 +2996,18 @@ pub(super) async fn spawn_peer_actor(cfg: PeerStartConfig) -> Result<Arc<PeerHan
                                                 allow_loopback,
                                             );
                                             peer_book_dirty |= changed;
+                                            let known_same_net_group = !allow_loopback
+                                                && !occupied_groups.is_empty()
+                                                && peer_book.get(&provider).is_some_and(|entry| {
+                                                    let pg = collect_peer_relay_net_groups(
+                                                        None,
+                                                        None,
+                                                        entry.addrs.iter(),
+                                                    );
+                                                    !pg.is_empty() && !pg.is_disjoint(&occupied_groups)
+                                                });
                                             if relay_hubs.len() < target_relays_k
+                                                && !known_same_net_group
                                                 && !manually_removed_relays.contains(&provider)
                                                 && !swarm.is_connected(&provider)
                                                 && dial_cooldowns
@@ -4836,5 +4920,36 @@ pub(super) fn handle_inbound_response(
         }
     }
     needs_fast_maint
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demote_duplicate_volunteer_relays(
+    swarm: &mut libp2p::Swarm<SubverseBehaviour>,
+    relay_hubs: &mut HashMap<PeerId, Multiaddr>,
+    explicit_relay_hubs: &HashSet<PeerId>,
+    relay_peer_labels: &mut HashMap<PeerId, String>,
+    confirmed_relay_reservations: &mut HashMap<PeerId, tokio::time::Instant>,
+    active_circuit_listeners: &mut HashMap<PeerId, ListenerId>,
+    connected_endpoints: &HashMap<PeerId, Multiaddr>,
+    peer_book: &HashMap<PeerId, PeerBookEntry>,
+    allow_loopback: bool,
+) {
+    let evict = find_duplicate_volunteer_relays(
+        relay_hubs,
+        explicit_relay_hubs,
+        connected_endpoints,
+        peer_book,
+        confirmed_relay_reservations,
+        allow_loopback,
+        |pid| swarm.is_connected(pid),
+    );
+    for pid in evict {
+        relay_hubs.remove(&pid);
+        relay_peer_labels.remove(&pid);
+        confirmed_relay_reservations.remove(&pid);
+        if let Some(lid) = active_circuit_listeners.remove(&pid) {
+            let _ = swarm.remove_listener(lid);
+        }
+    }
 }
 

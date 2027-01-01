@@ -345,6 +345,146 @@ fn multiaddr_net_group(ma: &Multiaddr) -> Option<String> {
     }
 }
 
+fn routable_multiaddr_net_group(ma: &Multiaddr) -> Option<String> {
+    if is_circuit_multiaddr(ma) {
+        return None;
+    }
+    if is_global_ipv6_multiaddr(ma) || is_public_ipv4_multiaddr(ma) {
+        multiaddr_net_group(ma)
+    } else {
+        None
+    }
+}
+
+fn endpoint_relay_net_group(ma: &Multiaddr) -> Option<String> {
+    if is_circuit_multiaddr(ma) || is_loopback_multiaddr(ma) {
+        return None;
+    }
+    if let Some(g) = routable_multiaddr_net_group(ma) {
+        return Some(g);
+    }
+    multiaddr_ip(ma).map(|ip| format!("lan:{ip}"))
+}
+
+fn collect_peer_relay_net_groups<'a>(
+    primary_endpoint: Option<&Multiaddr>,
+    connected_endpoint: Option<&Multiaddr>,
+    advertised_addrs: impl IntoIterator<Item = &'a Multiaddr>,
+) -> HashSet<String> {
+    let mut groups = HashSet::new();
+    if let Some(ep) = primary_endpoint.and_then(endpoint_relay_net_group) {
+        groups.insert(ep);
+    }
+    if let Some(ep) = connected_endpoint.and_then(endpoint_relay_net_group) {
+        groups.insert(ep);
+    }
+    for addr in advertised_addrs {
+        if let Some(g) = routable_multiaddr_net_group(addr) {
+            groups.insert(g);
+        }
+    }
+    groups
+}
+
+fn collect_occupied_relay_net_groups(
+    relay_hubs: &HashMap<PeerId, Multiaddr>,
+    pending_relay_addrs: &HashSet<Multiaddr>,
+    pending_relay_cooldowns: &HashMap<Multiaddr, (u32, tokio::time::Instant)>,
+    connected_endpoints: &HashMap<PeerId, Multiaddr>,
+    peer_book: &HashMap<PeerId, PeerBookEntry>,
+    is_connected: impl Fn(&PeerId) -> bool,
+) -> HashSet<String> {
+    let mut groups = HashSet::new();
+    for (hub_pid, base_addr) in relay_hubs {
+        let active_or_fresh =
+            is_connected(hub_pid) || peer_book.get(hub_pid).is_none_or(|e| e.fail_count <= 1);
+        if !active_or_fresh {
+            continue;
+        }
+        let book_addrs = peer_book
+            .get(hub_pid)
+            .map(|e| e.addrs.as_slice())
+            .unwrap_or(&[]);
+        groups.extend(collect_peer_relay_net_groups(
+            Some(base_addr),
+            connected_endpoints.get(hub_pid),
+            book_addrs.iter(),
+        ));
+    }
+    for pending in pending_relay_addrs {
+        if pending_relay_cooldowns
+            .get(pending)
+            .is_none_or(|(fails, _)| *fails <= 1)
+        {
+            if let Some(g) = endpoint_relay_net_group(pending) {
+                groups.insert(g);
+            }
+        }
+    }
+    groups
+}
+
+fn find_duplicate_volunteer_relays(
+    relay_hubs: &HashMap<PeerId, Multiaddr>,
+    explicit_relay_hubs: &HashSet<PeerId>,
+    connected_endpoints: &HashMap<PeerId, Multiaddr>,
+    peer_book: &HashMap<PeerId, PeerBookEntry>,
+    confirmed_relay_reservations: &HashMap<PeerId, tokio::time::Instant>,
+    allow_loopback: bool,
+    is_connected: impl Fn(&PeerId) -> bool,
+) -> Vec<PeerId> {
+    if allow_loopback {
+        return Vec::new();
+    }
+    let mut seen_groups: HashSet<String> = HashSet::new();
+    for (hub_pid, base_addr) in relay_hubs {
+        if explicit_relay_hubs.contains(hub_pid) && is_connected(hub_pid) {
+            let book_addrs = peer_book
+                .get(hub_pid)
+                .map(|e| e.addrs.as_slice())
+                .unwrap_or(&[]);
+            seen_groups.extend(collect_peer_relay_net_groups(
+                Some(base_addr),
+                connected_endpoints.get(hub_pid),
+                book_addrs.iter(),
+            ));
+        }
+    }
+    let mut volunteers: Vec<PeerId> = relay_hubs
+        .keys()
+        .copied()
+        .filter(|pid| !explicit_relay_hubs.contains(pid))
+        .collect();
+    volunteers.sort_by(|a, b| {
+        is_connected(b)
+            .cmp(&is_connected(a))
+            .then_with(|| {
+                confirmed_relay_reservations
+                    .contains_key(b)
+                    .cmp(&confirmed_relay_reservations.contains_key(a))
+            })
+            .then_with(|| a.cmp(b))
+    });
+    let mut evict = Vec::new();
+    for pid in volunteers {
+        let book_addrs = peer_book
+            .get(&pid)
+            .map(|e| e.addrs.as_slice())
+            .unwrap_or(&[]);
+        let pid_groups = collect_peer_relay_net_groups(
+            relay_hubs.get(&pid),
+            connected_endpoints.get(&pid),
+            book_addrs.iter(),
+        );
+        if !pid_groups.is_empty() && !pid_groups.is_disjoint(&seen_groups) {
+            evict.push(pid);
+        } else {
+            seen_groups.extend(pid_groups);
+        }
+    }
+    evict
+}
+
 fn is_ac_power(pow: &PowerSnapshot) -> bool {
     !pow.saver && (pow.charging || pow.level.is_none() || pow.source == "ac")
 }
