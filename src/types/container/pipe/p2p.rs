@@ -312,12 +312,19 @@ fn multiaddr_ip(ma: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+fn is_outbound_only_tunnel_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    // Cloudflare WARP client virtual interface pool (`2606:4700:110::/48`) is outbound-only NAT66.
+    s[0] == 0x2606 && s[1] == 0x4700 && s[2] == 0x0110
+}
+
 fn is_global_ipv6_multiaddr(ma: &Multiaddr) -> bool {
     match multiaddr_ip(ma) {
         Some(IpAddr::V6(ip)) => {
             !ip.is_loopback()
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
+                && !is_outbound_only_tunnel_ipv6(ip)
                 && (ip.segments()[0] & 0xe000) == 0x2000
         }
         _ => false,
@@ -504,18 +511,48 @@ fn addr_priority_tier(ma: &Multiaddr) -> u8 {
     }
 }
 
+fn strip_trailing_peer_id(ma: &Multiaddr) -> Multiaddr {
+    let mut clean = ma.clone();
+    if matches!(clean.iter().last(), Some(Protocol::P2p(_))) {
+        clean.pop();
+    }
+    clean
+}
+
+fn normalize_peer_book_addr(ma: Multiaddr, target_peer: PeerId) -> Option<Multiaddr> {
+    let mut clean = ma;
+    if let Some(Protocol::P2p(pid)) = clean.iter().last() {
+        if pid != target_peer {
+            return None;
+        }
+        clean.pop();
+    }
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
 fn prioritize_and_cap_addrs(
     addrs: impl IntoIterator<Item = Multiaddr>,
     allow_loopback: bool,
     cap: usize,
 ) -> Vec<Multiaddr> {
+    if cap == 0 {
+        return Vec::new();
+    }
     let mut tiered: [Vec<Multiaddr>; 6] = std::array::from_fn(|_| Vec::new());
-    let mut seen: HashSet<Multiaddr> = HashSet::new();
+    let mut seen_base: HashSet<Multiaddr> = HashSet::new();
     for ma in addrs {
         if !is_routable_multiaddr(&ma, allow_loopback) {
             continue;
         }
-        if seen.insert(ma.clone()) {
+        let dedup_key = strip_trailing_peer_id(&ma);
+        if dedup_key.is_empty() {
+            continue;
+        }
+        if seen_base.insert(dedup_key) {
             let tier = addr_priority_tier(&ma) as usize;
             tiered[tier].push(ma);
         }
@@ -523,13 +560,41 @@ fn prioritize_and_cap_addrs(
     for bucket in &mut tiered {
         bucket.sort_by_key(|a| !is_quic_multiaddr(a));
     }
-    tiered.into_iter().flatten().take(cap).collect()
+    let [t0, t1, t2, t3, t4, t5] = tiered;
+    let directs: Vec<Multiaddr> = t0.into_iter().chain(t1).chain(t2).collect();
+    let circuits: Vec<Multiaddr> = t3.into_iter().chain(t4).chain(t5).collect();
+    if circuits.is_empty() {
+        return directs.into_iter().take(cap).collect();
+    }
+    if directs.is_empty() {
+        return circuits.into_iter().take(cap).collect();
+    }
+    let reserved_circuits = circuits.len().min(if cap >= 6 {
+        2
+    } else if cap >= 2 {
+        1
+    } else {
+        0
+    });
+    let direct_budget = cap.saturating_sub(reserved_circuits);
+    let mut out: Vec<Multiaddr> = directs.iter().take(direct_budget).cloned().collect();
+    let circuit_take = (cap - out.len()).min(circuits.len());
+    out.extend(circuits.into_iter().take(circuit_take));
+    if out.len() < cap && directs.len() > direct_budget {
+        let rem = cap - out.len();
+        out.extend(directs.into_iter().skip(direct_budget).take(rem));
+    }
+    out
 }
 
 /// Build an ordered dial candidate list for `peer_id`:
-/// 0: Direct Global IPv6, 1: Direct Same-Subnet LAN IPv4 (or loopback),
+/// 0: Direct Global IPv6 (excluding outbound-only tunnel pools), 1: Direct Same-Subnet LAN IPv4 (or loopback),
 /// 2: Direct Public IPv4, 3: Global IPv6 `/p2p-circuit`, 4: Public IPv4 `/p2p-circuit`,
-/// 5: Other direct/circuit (off-subnet private/CGNAT IPv4, ULA, private circuit).
+/// 5: Other direct/circuit (off-subnet private/CGNAT/tunnel IPv4/IPv6, ULA, private circuit).
+///
+/// Interleaves the top `/p2p-circuit` candidate at slot 3 alongside the top 2 direct candidates
+/// (`concurrency_factor = 3`) so reachable direct QUIC/TCP wins in 1-2 RTTs while blackholed
+/// direct ports fall back to relay immediately without waiting 10-20s for direct dial timeouts.
 fn build_dial_addrs_for_peer(
     peer_id: PeerId,
     peer_addrs: &[Multiaddr],
@@ -583,18 +648,53 @@ fn build_dial_addrs_for_peer(
             }
         } else if is_global_ipv6_multiaddr(&norm) || has_dns6 {
             3
-        } else if is_public_ipv4_multiaddr(&norm) || has_dns4 {
-            4
         } else {
-            5
+            4
         };
         buckets[bucket].push(norm);
     }
 
-    for bucket in &mut buckets {
-        bucket.sort_by_key(|a| !is_quic_multiaddr(a));
+    for (idx, bucket) in buckets.iter_mut().enumerate() {
+        if idx == 4 {
+            bucket.sort_by_key(|a| {
+                let has_d4 = a.iter().any(|p| matches!(p, Protocol::Dns(_) | Protocol::Dns4(_)));
+                let tier = if is_public_ipv4_multiaddr(a) || has_d4 {
+                    0u8
+                } else if is_loopback_multiaddr(a)
+                    || matches!(
+                        multiaddr_ip(a),
+                        Some(IpAddr::V4(ip)) if local_lan_v4.iter().any(|&loc| is_same_ipv4_subnet(ip, loc))
+                    )
+                {
+                    1u8
+                } else {
+                    2u8
+                };
+                (tier, !is_quic_multiaddr(a))
+            });
+        } else {
+            bucket.sort_by_key(|a| !is_quic_multiaddr(a));
+        }
     }
-    buckets.into_iter().flatten().collect()
+    let [b0, b1, b2, b3, b4, b5] = buckets;
+    let good_direct: Vec<Multiaddr> = b0.into_iter().chain(b1).chain(b2).collect();
+    let good_circuit: Vec<Multiaddr> = b3.into_iter().chain(b4).collect();
+
+    let mut out = Vec::with_capacity(good_direct.len() + good_circuit.len() + b5.len());
+    let mut direct_it = good_direct.into_iter();
+    let mut circuit_it = good_circuit.into_iter();
+    for _ in 0..2 {
+        if let Some(d) = direct_it.next() {
+            out.push(d);
+        }
+    }
+    if let Some(c) = circuit_it.next() {
+        out.push(c);
+    }
+    out.extend(direct_it);
+    out.extend(circuit_it);
+    out.extend(b5);
+    out
 }
 
 fn dial_peer_ipv6_first(
@@ -614,7 +714,7 @@ fn dial_peer_ipv6_first(
     let opts = DialOpts::peer_id(peer_id)
         .condition(cond)
         .addresses(addrs)
-        .override_dial_concurrency_factor(NonZeroU8::new(2).unwrap())
+        .override_dial_concurrency_factor(NonZeroU8::new(3).unwrap())
         .build();
     swarm.dial(opts)
 }
@@ -1057,7 +1157,10 @@ fn upsert_peer_book(
     replace_addrs: bool,
     allow_loopback: bool,
 ) -> bool {
-    let filtered = prioritize_and_cap_addrs(addrs, allow_loopback, MAX_BOOK_ADDRS_PER_PEER);
+    let cleaned_input = addrs
+        .into_iter()
+        .filter_map(|ma| normalize_peer_book_addr(ma, peer_id));
+    let filtered = prioritize_and_cap_addrs(cleaned_input, allow_loopback, MAX_BOOK_ADDRS_PER_PEER);
     if !book.contains_key(&peer_id) && filtered.is_empty() && is_relay != Some(true) {
         return false;
     }

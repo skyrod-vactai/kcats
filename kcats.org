@@ -7728,7 +7728,7 @@ example, in order to read/write to/from disk).
       let mut current_line_length = 0;
       let mut open_list_stack: Vec<(usize, usize)> = Vec::new();
       open_list_stack.push((0, 0));
-      let mut last_char: char = '\n';
+      let mut escaped = false;
       let mut in_string: bool = false;
       let mut in_tag = false;
       let mut chars = input.chars().peekable(); // Convert to a Peekable iterator
@@ -7736,38 +7736,56 @@ example, in order to read/write to/from disk).
       while let Some(c) = chars.next() {
           current_line_length += 1;
 
+          if in_string {
+              result.push(c);
+              if escaped {
+                  escaped = false;
+              } else if c == '\\' {
+                  escaped = true;
+              } else if c == '"' {
+                  in_string = false;
+              }
+              continue;
+          }
+
+          if escaped {
+              result.push(c);
+              escaped = false;
+              continue;
+          }
+
           match c {
+              '\\' => {
+                  escaped = true;
+                  result.push(c);
+              }
               '"' => {
-                  if last_char != '\\' {
-                      in_string = !in_string;
-                  }
+                  in_string = true;
                   result.push(c);
               }
               '[' => {
-                  if !in_string && last_char != '\\' {
-                      open_list_stack.push((0, 0)); // Start a new list
-                  }
+                  open_list_stack.push((0, 0)); // Start a new list
                   result.push(c);
               }
               ']' => {
                   result.push(c);
-                  if !in_string && last_char != '\\' {
-                      let (last_count, break_count) = open_list_stack.pop().unwrap();
-                      //println!("items, breaks: {}, {}", last_count, break_count);
-                      if (last_count == 1 || last_count >= 6 || break_count > 0)
-                          && chars.peek() != Some(&']')
-                      {
-                          // Only add a newline if the next character is not a closing bracket
-                          result.push('\n');
-                          let (_, break_count) = open_list_stack.last_mut().unwrap();
-                          ,*break_count += 1;
-                          current_line_length = 0;
+                  if open_list_stack.len() > 1 {
+                      if let Some((last_count, break_count)) = open_list_stack.pop() {
+                          if (last_count == 1 || last_count >= 6 || break_count > 0)
+                              && chars.peek() != Some(&']')
+                          {
+                              // Only add a newline if the next character is not a closing bracket
+                              result.push('\n');
+                              if let Some((_, parent_break_count)) = open_list_stack.last_mut() {
+                                  ,*parent_break_count += 1;
+                              }
+                              current_line_length = 0;
+                          }
                       }
                   }
               }
               ' ' => {
-                  if !in_string {
-                      let (last_count, break_count) = open_list_stack.last_mut().unwrap();
+                  if let Some((last_count, break_count)) = open_list_stack.last_mut() {
                       if in_tag {
                           in_tag = false;
                       } else {
@@ -7779,27 +7797,22 @@ example, in order to read/write to/from disk).
                           result.push('\n');
                           ,*break_count += 1;
                           current_line_length = 0;
-                          //*last_count = 0;
                       }
                   }
                   result.push(c);
               }
               '#' => {
-                  if !in_string {
-                      in_tag = true;
-                  }
+                  in_tag = true;
                   result.push(c);
               }
               _ => {
                   result.push(c);
               }
           }
-          last_char = c;
       }
       if result.ends_with('\n') {
           result.pop();
       }
-      //println!("broken output: {:?}", result);
       result
   }
 
@@ -14561,7 +14574,40 @@ Implement the =handoff= type
       }
   }
 
+  static LAST_PANIC_SUMMARY: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+  static PANIC_RECORDER_INIT: Once = Once::new();
+
+  fn ensure_panic_recorder_installed() {
+      PANIC_RECORDER_INIT.call_once(|| {
+          let prev = std::panic::take_hook();
+          std::panic::set_hook(Box::new(move |info| {
+              let loc = info
+                  .location()
+                  .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                  .unwrap_or_else(|| "<unknown>".to_string());
+              let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                  (*s).to_string()
+              } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                  s.clone()
+              } else {
+                  "<non-string panic payload>".to_string()
+              };
+              let thread_name = std::thread::current()
+                  .name()
+                  .unwrap_or("<unnamed>")
+                  .to_string();
+              let summary = format!("thread '{thread_name}' panicked at {loc}: {payload}");
+              let mut slot = LAST_PANIC_SUMMARY
+                  .lock()
+                  .unwrap_or_else(|e| e.into_inner());
+              ,*slot = Some(summary);
+              prev(info);
+          }));
+      });
+  }
+
   pub fn open_shared_store(path: &Path) -> Result<Arc<Mutex<GraphStore>>, Error> {
+      ensure_panic_recorder_installed();
       ensure_head_verifier_registered();
       let key = canonical_db_key(path);
       let mut guard = STORE_CACHE
@@ -14608,12 +14654,40 @@ Implement the =handoff= type
       }
   }
 
+  /// Locks a shared `GraphStore` mutex, recovering cleanly if a prior holder unwound.
+  ///
+  /// `GraphStore` holds only a `rusqlite::Connection` (whose `Transaction`/`Savepoint`
+  /// guards roll back automatically on drop) plus immutable config (`blob_dir`, hooks).
+  /// Recovering the guard and rolling back any stray non-autocommit SQLite transaction
+  /// prevents a single background-task panic from permanently bricking the node until force-stop.
+  pub fn lock_shared_store<'a>(
+      shared: &'a Mutex<GraphStore>,
+  ) -> std::sync::MutexGuard<'a, GraphStore> {
+      match shared.lock() {
+          Ok(guard) => guard,
+          Err(poisoned) => {
+              let last_panic = LAST_PANIC_SUMMARY
+                  .lock()
+                  .unwrap_or_else(|e| e.into_inner())
+                  .clone()
+                  .unwrap_or_else(|| "<no panic recorded>".to_string());
+              eprintln!(
+                  "[graph_store] WARN: recovering poisoned GraphStore mutex (last panic: {last_panic})"
+              );
+              let guard = poisoned.into_inner();
+              shared.clear_poison();
+              if !guard.connection().is_autocommit() {
+                  let _ = guard.connection().execute_batch("ROLLBACK");
+              }
+              guard
+          }
+      }
+  }
+
   pub(crate) fn with_store<T, F: FnOnce(&mut GraphStore) -> Result<T, Error>>(f: F) -> Result<T, Error> {
       let path = resolve_db_path()?;
       let shared = open_shared_store(&path)?;
-      let mut guard = shared
-          .lock()
-          .map_err(|_| db_err("database store lock poisoned"))?;
+      let mut guard = lock_shared_store(&shared);
       f(&mut guard)
   }
 
@@ -14971,58 +15045,56 @@ Implement the =handoff= type
           loop {
               let mut batch_items: Vec<Item> = Vec::new();
               let frontier_opt: Result<u64, Error> = {
-                  match store_feeder.lock() {
-                      Ok(store) => match store.commit_frontier() {
-                          Ok(frontier) => {
-                              if frontier > cursor {
-                                  let query_str = if compiled_feeder.is_incremental {
-                                      super::structural_query::build_delta_cypher(
-                                          &compiled_feeder,
-                                          cursor,
-                                          frontier,
-                                      )
-                                  } else {
-                                      compiled_feeder.cypher.clone()
-                                  };
-                                  let mut cfg = build_compile_config(&compiled_feeder.trust_scope);
-                                  cfg.persona_root = scoped_persona.clone();
-                                  match gs_execute_cypher(
-                                      store.connection(),
-                                      &query_str,
-                                      &HashMap::new(),
-                                      cfg,
-                                  ) {
-                                      Ok(res) => {
-                                          for row in res.rows {
-                                              let converted = if let Some(ref alias) = single_alias {
-                                                  match row.get(alias) {
-                                                      Some(v) => json_to_item(v),
-                                                      None => json_to_item(&Value::Object(row)),
-                                                  }
-                                              } else {
-                                                  json_to_item(&Value::Object(row))
-                                              };
-                                              if let Ok(item) = converted {
-                                                  if !compiled_feeder.is_incremental {
-                                                      let key = item.emit();
-                                                      if !seen_non_inc.insert(key) {
-                                                          continue;
-                                                      }
-                                                  }
-                                                  batch_items.push(item);
-                                              }
-                                          }
-                                          Ok(frontier)
-                                      }
-                                      Err(e) => Err(store_err(e)),
-                                  }
+                  let store = lock_shared_store(&store_feeder);
+                  match store.commit_frontier() {
+                      Ok(frontier) => {
+                          if frontier > cursor {
+                              let query_str = if compiled_feeder.is_incremental {
+                                  super::structural_query::build_delta_cypher(
+                                      &compiled_feeder,
+                                      cursor,
+                                      frontier,
+                                  )
                               } else {
-                                  Ok(frontier)
+                                  compiled_feeder.cypher.clone()
+                              };
+                              let mut cfg = build_compile_config(&compiled_feeder.trust_scope);
+                              cfg.persona_root = scoped_persona.clone();
+                              match gs_execute_cypher(
+                                  store.connection(),
+                                  &query_str,
+                                  &HashMap::new(),
+                                  cfg,
+                              ) {
+                                  Ok(res) => {
+                                      for row in res.rows {
+                                          let converted = if let Some(ref alias) = single_alias {
+                                              match row.get(alias) {
+                                                  Some(v) => json_to_item(v),
+                                                  None => json_to_item(&Value::Object(row)),
+                                              }
+                                          } else {
+                                              json_to_item(&Value::Object(row))
+                                          };
+                                          if let Ok(item) = converted {
+                                              if !compiled_feeder.is_incremental {
+                                                  let key = item.emit();
+                                                  if !seen_non_inc.insert(key) {
+                                                      continue;
+                                                  }
+                                              }
+                                              batch_items.push(item);
+                                          }
+                                      }
+                                      Ok(frontier)
+                                  }
+                                  Err(e) => Err(store_err(e)),
                               }
+                          } else {
+                              Ok(frontier)
                           }
-                          Err(e) => Err(store_err(e)),
-                      },
-                      Err(_) => Err(db_err("database store lock poisoned")),
+                      }
+                      Err(e) => Err(store_err(e)),
                   }
               };
 
@@ -16202,6 +16274,41 @@ Implement the =handoff= type
       })
   }
 
+  #[cfg(test)]
+  mod tests {
+      use super::*;
+
+      #[test]
+      fn lock_shared_store_recovers_after_panic_and_rolls_back_tx() {
+          let dir = std::env::temp_dir().join(format!(
+              "kcats_poison_recover_{}",
+              uuid::Uuid::new_v4()
+          ));
+          let db_path = dir.join("test.db");
+          let shared = open_shared_store(&db_path).expect("open_shared_store");
+
+          // Simulate a thread panicking while holding the mutex mid-BEGIN transaction
+          let shared_panic = Arc::clone(&shared);
+          let handle = std::thread::spawn(move || {
+              let guard = shared_panic.lock().unwrap();
+              guard.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+              panic!("simulated panic while holding GraphStore mutex");
+          });
+          assert!(handle.join().is_err());
+          assert!(shared.is_poisoned());
+
+          // lock_shared_store must recover, roll back the open tx, and clear poison
+          {
+              let guard = lock_shared_store(&shared);
+              assert!(guard.connection().is_autocommit());
+              let _ = guard.commit_frontier().expect("DB still usable");
+          }
+          assert!(!shared.is_poisoned());
+
+          let _ = std::fs::remove_dir_all(&dir);
+      }
+  }
+
 #+end_src
 ***** P2P Networking & Verifiable Stream Pipes
 #+begin_src rust :tangle src/types/container/pipe/p2p.rs :mkdirp yes
@@ -16320,7 +16427,7 @@ Implement the =handoff= type
           return Ok(());
       };
       let shared = db::open_shared_store(&db_path)?;
-      let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+      let store = db::lock_shared_store(&shared);
       check_writer_root_on_store(&store, stream_id, &active_w)
   }
 
@@ -16519,12 +16626,19 @@ Implement the =handoff= type
       })
   }
 
+  fn is_outbound_only_tunnel_ipv6(ip: std::net::Ipv6Addr) -> bool {
+      let s = ip.segments();
+      // Cloudflare WARP client virtual interface pool (`2606:4700:110::/48`) is outbound-only NAT66.
+      s[0] == 0x2606 && s[1] == 0x4700 && s[2] == 0x0110
+  }
+
   fn is_global_ipv6_multiaddr(ma: &Multiaddr) -> bool {
       match multiaddr_ip(ma) {
           Some(IpAddr::V6(ip)) => {
               !ip.is_loopback()
                   && !ip.is_unspecified()
                   && !ip.is_multicast()
+                  && !is_outbound_only_tunnel_ipv6(ip)
                   && (ip.segments()[0] & 0xe000) == 0x2000
           }
           _ => false,
@@ -16711,18 +16825,48 @@ Implement the =handoff= type
       }
   }
 
+  fn strip_trailing_peer_id(ma: &Multiaddr) -> Multiaddr {
+      let mut clean = ma.clone();
+      if matches!(clean.iter().last(), Some(Protocol::P2p(_))) {
+          clean.pop();
+      }
+      clean
+  }
+
+  fn normalize_peer_book_addr(ma: Multiaddr, target_peer: PeerId) -> Option<Multiaddr> {
+      let mut clean = ma;
+      if let Some(Protocol::P2p(pid)) = clean.iter().last() {
+          if pid != target_peer {
+              return None;
+          }
+          clean.pop();
+      }
+      if clean.is_empty() {
+          None
+      } else {
+          Some(clean)
+      }
+  }
+
   fn prioritize_and_cap_addrs(
       addrs: impl IntoIterator<Item = Multiaddr>,
       allow_loopback: bool,
       cap: usize,
   ) -> Vec<Multiaddr> {
+      if cap == 0 {
+          return Vec::new();
+      }
       let mut tiered: [Vec<Multiaddr>; 6] = std::array::from_fn(|_| Vec::new());
-      let mut seen: HashSet<Multiaddr> = HashSet::new();
+      let mut seen_base: HashSet<Multiaddr> = HashSet::new();
       for ma in addrs {
           if !is_routable_multiaddr(&ma, allow_loopback) {
               continue;
           }
-          if seen.insert(ma.clone()) {
+          let dedup_key = strip_trailing_peer_id(&ma);
+          if dedup_key.is_empty() {
+              continue;
+          }
+          if seen_base.insert(dedup_key) {
               let tier = addr_priority_tier(&ma) as usize;
               tiered[tier].push(ma);
           }
@@ -16730,13 +16874,41 @@ Implement the =handoff= type
       for bucket in &mut tiered {
           bucket.sort_by_key(|a| !is_quic_multiaddr(a));
       }
-      tiered.into_iter().flatten().take(cap).collect()
+      let [t0, t1, t2, t3, t4, t5] = tiered;
+      let directs: Vec<Multiaddr> = t0.into_iter().chain(t1).chain(t2).collect();
+      let circuits: Vec<Multiaddr> = t3.into_iter().chain(t4).chain(t5).collect();
+      if circuits.is_empty() {
+          return directs.into_iter().take(cap).collect();
+      }
+      if directs.is_empty() {
+          return circuits.into_iter().take(cap).collect();
+      }
+      let reserved_circuits = circuits.len().min(if cap >= 6 {
+          2
+      } else if cap >= 2 {
+          1
+      } else {
+          0
+      });
+      let direct_budget = cap.saturating_sub(reserved_circuits);
+      let mut out: Vec<Multiaddr> = directs.iter().take(direct_budget).cloned().collect();
+      let circuit_take = (cap - out.len()).min(circuits.len());
+      out.extend(circuits.into_iter().take(circuit_take));
+      if out.len() < cap && directs.len() > direct_budget {
+          let rem = cap - out.len();
+          out.extend(directs.into_iter().skip(direct_budget).take(rem));
+      }
+      out
   }
 
   /// Build an ordered dial candidate list for `peer_id`:
-  /// 0: Direct Global IPv6, 1: Direct Same-Subnet LAN IPv4 (or loopback),
+  /// 0: Direct Global IPv6 (excluding outbound-only tunnel pools), 1: Direct Same-Subnet LAN IPv4 (or loopback),
   /// 2: Direct Public IPv4, 3: Global IPv6 `/p2p-circuit`, 4: Public IPv4 `/p2p-circuit`,
-  /// 5: Other direct/circuit (off-subnet private/CGNAT IPv4, ULA, private circuit).
+  /// 5: Other direct/circuit (off-subnet private/CGNAT/tunnel IPv4/IPv6, ULA, private circuit).
+  ///
+  /// Interleaves the top `/p2p-circuit` candidate at slot 3 alongside the top 2 direct candidates
+  /// (`concurrency_factor = 3`) so reachable direct QUIC/TCP wins in 1-2 RTTs while blackholed
+  /// direct ports fall back to relay immediately without waiting 10-20s for direct dial timeouts.
   fn build_dial_addrs_for_peer(
       peer_id: PeerId,
       peer_addrs: &[Multiaddr],
@@ -16790,18 +16962,53 @@ Implement the =handoff= type
               }
           } else if is_global_ipv6_multiaddr(&norm) || has_dns6 {
               3
-          } else if is_public_ipv4_multiaddr(&norm) || has_dns4 {
-              4
           } else {
-              5
+              4
           };
           buckets[bucket].push(norm);
       }
 
-      for bucket in &mut buckets {
-          bucket.sort_by_key(|a| !is_quic_multiaddr(a));
+      for (idx, bucket) in buckets.iter_mut().enumerate() {
+          if idx == 4 {
+              bucket.sort_by_key(|a| {
+                  let has_d4 = a.iter().any(|p| matches!(p, Protocol::Dns(_) | Protocol::Dns4(_)));
+                  let tier = if is_public_ipv4_multiaddr(a) || has_d4 {
+                      0u8
+                  } else if is_loopback_multiaddr(a)
+                      || matches!(
+                          multiaddr_ip(a),
+                          Some(IpAddr::V4(ip)) if local_lan_v4.iter().any(|&loc| is_same_ipv4_subnet(ip, loc))
+                      )
+                  {
+                      1u8
+                  } else {
+                      2u8
+                  };
+                  (tier, !is_quic_multiaddr(a))
+              });
+          } else {
+              bucket.sort_by_key(|a| !is_quic_multiaddr(a));
+          }
       }
-      buckets.into_iter().flatten().collect()
+      let [b0, b1, b2, b3, b4, b5] = buckets;
+      let good_direct: Vec<Multiaddr> = b0.into_iter().chain(b1).chain(b2).collect();
+      let good_circuit: Vec<Multiaddr> = b3.into_iter().chain(b4).collect();
+
+      let mut out = Vec::with_capacity(good_direct.len() + good_circuit.len() + b5.len());
+      let mut direct_it = good_direct.into_iter();
+      let mut circuit_it = good_circuit.into_iter();
+      for _ in 0..2 {
+          if let Some(d) = direct_it.next() {
+              out.push(d);
+          }
+      }
+      if let Some(c) = circuit_it.next() {
+          out.push(c);
+      }
+      out.extend(direct_it);
+      out.extend(circuit_it);
+      out.extend(b5);
+      out
   }
 
   fn dial_peer_ipv6_first(
@@ -16821,7 +17028,7 @@ Implement the =handoff= type
       let opts = DialOpts::peer_id(peer_id)
           .condition(cond)
           .addresses(addrs)
-          .override_dial_concurrency_factor(NonZeroU8::new(2).unwrap())
+          .override_dial_concurrency_factor(NonZeroU8::new(3).unwrap())
           .build();
       swarm.dial(opts)
   }
@@ -16925,7 +17132,7 @@ Implement the =handoff= type
       }
       if dial_cooldowns
           .get(&provider)
-          .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10))
+          .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(10))
       {
           return;
       }
@@ -17038,10 +17245,10 @@ Implement the =handoff= type
       bytes: u64,
   ) {
       let now = tokio::time::Instant::now();
-      map.retain(|_, (_, _, _, ts)| now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
+      map.retain(|_, (_, _, _, ts)| now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
       let key = format!("{direction}:{target_id}");
       if let Some((dir, prev_chunks, prev_bytes, ts)) = map.get_mut(&key) {
-          if dir == direction && now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW {
+          if dir == direction && now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW {
               ,*prev_chunks = prev_chunks.saturating_add(chunks);
               ,*prev_bytes = prev_bytes.saturating_add(bytes);
               ,*ts = now;
@@ -17264,7 +17471,10 @@ Implement the =handoff= type
       replace_addrs: bool,
       allow_loopback: bool,
   ) -> bool {
-      let filtered = prioritize_and_cap_addrs(addrs, allow_loopback, MAX_BOOK_ADDRS_PER_PEER);
+      let cleaned_input = addrs
+          .into_iter()
+          .filter_map(|ma| normalize_peer_book_addr(ma, peer_id));
+      let filtered = prioritize_and_cap_addrs(cleaned_input, allow_loopback, MAX_BOOK_ADDRS_PER_PEER);
       if !book.contains_key(&peer_id) && filtered.is_empty() && is_relay != Some(true) {
           return false;
       }
@@ -17888,7 +18098,7 @@ Implement the =handoff= type
   impl TrackedBlob {
       fn add_recent_bytes(&mut self, bytes: usize, now: tokio::time::Instant) {
           if let Some(prev) = self.recent_bytes_updated_at {
-              let dt = now.duration_since(prev).as_secs_f64();
+              let dt = now.saturating_duration_since(prev).as_secs_f64();
               if dt > 0.0 {
                   self.recent_bytes *=
                       (-dt * (std::f64::consts::LN_2 / STREAM_RECENT_BYTES_HALF_LIFE_SECS)).exp();
@@ -17912,12 +18122,13 @@ Implement the =handoff= type
       if tb.wanted_chunks.is_empty() {
           return;
       }
-      let missing_set: HashSet<u64> = store_actor
-          .lock()
-          .ok()
-          .and_then(|g| g.missing_blob_chunks(&merkle_root).ok())
-          .map(|v| v.into_iter().collect())
-          .unwrap_or_default();
+      let missing_set: HashSet<u64> = {
+          let g = db::lock_shared_store(store_actor);
+          g.missing_blob_chunks(&merkle_root)
+              .ok()
+              .map(|v| v.into_iter().collect())
+              .unwrap_or_default()
+      };
       tb.wanted_chunks.retain(|idx| missing_set.contains(idx));
       if tb.wanted_chunks.is_empty() {
           tb.version = tb.version.wrapping_add(1);
@@ -18108,7 +18319,7 @@ Implement the =handoff= type
   impl TrackedStream {
       fn decayed_recent_bytes(&mut self, now: tokio::time::Instant) -> f64 {
           if let Some(prev) = self.recent_bytes_updated_at {
-              let dt = now.duration_since(prev).as_secs_f64();
+              let dt = now.saturating_duration_since(prev).as_secs_f64();
               if dt > 0.0 {
                   self.recent_bytes *=
                       (-dt * (std::f64::consts::LN_2 / STREAM_RECENT_BYTES_HALF_LIFE_SECS)).exp();
@@ -18164,7 +18375,7 @@ Implement the =handoff= type
       fn retain_active_subscribers(&mut self, now: tokio::time::Instant) {
           self.subscribers.retain(|_, sub| {
               sub.disconnected_at
-                  .is_none_or(|disc_ts| now.duration_since(disc_ts) <= OFFLINE_SUBSCRIBER_TTL)
+                  .is_none_or(|disc_ts| now.saturating_duration_since(disc_ts) <= OFFLINE_SUBSCRIBER_TTL)
           });
       }
   }
@@ -18217,10 +18428,10 @@ Implement the =handoff= type
           && (!unsynced.is_empty() || any_inflight)
           && st
               .watch_started_at
-              .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+              .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
       if waiting_direct {
           let rem = Duration::from_millis(500)
-              .saturating_sub(now.duration_since(st.watch_started_at.unwrap()));
+              .saturating_sub(now.saturating_duration_since(st.watch_started_at.unwrap()));
           ,*next_dht_wait = Some(next_dht_wait.map_or(rem, |cur| cur.min(rem)));
       } else if !skip_dht {
           match st.last_dht_query {
@@ -18233,7 +18444,7 @@ Implement the =handoff= type
               }
               Some(last_t) => {
                   let interval = dht_backoff_delay(st.dht_backoff_step);
-                  let elapsed = now.duration_since(last_t);
+                  let elapsed = now.saturating_duration_since(last_t);
                   if elapsed >= interval {
                       st.last_dht_query = Some(now);
                       st.dht_backoff_step =
@@ -18486,7 +18697,7 @@ Implement the =handoff= type
           return;
       }
       if let Some((first_ts, _, first_at)) = st.first_head_arrival {
-          if now.duration_since(first_at) >= HEDGE_MIN_DELAY {
+          if now.saturating_duration_since(first_at) >= HEDGE_MIN_DELAY {
               for u in st.subscribed_upstreams.values_mut() {
                   if u.subscribed_at <= first_at && u.last_pushed_tree_size < first_ts {
                       u.ema_lag_ms = if u.samples == 0 {
@@ -18509,7 +18720,7 @@ Implement the =handoff= type
       let newest_age = st
           .subscribed_upstreams
           .values()
-          .map(|u| now.duration_since(u.subscribed_at))
+          .map(|u| now.saturating_duration_since(u.subscribed_at))
           .min()
           .unwrap_or(Duration::ZERO);
       if !any_measured
@@ -18712,11 +18923,10 @@ Implement the =handoff= type
                       .filter(|wp| wp.peer_id != target_pid.to_string())
                       .cloned()
                       .collect();
-                  let preimages = store_actor
-                      .lock()
-                      .ok()
-                      .map(|g| db::collect_head_preimages(&g, &head.signature))
-                      .unwrap_or_default();
+                  let preimages = {
+                      let g = db::lock_shared_store(store_actor);
+                      db::collect_head_preimages(&g, &head.signature)
+                  };
                   swarm.behaviour_mut().stream_rr.send_request(
                       &target_pid,
                       StreamWireRequest::PushHead {
@@ -18736,7 +18946,7 @@ Implement the =handoff= type
                       .insert(stream_id.to_string(), head.clone());
                   let cooled = push_dial_cooldowns
                       .get(&target_pid)
-                      .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                      .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(2));
                   if cooled {
                       push_dial_cooldowns.insert(target_pid, now);
                       dial_peer_with_relays(
@@ -18764,10 +18974,9 @@ Implement the =handoff= type
           }
           if swarm.is_connected(&sub_pid) {
               let cproof = if prev_known_ts > 0 && head.tree_size > prev_known_ts {
-                  store_actor.lock().ok().and_then(|g| {
-                      g.consistency_proof(stream_id, prev_known_ts, head.tree_size)
-                          .ok()
-                  })
+                  let g = db::lock_shared_store(store_actor);
+                  g.consistency_proof(stream_id, prev_known_ts, head.tree_size)
+                      .ok()
               } else {
                   None
               };
@@ -18781,11 +18990,10 @@ Implement the =handoff= type
                   .cloned()
                   .collect();
               let from_ts = if cproof.is_some() { prev_known_ts } else { 0 };
-              let preimages = store_actor
-                  .lock()
-                  .ok()
-                  .map(|g| db::collect_head_preimages(&g, &head.signature))
-                  .unwrap_or_default();
+              let preimages = {
+                  let g = db::lock_shared_store(store_actor);
+                  db::collect_head_preimages(&g, &head.signature)
+              };
               swarm.behaviour_mut().stream_rr.send_request(
                   &sub_pid,
                   StreamWireRequest::PushHead {
@@ -18805,7 +19013,7 @@ Implement the =handoff= type
                   .insert(stream_id.to_string(), head.clone());
               let cooled = push_dial_cooldowns
                   .get(&sub_pid)
-                  .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(2));
+                  .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(2));
               if cooled {
                   push_dial_cooldowns.insert(sub_pid, now);
                   dial_peer_with_relays(
@@ -18835,7 +19043,7 @@ Implement the =handoff= type
       let Some(q) = peer_head_queues.get_mut(&peer_id) else {
           return;
       };
-      if !q.identify_done && now.duration_since(q.connected_at) < Duration::from_millis(120) {
+      if !q.identify_done && now.saturating_duration_since(q.connected_at) < Duration::from_millis(120) {
           return;
       }
       let mut inflight_for_peer = inflight_head_batches
@@ -18884,7 +19092,7 @@ Implement the =handoff= type
           if let Some(q) = peer_head_queues.get(&pid) {
               if !q.pending_order.is_empty() && !q.identify_done {
                   let rem = Duration::from_millis(120)
-                      .saturating_sub(now.duration_since(q.connected_at));
+                      .saturating_sub(now.saturating_duration_since(q.connected_at));
                   next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
               }
           }
@@ -19026,21 +19234,20 @@ Implement the =handoff= type
       let pending_dials = dial_cooldowns
           .iter()
           .filter(|(pid, ts)| {
-              now.duration_since(**ts) < Duration::from_secs(5) && !connected.contains(pid)
+              now.saturating_duration_since(**ts) < Duration::from_secs(5) && !connected.contains(pid)
           })
           .count();
       let mut cur_socket_count = connected.len().saturating_add(pending_dials);
 
       for (stream_id, _) in candidate_streams {
-          let (local_tree_size, missing) = if let Ok(guard) = store_actor.lock() {
+          let (local_tree_size, missing) = {
+              let guard = db::lock_shared_store(store_actor);
               let ts = guard
                   .stream_info(&stream_id)
                   .map(|i| i.tree_size)
                   .unwrap_or(0);
               let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
               (ts, miss)
-          } else {
-              (0, Vec::new())
           };
           let Some(st) = tracked.get_mut(&stream_id) else {
               continue;
@@ -19073,7 +19280,7 @@ Implement the =handoff= type
                       .map(|&ms| Duration::from_millis((ms as u64).saturating_mul(3)))
                       .unwrap_or(HEDGE_MIN_DELAY)
                       .max(HEDGE_MIN_DELAY);
-                  let elapsed = now.duration_since(req.sent_at);
+                  let elapsed = now.saturating_duration_since(req.sent_at);
                   if elapsed >= hedge_delay {
                       let alt = connected
                           .iter()
@@ -19249,7 +19456,7 @@ Implement the =handoff= type
                           && !evicted_peers.get(&pid).is_some_and(|until| now < *until)
                           && dial_cooldowns
                               .get(&pid)
-                              .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                              .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10))
                   })
                   .filter_map(|pid| {
                       let sc = peer_book
@@ -19296,7 +19503,7 @@ Implement the =handoff= type
                       .get(&stream_id)
                       .is_some_and(|s| {
                           s.last_straggler_swap
-                              .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15))
+                              .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
                       });
               if can_swap_straggler {
                   let (best_cand, best_cand_sc) = swarm_cands[0];
@@ -19306,7 +19513,7 @@ Implement the =handoff= type
                       .filter(|&pid| {
                           connected_since
                               .get(&pid)
-                              .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(15))
+                              .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(15))
                               && !peer_has_any_subscription_or_role(
                                   pid,
                                   tracked,
@@ -19495,10 +19702,7 @@ Implement the =handoff= type
           timeout_ms: u64,
       ) -> Result<(), Error> {
           let missing = {
-              let store = self
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&self.store);
               store
                   .register_blob_manifest(blob_ref)
                   .map_err(db::store_err)?;
@@ -19522,10 +19726,7 @@ Implement the =handoff= type
           let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
           loop {
               let still_missing = {
-                  let store = self
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let store = db::lock_shared_store(&self.store);
                   store
                       .missing_blob_chunks_in_range(&blob_ref.merkle_root, start_chunk, end_chunk)
                       .map_err(db::store_err)?
@@ -19888,9 +20089,7 @@ Implement the =handoff= type
       };
       let store = db::open_shared_store(&db_path)?;
       if !cfg.schemas.is_empty() {
-          let mut guard = store
-              .lock()
-              .map_err(|_| p2p_err("graph store lock poisoned"))?;
+          let mut guard = db::lock_shared_store(&store);
           guard
               .load_schemas(&cfg.schemas)
               .map_err(|e| p2p_err(format!("failed to load schemas: {e}")))?;
@@ -20119,7 +20318,8 @@ Implement the =handoff= type
 
       tokio::spawn(async move {
           let mut tracked: HashMap<String, TrackedStream> = HashMap::new();
-          if let Ok(guard) = store_actor.lock() {
+          {
+              let guard = db::lock_shared_store(&store_actor);
               if let Ok(followed) = guard.list_followed_streams() {
                   for (sid, share) in followed {
                       let ts = guard.stream_info(&sid).map(|i| i.tree_size).unwrap_or(0);
@@ -20295,7 +20495,7 @@ Implement the =handoff= type
                       // Reconcile volunteer relay, AutoNAT, and Kademlia Server/Client mode on policy changes
                       let (net_snap, pow_snap) = current_platform_snapshots();
                       let low_power_idle = is_low_power_idle(ephemeral, &pow_snap, app_foreground);
-                      if last_policy_eval.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
+                      if last_policy_eval.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30)) {
                           last_policy_eval = Some(now);
                           let want_kad_server = relay_server_mode == RelayServerMode::Always
                               || (!ephemeral
@@ -20367,7 +20567,7 @@ Implement the =handoff= type
                       if !ephemeral
                           && peer_book_dirty
                           && !peer_book.is_empty()
-                          && last_book_save.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(300))
+                          && last_book_save.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
                       {
                           last_book_save = Some(now);
                           peer_book_dirty = false;
@@ -20389,7 +20589,7 @@ Implement the =handoff= type
                                   || !pending_relay_addrs.is_empty()
                                   || !peer_book.is_empty())
                               && last_low_power_relay_dial.is_none_or(|t| {
-                                  now.duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
+                                  now.saturating_duration_since(t) >= Duration::from_secs(low_power_relay_backoff_secs)
                               })
                           {
                               last_low_power_relay_dial = Some(now);
@@ -20413,7 +20613,7 @@ Implement the =handoff= type
                                       None => true,
                                       Some((fails, last_try)) => {
                                           let backoff_secs = 15u64 << fails.min(5);
-                                          now.duration_since(last_try) >= Duration::from_secs(backoff_secs)
+                                          now.saturating_duration_since(last_try) >= Duration::from_secs(backoff_secs)
                                       }
                                   };
                                   if should_dial {
@@ -20440,7 +20640,7 @@ Implement the =handoff= type
                                           }
                                           let backoff_secs = 10u64 << entry.fail_count.min(5);
                                           if entry.last_dial_attempt.is_some_and(|t| {
-                                              now.duration_since(t) < Duration::from_secs(backoff_secs)
+                                              now.saturating_duration_since(t) < Duration::from_secs(backoff_secs)
                                           }) {
                                               return None;
                                           }
@@ -20482,7 +20682,7 @@ Implement the =handoff= type
                           // Periodic volunteer relay DHT announcement refresh (every 10m)
                           if relay_active
                               && last_relay_announce
-                                  .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(600))
+                                  .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(600))
                           {
                               let _ = swarm.behaviour_mut().kad.start_providing(relay_key.clone());
                               last_relay_announce = Some(now);
@@ -20495,7 +20695,7 @@ Implement the =handoff= type
                               } else {
                                   Duration::from_secs(900)
                               };
-                              if last_kad_walk.is_none_or(|t| now.duration_since(t) >= walk_interval)
+                              if last_kad_walk.is_none_or(|t| now.saturating_duration_since(t) >= walk_interval)
                               {
                                   last_kad_walk = Some(now);
                                   swarm.behaviour_mut().kad.get_closest_peers(PeerId::random());
@@ -20508,7 +20708,7 @@ Implement the =handoff= type
                           if !low_power_idle
                               && relay_hubs.len() < target_relays
                               && last_relay_discovery.is_none_or(|t| {
-                                  now.duration_since(t) >= Duration::from_secs(relay_discovery_backoff_secs)
+                                  now.saturating_duration_since(t) >= Duration::from_secs(relay_discovery_backoff_secs)
                               })
                           {
                               last_relay_discovery = Some(now);
@@ -20525,7 +20725,7 @@ Implement the =handoff= type
                           for (sid, st) in tracked.iter_mut() {
                               st.retain_active_subscribers(now);
                               st.rejected_subscribe_peers
-                                  .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+                                  .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
                               prune_excess_upstreams(
                                   &mut swarm,
                                   sid,
@@ -20537,7 +20737,7 @@ Implement the =handoff= type
                               );
                           }
                           recent_transfers
-                              .retain(|_, (_, _, _, ts)| now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
+                              .retain(|_, (_, _, _, ts)| now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW);
                           let (_, base_max_peers) =
                               compute_peer_budgets(&net_snap, &pow_snap, relay_active, app_foreground);
                           let eff_max_peers = max_peers_override.unwrap_or(base_max_peers);
@@ -20591,7 +20791,7 @@ Implement the =handoff= type
                               if has_role || has_work {
                                   protected.insert(pid);
                               } else {
-                                  let idle = now.duration_since(
+                                  let idle = now.saturating_duration_since(
                                       last_activity.get(&pid).copied().unwrap_or(now),
                                   );
                                   if idle >= unused_grace {
@@ -20685,10 +20885,9 @@ Implement the =handoff= type
                               }
 
                               let local_tree_size = if st.has_local_head {
-                                  store_actor
-                                      .lock()
-                                      .ok()
-                                      .and_then(|g| g.stream_info(stream_id).ok().map(|i| i.tree_size))
+                                  db::lock_shared_store(&store_actor)
+                                      .stream_info(stream_id)
+                                      .map(|i| i.tree_size)
                                       .unwrap_or(0)
                               } else {
                                   0
@@ -20717,7 +20916,7 @@ Implement the =handoff= type
                                   && !low_power_idle
                                   && st
                                       .last_upstream_topup
-                                      .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15))
+                                      .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
                               {
                                   st.last_upstream_topup = Some(now);
                                   let needed = TARGET_PUSH_UPSTREAMS
@@ -20754,7 +20953,7 @@ Implement the =handoff= type
                                           }
                                           Some(last_t) => {
                                               let interval = dht_backoff_delay(st.dht_backoff_step);
-                                              let elapsed = now.duration_since(last_t);
+                                              let elapsed = now.saturating_duration_since(last_t);
                                               if elapsed >= interval {
                                                   st.last_dht_query = Some(now);
                                                   st.dht_backoff_step = (st.dht_backoff_step + 1)
@@ -20788,7 +20987,7 @@ Implement the =handoff= type
                                   && !st.known_swarm_peers.is_empty()
                                   && st
                                       .last_explorer_probe
-                                      .is_none_or(|t| now.duration_since(t) >= EXPLORER_CHURN_INTERVAL)
+                                      .is_none_or(|t| now.saturating_duration_since(t) >= EXPLORER_CHURN_INTERVAL)
                               {
                                   st.last_explorer_probe = Some(now);
                                   let cands: Vec<PeerId> = st
@@ -20868,7 +21067,7 @@ Implement the =handoff= type
                                   if net_snap.online
                                       && !low_power_idle
                                       && dial_cooldowns.get(&hub_pid).is_none_or(|t| {
-                                          now.duration_since(*t) >= Duration::from_secs(30)
+                                          now.saturating_duration_since(*t) >= Duration::from_secs(30)
                                       })
                                   {
                                       let known = peer_book
@@ -20897,7 +21096,7 @@ Implement the =handoff= type
                                       if let Some(fast_delay) = relay_fast_poll_delay(fast_num) {
                                           let elapsed = last_relay_poll
                                               .get(&hub_pid)
-                                              .map(|t| now.duration_since(*t));
+                                              .map(|t| now.saturating_duration_since(*t));
                                           if elapsed.is_none_or(|e| e >= fast_delay) {
                                               last_relay_poll.insert(hub_pid, now);
                                               let next_num = fast_num.saturating_add(1);
@@ -21002,7 +21201,7 @@ Implement the =handoff= type
                           let mut trigger_dht = false;
                           if let Some(tb) = tracked_blobs.get_mut(&root) {
                               if swarm.connected_peers().next().is_some()
-                                  && tb.last_dht_query.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+                                  && tb.last_dht_query.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
                               {
                                   tb.last_dht_query = Some(now);
                                   trigger_dht = true;
@@ -21139,7 +21338,7 @@ Implement the =handoff= type
                                   + shared_blobs.values().filter(|&&started| started).count();
                               let lan_peer_count = mdns_peers.len();
                               recent_transfers.retain(|_, (_, _, _, ts)| {
-                                  now.duration_since(*ts) <= RECENT_TRANSFER_WINDOW
+                                  now.saturating_duration_since(*ts) <= RECENT_TRANSFER_WINDOW
                               });
                               let mut recent_list: Vec<RecentTransferSample> = recent_transfers
                                   .iter()
@@ -21153,7 +21352,7 @@ Implement the =handoff= type
                                           direction: direction.clone(),
                                           chunks: *chunks,
                                           bytes: *bytes,
-                                          age_ms: now.duration_since(*ts).as_millis() as u64,
+                                          age_ms: now.saturating_duration_since(*ts).as_millis() as u64,
                                       }
                                   })
                                   .collect();
@@ -21486,17 +21685,14 @@ Implement the =handoff= type
                           }
                           PeerCommand::ShareStream { stream_id, provide_dht, reply } => {
                               let now = tokio::time::Instant::now();
-                              let (local_tree_size, has_missing, local_head, is_writer) = store_actor
-                                  .lock()
-                                  .ok()
-                                  .map(|g| {
-                                      let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
-                                      let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
-                                      let lh = g.latest_head(&stream_id).ok().flatten();
-                                      let iw = store_has_write_key(&g, &stream_id);
-                                      (ts, miss, lh, iw)
-                                  })
-                                  .unwrap_or((0, false, None, false));
+                              let (local_tree_size, has_missing, local_head, is_writer) = {
+                                  let g = db::lock_shared_store(&store_actor);
+                                  let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                  let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                  let lh = g.latest_head(&stream_id).ok().flatten();
+                                  let iw = store_has_write_key(&g, &stream_id);
+                                  (ts, miss, lh, iw)
+                              };
                               let has_peers = swarm.connected_peers().next().is_some();
                               let (net_s, pow_s) = current_platform_snapshots();
                               let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
@@ -21562,16 +21758,13 @@ Implement the =handoff= type
                               let _ = reply.send(Ok(()));
                           }
                           PeerCommand::WatchStream { stream_id, share, reply } => {
-                              let (local_tree_size, has_missing, is_writer) = store_actor
-                                  .lock()
-                                  .ok()
-                                  .map(|g| {
-                                      let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
-                                      let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
-                                      let iw = store_has_write_key(&g, &stream_id);
-                                      (ts, miss, iw)
-                                  })
-                                  .unwrap_or((0, false, false));
+                              let (local_tree_size, has_missing, is_writer) = {
+                                  let g = db::lock_shared_store(&store_actor);
+                                  let ts = g.stream_info(&stream_id).map(|i| i.tree_size).unwrap_or(0);
+                                  let miss = !g.missing_chunk_indices(&stream_id).unwrap_or_default().is_empty();
+                                  let iw = store_has_write_key(&g, &stream_id);
+                                  (ts, miss, iw)
+                              };
                               let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                               let dht_key = RecordKey::new(&derive_dht_key(&stream_id));
                               let was_watching = tracked.get(&stream_id).is_some_and(|st| st.want_sync);
@@ -21688,9 +21881,9 @@ Implement the =handoff= type
                           PeerCommand::NotifyLocalHead { stream_id, head } => {
                               let now = tokio::time::Instant::now();
                               let has_peers = swarm.connected_peers().next().is_some();
-                              let (is_writer, is_root_stream, root_related_peers) =
-                                  if let Ok(g) = store_actor.lock() {
-                                      let mut is_root = false;
+                              let (is_writer, is_root_stream, root_related_peers) = {
+                                  let g = db::lock_shared_store(&store_actor);
+                                  let mut is_root = false;
                                       let mut related = Vec::new();
                                       if let Ok(info) = g.stream_info(&stream_id) {
                                           if info.kind == "root" {
@@ -21733,9 +21926,7 @@ Implement the =handoff= type
                                           }
                                       }
                                       (store_has_write_key(&g, &stream_id) || is_root, is_root, related)
-                                  } else {
-                                      (false, false, Vec::new())
-                                  };
+                              };
                               let (net_s, pow_s) = current_platform_snapshots();
                               let base_f_cap = fanout_cap_override.unwrap_or_else(|| {
                                   compute_downstream_fanout_cap(
@@ -21809,10 +22000,10 @@ Implement the =handoff= type
                           PeerCommand::PushHeadToPeer { target_peer, stream_id } => {
                               if target_peer != local_peer_id {
                                   let now = tokio::time::Instant::now();
-                                  let local_head = store_actor
-                                      .lock()
+                                  let local_head = db::lock_shared_store(&store_actor)
+                                      .latest_head(&stream_id)
                                       .ok()
-                                      .and_then(|g| g.latest_head(&stream_id).ok().flatten());
+                                      .flatten();
                                   if let Some(head) = local_head {
                                       let st = tracked.entry(stream_id.clone()).or_default();
                                       st.has_local_head = true;
@@ -21835,19 +22026,17 @@ Implement the =handoff= type
                                       );
                                       if is_conn {
                                           let cproof = if prev_kts > 0 && head.tree_size > prev_kts {
-                                              store_actor.lock().ok().and_then(|g| {
-                                                  g.consistency_proof(&stream_id, prev_kts, head.tree_size)
-                                                      .ok()
-                                              })
+                                              db::lock_shared_store(&store_actor)
+                                                  .consistency_proof(&stream_id, prev_kts, head.tree_size)
+                                                  .ok()
                                           } else {
                                               None
                                           };
                                           let from_ts = if cproof.is_some() { prev_kts } else { 0 };
-                                          let preimages = store_actor
-                                              .lock()
-                                              .ok()
-                                              .map(|g| db::collect_head_preimages(&g, &head.signature))
-                                              .unwrap_or_default();
+                                          let preimages = {
+                                              let g = db::lock_shared_store(&store_actor);
+                                              db::collect_head_preimages(&g, &head.signature)
+                                          };
                                           swarm.behaviour_mut().stream_rr.send_request(
                                               &target_peer,
                                               StreamWireRequest::PushHead {
@@ -21890,10 +22079,9 @@ Implement the =handoff= type
                                   let qid = swarm.behaviour_mut().kad.get_providers(dht_key);
                                   dht_query_streams.insert(qid, stream_id.clone());
                               }
-                              let local_tree_size = store_actor
-                                  .lock()
-                                  .ok()
-                                  .and_then(|g| g.stream_info(&stream_id).ok().map(|i| i.tree_size))
+                              let local_tree_size = db::lock_shared_store(&store_actor)
+                                  .stream_info(&stream_id)
+                                  .map(|i| i.tree_size)
                                   .unwrap_or(0);
                               let want_sub = st.subscribed_upstreams.len() < TARGET_PUSH_UPSTREAMS;
                               let share_flag = st.shared;
@@ -21946,7 +22134,7 @@ Implement the =handoff= type
                               tb.waiters.retain(|w| !w.is_closed());
                               let trigger_dht = connected_nonempty
                                   && tb.last_dht_query.is_none_or(|t| {
-                                      tokio::time::Instant::now().duration_since(t) >= Duration::from_secs(2)
+                                      tokio::time::Instant::now().saturating_duration_since(t) >= Duration::from_secs(2)
                                   });
                               if trigger_dht {
                                   tb.last_dht_query = Some(tokio::time::Instant::now());
@@ -22214,9 +22402,9 @@ Implement the =handoff= type
                                           .map(|s| s.known_tree_size)
                                           .unwrap_or(0);
                                       let cproof = if prev_kts > 0 && head.tree_size > prev_kts {
-                                          store_actor.lock().ok().and_then(|g| {
-                                              g.consistency_proof(&sid, prev_kts, head.tree_size).ok()
-                                          })
+                                          db::lock_shared_store(&store_actor)
+                                              .consistency_proof(&sid, prev_kts, head.tree_size)
+                                              .ok()
                                       } else {
                                           None
                                       };
@@ -22244,11 +22432,8 @@ Implement the =handoff= type
                                           .is_some_and(|st| st.is_local_writer || (st.shared && !st.want_sync));
                                       let from_ts = if cproof.is_some() { prev_kts } else { 0 };
                                       let preimages = if prev_kts == 0 {
-                                          store_actor
-                                              .lock()
-                                              .ok()
-                                              .map(|g| db::collect_head_preimages(&g, &head.signature))
-                                              .unwrap_or_default()
+                                          let g = db::lock_shared_store(&store_actor);
+                                          db::collect_head_preimages(&g, &head.signature)
                                       } else {
                                           Vec::new()
                                       };
@@ -22361,7 +22546,7 @@ Implement the =handoff= type
                               let do_full_sync = full_sync_cooldown.is_zero()
                                   || last_peer_full_sync
                                       .get(&peer_id)
-                                      .is_none_or(|t| now.duration_since(*t) >= full_sync_cooldown);
+                                      .is_none_or(|t| now.saturating_duration_since(*t) >= full_sync_cooldown);
                               if do_full_sync {
                                   last_peer_full_sync.insert(peer_id, now);
                               }
@@ -22403,10 +22588,9 @@ Implement the =handoff= type
                                           st.watch_started_at = Some(now);
                                       }
                                       let kts = if st.has_local_head {
-                                          store_actor
-                                              .lock()
-                                              .ok()
-                                              .and_then(|g| g.stream_info(sid).ok().map(|i| i.tree_size))
+                                          db::lock_shared_store(&store_actor)
+                                              .stream_info(sid)
+                                              .map(|i| i.tree_size)
                                               .unwrap_or(0)
                                       } else {
                                           0
@@ -22769,7 +22953,7 @@ Implement the =handoff= type
                                           .get(&peer_id)
                                           .is_some_and(|until| now < *until)
                                       || dial_cooldowns.get(&peer_id).is_some_and(|t| {
-                                          now.duration_since(*t) < Duration::from_secs(30)
+                                          now.saturating_duration_since(*t) < Duration::from_secs(30)
                                       });
                                   if !skip_mdns_dial {
                                       dial_cooldowns.insert(peer_id, now);
@@ -22826,7 +23010,7 @@ Implement the =handoff= type
                                                   && !swarm.is_connected(&provider)
                                                   && dial_cooldowns
                                                       .get(&provider)
-                                                      .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(10))
+                                                      .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10))
                                               {
                                                   dial_cooldowns.insert(provider, now);
                                                   let _ = swarm.dial(provider);
@@ -22847,10 +23031,9 @@ Implement the =handoff= type
                                                       st.record_swarm_peer(local_peer_id, p);
                                                   }
                                                   let kts = if st.has_local_head {
-                                                      store_actor
-                                                          .lock()
-                                                          .ok()
-                                                          .and_then(|g| g.stream_info(&sid).ok().map(|i| i.tree_size))
+                                                      db::lock_shared_store(&store_actor)
+                                                          .stream_info(&sid)
+                                                          .map(|i| i.tree_size)
                                                           .unwrap_or(0)
                                                   } else {
                                                       0
@@ -23233,7 +23416,8 @@ Implement the =handoff= type
 
       match request {
           StreamWireRequest::GetHeads { entries } => {
-              let resp = if let Ok(guard) = store_actor.lock() {
+              let resp = {
+                  let guard = db::lock_shared_store(store_actor);
                   let mut out_entries = Vec::with_capacity(entries.len().min(HEAD_BATCH_SIZE * 2));
                   for req_entry in entries.into_iter().take(HEAD_BATCH_SIZE * 2) {
                       let head_opt = guard.latest_head(&req_entry.stream_id).ok().flatten();
@@ -23394,8 +23578,6 @@ Implement the =handoff= type
                   StreamWireResponse::Heads {
                       entries: out_entries,
                   }
-              } else {
-                  StreamWireResponse::Error("store lock poisoned".into())
               };
               let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
           }
@@ -23413,10 +23595,10 @@ Implement the =handoff= type
                   let is_writer = tracked
                       .get(&stream_id)
                       .is_some_and(|st| st.is_local_writer)
-                      || store_actor
-                          .lock()
-                          .ok()
-                          .is_some_and(|g| store_has_write_key(&g, &stream_id));
+                      || {
+                          let g = db::lock_shared_store(store_actor);
+                          store_has_write_key(&g, &stream_id)
+                      };
                   let eff_f_cap = if is_writer {
                       fanout_cap_override.unwrap_or_else(|| base_f_cap.max(4))
                   } else {
@@ -23453,7 +23635,8 @@ Implement the =handoff= type
                   }
               }
 
-              let resp = if let Ok(guard) = store_actor.lock() {
+              let resp = {
+                  let guard = db::lock_shared_store(store_actor);
                   let is_root = guard
                       .stream_info(&stream_id)
                       .map(|i| i.kind == "root")
@@ -23510,8 +23693,6 @@ Implement the =handoff= type
                       historical_heads,
                       preimages: preimage_map.into_iter().collect(),
                   }
-              } else {
-                  StreamWireResponse::Error("store lock poisoned".into())
               };
               let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
           }
@@ -23519,7 +23700,8 @@ Implement the =handoff= type
               merkle_root,
               chunk_indices,
           } => {
-              let resp = if let Ok(guard) = store_actor.lock() {
+              let resp = {
+                  let guard = db::lock_shared_store(store_actor);
                   let mut chunks = Vec::new();
                   let mut accumulated_wire_bytes: usize = 0;
                   for idx in chunk_indices.into_iter().take(16) {
@@ -23549,8 +23731,6 @@ Implement the =handoff= type
                       merkle_root,
                       chunks,
                   }
-              } else {
-                  StreamWireResponse::Error("store lock poisoned".into())
               };
               let _ = swarm.behaviour_mut().stream_rr.send_response(channel, resp);
           }
@@ -23578,7 +23758,8 @@ Implement the =handoff= type
 
               let mut bad_head_auth = false;
               let mut missing_preimage_fetch = false;
-              let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+              let (prev_ts, new_ts, missing) = {
+                  let mut guard = db::lock_shared_store(store_actor);
                   if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
                       bad_head_auth = true;
                   }
@@ -23628,8 +23809,6 @@ Implement the =handoff= type
                       .unwrap_or(0);
                   let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                   (prev_ts, new_ts, miss)
-              } else {
-                  (0, 0, Vec::new())
               };
 
               if bad_head_auth {
@@ -23752,7 +23931,7 @@ Implement the =handoff= type
                                   u.last_pushed_tree_size = head.tree_size;
                               }
                           } else if head.tree_size == prev_first_ts && peer != first_peer {
-                              let lag_ms = now.duration_since(first_at).as_secs_f64() * 1000.0;
+                              let lag_ms = now.saturating_duration_since(first_at).as_secs_f64() * 1000.0;
                               if let Some(u) = st.subscribed_upstreams.get_mut(&peer) {
                                   u.ema_lag_ms = if u.samples == 0 {
                                       lag_ms
@@ -24053,7 +24232,8 @@ Implement the =handoff= type
                       }
                   }
 
-                  let (prev_ts, new_ts, missing) = if let Ok(mut guard) = store_actor.lock() {
+                  let (prev_ts, new_ts, missing) = {
+                      let mut guard = db::lock_shared_store(store_actor);
                       let preimage_ok = db::ingest_verified_wire_preimages(&guard, &preimages).is_ok();
                       if !preimage_ok {
                           bad_auth_penalty_bytes = bad_auth_penalty_bytes.saturating_add(1024);
@@ -24109,8 +24289,6 @@ Implement the =handoff= type
                           .unwrap_or(0);
                       let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                       (prev_ts, new_ts, miss)
-                  } else {
-                      (0, 0, Vec::new())
                   };
 
                   if up_to_date {
@@ -24138,7 +24316,7 @@ Implement the =handoff= type
                       st.chunk_retry_backoff.clear();
                       for (&up_pid, u) in st.subscribed_upstreams.iter_mut() {
                           if up_pid != peer
-                              && now.duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
+                              && now.saturating_duration_since(u.subscribed_at) >= HEDGE_MIN_DELAY
                               && u.last_pushed_tree_size < new_ts
                           {
                               u.ema_lag_ms = if u.samples == 0 {
@@ -24284,7 +24462,8 @@ Implement the =handoff= type
                   failed_chunks,
                   good_bytes,
                   bad_auth_bytes,
-              ) = if let Ok(mut guard) = store_actor.lock() {
+              ) = {
+                  let mut guard = db::lock_shared_store(store_actor);
                   let mut bad_bytes: usize = 0;
                   if db::ingest_verified_wire_preimages(&guard, &preimages).is_err() {
                       bad_bytes = bad_bytes.saturating_add(1024);
@@ -24346,8 +24525,6 @@ Implement the =handoff= type
                   let latest = guard.latest_head(&stream_id).ok().flatten();
                   let miss = guard.missing_chunk_indices(&stream_id).unwrap_or_default();
                   (new_ts, latest, miss, ingested, failed, good, bad_bytes)
-              } else {
-                  (0, None, Vec::new(), Vec::new(), Vec::new(), 0, 0)
               };
 
               if good_bytes > 0 || bad_auth_bytes > 0 {
@@ -24603,7 +24780,8 @@ Implement the =handoff= type
                       let mut ingested_any = false;
                       let mut ingested_bytes: usize = 0;
                       let mut bad_bytes: usize = 0;
-                      if let Ok(guard) = store_actor.lock() {
+                      {
+                          let guard = db::lock_shared_store(store_actor);
                           for c in &chunks {
                               match guard.ingest_blob_chunk(c) {
                                   Ok(newly_inserted) => {
@@ -24783,12 +24961,10 @@ Implement the =handoff= type
                   return guard.clone();
               }
           }
-          let fetched = self
-              .peer
-              .store
-              .lock()
-              .ok()
-              .and_then(|s| db::read_first_stream_item(&s, &self.stream_id));
+          let fetched = {
+              let s = db::lock_shared_store(&self.peer.store);
+              db::read_first_stream_item(&s, &self.stream_id)
+          };
           if let Some(ref m) = fetched {
               if let Ok(mut guard) = self.metadata.lock() {
                   ,*guard = Some(m.clone());
@@ -24798,11 +24974,8 @@ Implement the =handoff= type
       }
 
       pub fn read_items(&self) -> Vec<Item> {
-          self.peer
-              .store
-              .lock()
-              .map(|s| db::read_stream_items_from_store(&s, &self.stream_id))
-              .unwrap_or_default()
+          let s = db::lock_shared_store(&self.peer.store);
+          db::read_stream_items_from_store(&s, &self.stream_id)
       }
 
       /// Flushes any pending unsealed burst items on this stream into a single signed Merkle chunk.
@@ -24813,11 +24986,7 @@ Implement the =handoff= type
               return Ok(());
           }
           let head_opt = {
-              let mut store = self
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&self.peer.store);
               let info = store.stream_info(&self.stream_id).map_err(db::store_err)?;
               self.unsealed_count.store(0, Ordering::Release);
               if info.next_seq <= info.sealed_seq {
@@ -24857,11 +25026,7 @@ Implement the =handoff= type
           let _guard = self.writer_lock.lock().await;
 
           let (head_opt, first_item_opt, did_append, need_timer, prev_seal_ms) = {
-              let mut store = self
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&self.peer.store);
               if let Some(ref w) = writer_guard {
                   check_writer_root_on_store(&store, &self.stream_id, w)?;
               }
@@ -25058,10 +25223,7 @@ Implement the =handoff= type
 
       // Shorthand: existing `StreamIn`, bare string `stream_id`, or 32-byte ID already registered in SQLite.
       if let Item::StreamIn(s) = spec_item {
-          let store = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?;
+          let store = db::lock_shared_store(&peer.store);
           let info = store.stream_info(&s.stream_id).map_err(db::store_err)?;
           if let Some(ref p) = scoped_persona {
               if !store
@@ -25086,10 +25248,7 @@ Implement the =handoff= type
               .try_into()
               .map_err(|_| p2p_err("stream id bytes must be 32 bytes"))?;
           let sid = super::structural_query::encode_b64_nopad(&arr);
-          let store = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?;
+          let store = db::lock_shared_store(&peer.store);
           let info = store.stream_info(&sid).map_err(db::store_err)?;
           if let Some(ref p) = scoped_persona {
               if !store
@@ -25110,10 +25269,7 @@ Implement the =handoff= type
           });
       }
       if let Item::String(s) = spec_item {
-          let store = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?;
+          let store = db::lock_shared_store(&peer.store);
           let info = store.stream_info(&s).map_err(db::store_err)?;
           if let Some(ref p) = scoped_persona {
               if !store
@@ -25239,10 +25395,7 @@ Implement the =handoff= type
       };
 
       {
-          let mut store = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?;
+          let mut store = db::lock_shared_store(&peer.store);
           if let Some(ref p) = scoped_persona {
               let already_granted = store
                   .persona_has_stream(p, &stream_id)
@@ -25661,7 +25814,8 @@ Implement the =handoff= type
           // Flush any adaptive burst-coalesced unsealed tails before stopping the swarm actor.
           let flushed_heads: Vec<(String, StreamHead)> = {
               let mut heads = Vec::new();
-              if let Ok(mut store) = handle.store.lock() {
+              {
+                  let mut store = db::lock_shared_store(&handle.store);
                   let unsealed_streams: Vec<String> = store
                       .connection()
                       .prepare(
@@ -25730,10 +25884,7 @@ Implement the =handoff= type
               let wlock = writer_lock_for(&peer.db_path, &stream_id);
               let (tail_head, existing_meta) = {
                   let _wg = wlock.lock().await;
-                  let mut store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let mut store = db::lock_shared_store(&peer.store);
                   if let Some(ref w) = writer_guard {
                       check_writer_root_on_store(&store, &stream_id, w)?;
                   }
@@ -25917,20 +26068,14 @@ Implement the =handoff= type
               .or_else(|| opts.secret_opt.as_ref().map(|s| derive_stream_capability(s).0));
           if let Some(ref existing_id) = resume_id_opt {
               let exists_locally = {
-                  let store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let store = db::lock_shared_store(&peer.store);
                   store.stream_info(existing_id).is_ok()
               };
               if exists_locally {
                   let wlock = writer_lock_for(&peer.db_path, existing_id);
                   let (tail_head, existing_meta) = {
                       let _wg = wlock.lock().await;
-                      let mut store = peer
-                          .store
-                          .lock()
-                          .map_err(|_| p2p_err("store lock poisoned"))?;
+                      let mut store = db::lock_shared_store(&peer.store);
                       if let Some(ref w) = writer_guard {
                           check_writer_root_on_store(&store, existing_id, w)?;
                       }
@@ -26004,7 +26149,8 @@ Implement the =handoff= type
                       (h, meta)
                   };
                   if opts.share {
-                      if let Ok(store) = peer.store.lock() {
+                      {
+                          let store = db::lock_shared_store(&peer.store);
                           let _ = store.set_stream_followed(existing_id, true, opts.provide_dht);
                       }
                       peer.share_stream(existing_id.clone(), opts.provide_dht)
@@ -26043,10 +26189,7 @@ Implement the =handoff= type
               let sh = opts.script_hash.ok_or_else(|| {
                   p2p_err("script stream requires [lock ...] or [script-hash ...]")
               })?;
-              let store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&peer.store);
               store
                   .ensure_stream_with_auth(
                       &stream_id,
@@ -26089,10 +26232,7 @@ Implement the =handoff= type
               let sk = SigningKey::from_bytes(&sk_bytes);
               let pk = sk.verifying_key().to_vec();
 
-              let store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&peer.store);
               store
                   .ensure_stream_with_auth(
                       &stream_id,
@@ -26129,10 +26269,7 @@ Implement the =handoff= type
 
           let initial_meta = opts.metadata;
           let meta_head = if let Some(ref meta_item) = initial_meta {
-              let mut store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&peer.store);
               let now = db::now_unix();
               db::append_kcats_item_to_stream(&mut store, &stream_id, meta_item, now)?;
               match db::seal_stream_auto(&mut store, &stream_id, now) {
@@ -26147,7 +26284,8 @@ Implement the =handoff= type
           };
 
           if opts.share {
-              if let Ok(store) = peer.store.lock() {
+              {
+                  let store = db::lock_shared_store(&peer.store);
                   let _ = store.set_stream_followed(&stream_id, true, opts.provide_dht);
               }
               peer.share_stream(stream_id.clone(), opts.provide_dht)
@@ -26183,11 +26321,7 @@ Implement the =handoff= type
       match target {
           Item::StreamIn(s) => {
               let (flushed_head, info_res) = {
-                  let mut store = s
-                      .peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let mut store = db::lock_shared_store(&s.peer.store);
                   if let Some(ref p) = scoped_persona {
                       if !store
                           .persona_has_stream(p, &s.stream_id)
@@ -26220,7 +26354,7 @@ Implement the =handoff= type
               let stream_id: String = other.try_fit()?;
               let db_path = db::resolve_db_path()?;
               let shared = db::open_shared_store(&db_path)?;
-              let store = shared.lock().map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&shared);
               if let Some(ref p) = scoped_persona {
                   if !store
                       .persona_has_stream(p, &stream_id)
@@ -26281,10 +26415,7 @@ Implement the =handoff= type
 
       types::Sometime::Future(Box::pin(async move {
           let mut watch_rx = db::subscribe_local_stream(&peer.db_path, &spec.stream_id);
-          let initial_tree_size = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?
+          let initial_tree_size = db::lock_shared_store(&peer.store)
               .stream_info(&spec.stream_id)
               .map_err(db::store_err)?
               .tree_size;
@@ -26301,10 +26432,7 @@ Implement the =handoff= type
           let deadline = tokio::time::Instant::now() + Duration::from_millis(spec.timeout_ms);
           loop {
               let done = {
-                  let store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let store = db::lock_shared_store(&peer.store);
                   let info = store.stream_info(&spec.stream_id).map_err(db::store_err)?;
                   let missing = store
                       .missing_chunk_indices(&spec.stream_id)
@@ -26320,10 +26448,7 @@ Implement the =handoff= type
           }
 
           let (should_unwatch, info_res) = {
-              let store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&peer.store);
               let is_followed = store
                   .list_followed_streams()
                   .ok()
@@ -26381,10 +26506,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           for spec in specs {
               {
-                  let store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let store = db::lock_shared_store(&peer.store);
                   store
                       .set_stream_followed(&spec.stream_id, true, spec.share)
                       .map_err(db::store_err)?;
@@ -26415,10 +26537,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           for sid in sids {
               {
-                  let store = peer
-                      .store
-                      .lock()
-                      .map_err(|_| p2p_err("store lock poisoned"))?;
+                  let store = db::lock_shared_store(&peer.store);
                   store
                       .set_stream_followed(&sid, false, false)
                       .map_err(db::store_err)?;
@@ -26435,10 +26554,7 @@ Implement the =handoff= type
       match blob_item {
           Item::Bytes(_) | Item::String(_) => {
               let root = db::decode_digest_item(&blob_item, "merkle_root")?;
-              let store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let store = db::lock_shared_store(&peer.store);
               store
                   .blob_ref(&root)
                   .map_err(db::store_err)?
@@ -26494,10 +26610,7 @@ Implement the =handoff= type
           let _ = peer
               .ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 8000)
               .await;
-          let status = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?
+          let status = db::lock_shared_store(&peer.store)
               .blob_status(&blob_ref.merkle_root)
               .map_err(db::store_err)?
               .ok_or_else(|| p2p_err("missing registered blob status"))?;
@@ -26522,10 +26635,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
               .await?;
-          let bytes = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?
+          let bytes = db::lock_shared_store(&peer.store)
               .read_blob_all(&blob_ref.merkle_root, blob_ref.key.as_ref())
               .map_err(db::store_err)?;
           Ok(bytes.fit())
@@ -26558,10 +26668,7 @@ Implement the =handoff= type
               blob_chunk_range_for_slice(blob_ref.byte_size, blob_ref.chunk_size, offset, len);
           peer.ensure_blob_chunks(&blob_ref, start_chunk, end_chunk, 10_000)
               .await?;
-          let bytes = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?
+          let bytes = db::lock_shared_store(&peer.store)
               .read_blob_slice(&blob_ref.merkle_root, offset, len, blob_ref.key.as_ref())
               .map_err(db::store_err)?;
           Ok(bytes.fit())
@@ -26585,10 +26692,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           peer.ensure_blob_chunks(&blob_ref, 0, blob_ref.chunk_count, 10_000)
               .await?;
-          let path = peer
-              .store
-              .lock()
-              .map_err(|_| p2p_err("store lock poisoned"))?
+          let path = db::lock_shared_store(&peer.store)
               .export_blob_file(
                   &blob_ref.merkle_root,
                   if blob_ref.filename.is_empty() {
@@ -26898,13 +27002,13 @@ Implement the =handoff= type
           .map_err(db::store_err)?
           .is_none()
       {
-          let short = &root_stream_id[..root_stream_id.len().min(12)];
+          let short: String = root_stream_id.chars().take(12).collect();
           store
               .append_node_upsert(
                   root_stream_id,
                   &ident_node_id,
                   "SubverseIdentity",
-                  short,
+                  &short,
                   &serde_json::json!({
                       "address": root_stream_id,
                       "status": "active",
@@ -27064,10 +27168,7 @@ Implement the =handoff= type
           let wlock = writer_lock_for(&peer.db_path, &stream_id);
           let tail_head = {
               let _wg = wlock.lock().await;
-              let mut store = peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&peer.store);
               for (h, edn) in &preimages {
                   store.put_lock_script(h, edn).map_err(db::store_err)?;
               }
@@ -27099,11 +27200,10 @@ Implement the =handoff= type
               db::notify_local_stream(&peer.db_path, &stream_id);
               peer.notify_local_head(stream_id.clone(), h);
           }
-          let root_meta = peer
-              .store
-              .lock()
-              .ok()
-              .and_then(|s| db::read_first_stream_item(&s, &stream_id));
+          let root_meta = {
+              let s = db::lock_shared_store(&peer.store);
+              db::read_first_stream_item(&s, &stream_id)
+          };
           Ok(Item::StreamIn(Arc::new(StreamIn {
               stream_id,
               peer,
@@ -27141,11 +27241,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           let _wg = s.writer_lock.lock().await;
           let head_opt = {
-              let mut store = s
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&s.peer.store);
               let now = db::now_unix();
               let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
               let child_b64 = graph_store::encode_b64(&cref.hash);
@@ -27357,11 +27453,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           let _wg = s.writer_lock.lock().await;
           let head_opt = {
-              let mut store = s
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&s.peer.store);
               let (root_id, trace, signer_hash) =
                   active_root_stream_signer(&store, &s.stream_id)?;
               if !store
@@ -27502,11 +27594,7 @@ Implement the =handoff= type
       types::Sometime::Future(Box::pin(async move {
           let _wg = s.writer_lock.lock().await;
           let head_opt = {
-              let mut store = s
-                  .peer
-                  .store
-                  .lock()
-                  .map_err(|_| p2p_err("store lock poisoned"))?;
+              let mut store = db::lock_shared_store(&s.peer.store);
               let (root_id, trace, signer_hash) =
                   active_root_stream_signer(&store, &s.stream_id)?;
               if !store
@@ -27519,14 +27607,14 @@ Implement the =handoff= type
               }
               let now = db::now_unix();
               let ident_node_id = ensure_subverse_identity_node(&mut store, &s.stream_id, now)?;
-              let short = &s.stream_id[..s.stream_id.len().min(12)];
+              let short: String = s.stream_id.chars().take(12).collect();
 
               store
                   .append_node_upsert(
                       &s.stream_id,
                       &ident_node_id,
                       "SubverseIdentity",
-                      short,
+                      &short,
                       &serde_json::json!({
                           "address": s.stream_id,
                           "status": "revoked",
@@ -30941,6 +31029,207 @@ Implement the =handoff= type
           let _ = peer_stop(r1).into_future().await;
           let _ = peer_stop(r2).into_future().await;
           let _ = peer_stop(emitt).into_future().await;
+          let _ = std::fs::remove_dir_all(&tmp_dir);
+      });
+  }
+
+  #[test]
+  fn dial_addrs_deduplicate_p2p_suffix_preserve_circuits_and_demote_warp_tunnels() {
+      let target = PeerId::random();
+      let hub = PeerId::random();
+
+      let bare_v6: Multiaddr = "/ip6/2001:4860:4860::8888/tcp/41022".parse().unwrap();
+      let with_p2p_v6: Multiaddr = format!("/ip6/2001:4860:4860::8888/tcp/41022/p2p/{target}")
+          .parse()
+          .unwrap();
+      let circuit_addr: Multiaddr =
+          format!("/ip6/2001:4860:4860::8888/tcp/41017/p2p/{hub}/p2p-circuit/p2p/{target}")
+              .parse()
+              .unwrap();
+
+      // 1. Bare and `/p2p/<target>` multiaddrs deduplicate to a single entry instead of consuming 2 slots.
+      let deduped = prioritize_and_cap_addrs(
+          vec![bare_v6.clone(), with_p2p_v6.clone()],
+          false,
+          MAX_BOOK_ADDRS_PER_PEER,
+      );
+      assert_eq!(deduped.len(), 1);
+
+      // 2. Even when 10 direct interfaces exist, `/p2p-circuit` is reserved and never evicted from the cap-8 book.
+      let mut bloated: Vec<Multiaddr> = (0..10)
+          .map(|i| {
+              format!("/ip6/2001:4860:4860::{:x}/tcp/{}", i + 1, 41020 + i)
+                  .parse()
+                  .unwrap()
+          })
+          .collect();
+      bloated.push(circuit_addr.clone());
+      let capped = prioritize_and_cap_addrs(bloated.clone(), false, MAX_BOOK_ADDRS_PER_PEER);
+      assert_eq!(capped.len(), MAX_BOOK_ADDRS_PER_PEER);
+      assert!(
+          capped.iter().any(is_circuit_multiaddr),
+          "prioritize_and_cap_addrs must preserve at least one /p2p-circuit fallback: {capped:?}"
+      );
+
+      // 3. Happy-Eyeballs interleaving places the primary `/p2p-circuit` candidate at slot 3 (index 2)
+      // alongside the top 2 direct candidates so blackholed direct ports fall back immediately.
+      let dial_order = build_dial_addrs_for_peer(target, &bloated, None, &[], false);
+      assert!(dial_order.len() >= 4);
+      assert!(!is_circuit_multiaddr(&dial_order[0]));
+      assert!(!is_circuit_multiaddr(&dial_order[1]));
+      assert!(
+          is_circuit_multiaddr(&dial_order[2]),
+          "slot 3 (index 2) must be the primary /p2p-circuit candidate: {dial_order:?}"
+      );
+
+      // 4. Outbound-only Cloudflare WARP client IPv6 (`2606:4700:110::/48`) is not treated as inbound
+      // Global IPv6 and is demoted behind `/p2p-circuit`.
+      let warp_quic: Multiaddr = "/ip6/2606:4700:110:8c69:1b1e:1b8f:2acf:82eb/udp/46140/quic-v1"
+          .parse()
+          .unwrap();
+      let warp_tcp: Multiaddr = "/ip6/2606:4700:110:8c69:1b1e:1b8f:2acf:82eb/tcp/41083"
+          .parse()
+          .unwrap();
+      assert!(!is_global_ipv6_multiaddr(&warp_quic));
+      let warp_dial = build_dial_addrs_for_peer(
+          target,
+          &[warp_quic, warp_tcp, circuit_addr],
+          None,
+          &[],
+          false,
+      );
+      assert!(
+          is_circuit_multiaddr(&warp_dial[0]),
+          "/p2p-circuit must be dialed ahead of outbound-only WARP IPv6: {warp_dial:?}"
+      );
+  }
+
+  #[test]
+  fn stalled_direct_dials_fall_back_immediately_to_relay_circuit_without_10s_timeout() {
+      let rt = tokio::runtime::Runtime::new().unwrap();
+      rt.block_on(async {
+          let tmp_dir = std::env::temp_dir().join(format!(
+              "kcats_happy_eyeballs_relay_{}",
+              uuid::Uuid::new_v4()
+          ));
+          std::fs::create_dir_all(&tmp_dir).unwrap();
+
+          // Two TCP blackholes that accept TCP connections and stall forever without speaking Noise
+          // (would block all 2 slots for 10s under the old concurrency=2 direct-before-circuit order).
+          let bh1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+          let bh2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+          let bh1_port = bh1.local_addr().unwrap().port();
+          let bh2_port = bh2.local_addr().unwrap().port();
+          let _bh_task = tokio::spawn(async move {
+              let mut held = Vec::new();
+              loop {
+                  tokio::select! {
+                      Ok((s, _)) = bh1.accept() => held.push(s),
+                      Ok((s, _)) = bh2.accept() => held.push(s),
+                      else => break,
+                  }
+              }
+          });
+
+          let relay_db = tmp_dir.join("relay.db");
+          let relay_listen: coll::List = vec![
+              "/ip4/127.0.0.1/tcp/0".to_string().fit(),
+              "/ip4/127.0.0.1/udp/0/quic-v1".to_string().fit(),
+          ]
+          .into_iter()
+          .collect();
+          let relay_peer = peer_start(
+              assoc::Association::derive_iter([
+                  (fit!("listen"), relay_listen.fit()),
+                  (fit!("relay-server"), true.fit()),
+                  (fit!("mdns"), false.fit()),
+                  (fit!("db"), relay_db.to_string_lossy().to_string().fit()),
+              ])
+              .fit(),
+          )
+          .into_future()
+          .await
+          .unwrap();
+          let relay_h = lookup_peer_handle(&relay_peer).unwrap();
+          let relay_addrs = relay_h.refresh_addrs().await;
+          let relay_full = relay_addrs
+              .iter()
+              .find(|a| a.contains("/quic-v1"))
+              .unwrap_or(&relay_addrs[0])
+              .clone();
+          let relay_full = if relay_full.contains("/p2p/") {
+              relay_full
+          } else {
+              format!("{relay_full}/p2p/{}", relay_h.peer_id)
+          };
+
+          let mk_client = |name: &str| {
+              let db_path = tmp_dir.join(format!("{name}.db"));
+              let listen_list: coll::List = vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                  .into_iter()
+                  .collect();
+              let relays_list: coll::List = vec![relay_full.clone().fit()].into_iter().collect();
+              assoc::Association::derive_iter([
+                  (fit!("listen"), listen_list.fit()),
+                  (fit!("relay"), relays_list.fit()),
+                  (fit!("mdns"), false.fit()),
+                  (fit!("relay-server"), "never".to_string().fit()),
+                  (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+              ])
+              .fit()
+          };
+
+          let bridge = peer_start(mk_client("bridge")).into_future().await.unwrap();
+          let phone = peer_start(mk_client("phone")).into_future().await.unwrap();
+          let bridge_h = lookup_peer_handle(&bridge).unwrap();
+
+          // Wait briefly for relay circuit reservation to establish on bridge.
+          tokio::time::sleep(Duration::from_millis(400)).await;
+
+          let circuit_to_bridge = format!("{relay_full}/p2p-circuit/p2p/{}", bridge_h.peer_id);
+          let stalled_1: Multiaddr = format!("/ip4/127.0.0.1/tcp/{bh1_port}").parse().unwrap();
+          let stalled_2: Multiaddr = format!("/ip4/127.0.0.1/tcp/{bh2_port}").parse().unwrap();
+          let circuit_ma: Multiaddr = circuit_to_bridge.parse().unwrap();
+
+          let ordered = build_dial_addrs_for_peer(
+              bridge_h.peer_id,
+              &[stalled_1, stalled_2, circuit_ma],
+              None,
+              &["/ip4/127.0.0.1/tcp/55555".parse().unwrap()],
+              true,
+          );
+          assert!(is_circuit_multiaddr(&ordered[2]));
+
+          // Dialing bridge via the Happy-Eyeballs address set must succeed well under the 10s blackhole timeout!
+          let start = tokio::time::Instant::now();
+          for cand in ordered.iter().take(3) {
+              let _ = peer_connect(phone.clone(), cand.to_string().fit())
+                  .into_future()
+                  .await;
+          }
+          tokio::time::timeout(Duration::from_secs(4), async {
+              loop {
+                  let peers_item = peer_peers(phone.clone()).into_future().await.unwrap();
+                  let list = coll::List::try_derive(peers_item).unwrap();
+                  let connected_ids: Vec<String> =
+                      list.into_iter().filter_map(|x| x.try_fit().ok()).collect();
+                  if connected_ids.iter().any(|p| p == &bridge_h.peer_id.to_string()) {
+                      break;
+                  }
+                  tokio::time::sleep(Duration::from_millis(40)).await;
+              }
+          })
+          .await
+          .expect("phone must connect via /p2p-circuit without waiting 10s for stalled direct TCP dials");
+          assert!(
+              start.elapsed() < Duration::from_secs(4),
+              "relay fallback took {:?} (expected < 4s)",
+              start.elapsed()
+          );
+
+          let _ = peer_stop(phone).into_future().await;
+          let _ = peer_stop(bridge).into_future().await;
+          let _ = peer_stop(relay_peer).into_future().await;
           let _ = std::fs::remove_dir_all(&tmp_dir);
       });
   }

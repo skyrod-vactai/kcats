@@ -3357,3 +3357,204 @@ fn direct_source_preempts_stale_replicas_and_unsubscribed_writer_proactively_pus
         let _ = std::fs::remove_dir_all(&tmp_dir);
     });
 }
+
+#[test]
+fn dial_addrs_deduplicate_p2p_suffix_preserve_circuits_and_demote_warp_tunnels() {
+    let target = PeerId::random();
+    let hub = PeerId::random();
+
+    let bare_v6: Multiaddr = "/ip6/2001:4860:4860::8888/tcp/41022".parse().unwrap();
+    let with_p2p_v6: Multiaddr = format!("/ip6/2001:4860:4860::8888/tcp/41022/p2p/{target}")
+        .parse()
+        .unwrap();
+    let circuit_addr: Multiaddr =
+        format!("/ip6/2001:4860:4860::8888/tcp/41017/p2p/{hub}/p2p-circuit/p2p/{target}")
+            .parse()
+            .unwrap();
+
+    // 1. Bare and `/p2p/<target>` multiaddrs deduplicate to a single entry instead of consuming 2 slots.
+    let deduped = prioritize_and_cap_addrs(
+        vec![bare_v6.clone(), with_p2p_v6.clone()],
+        false,
+        MAX_BOOK_ADDRS_PER_PEER,
+    );
+    assert_eq!(deduped.len(), 1);
+
+    // 2. Even when 10 direct interfaces exist, `/p2p-circuit` is reserved and never evicted from the cap-8 book.
+    let mut bloated: Vec<Multiaddr> = (0..10)
+        .map(|i| {
+            format!("/ip6/2001:4860:4860::{:x}/tcp/{}", i + 1, 41020 + i)
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    bloated.push(circuit_addr.clone());
+    let capped = prioritize_and_cap_addrs(bloated.clone(), false, MAX_BOOK_ADDRS_PER_PEER);
+    assert_eq!(capped.len(), MAX_BOOK_ADDRS_PER_PEER);
+    assert!(
+        capped.iter().any(is_circuit_multiaddr),
+        "prioritize_and_cap_addrs must preserve at least one /p2p-circuit fallback: {capped:?}"
+    );
+
+    // 3. Happy-Eyeballs interleaving places the primary `/p2p-circuit` candidate at slot 3 (index 2)
+    // alongside the top 2 direct candidates so blackholed direct ports fall back immediately.
+    let dial_order = build_dial_addrs_for_peer(target, &bloated, None, &[], false);
+    assert!(dial_order.len() >= 4);
+    assert!(!is_circuit_multiaddr(&dial_order[0]));
+    assert!(!is_circuit_multiaddr(&dial_order[1]));
+    assert!(
+        is_circuit_multiaddr(&dial_order[2]),
+        "slot 3 (index 2) must be the primary /p2p-circuit candidate: {dial_order:?}"
+    );
+
+    // 4. Outbound-only Cloudflare WARP client IPv6 (`2606:4700:110::/48`) is not treated as inbound
+    // Global IPv6 and is demoted behind `/p2p-circuit`.
+    let warp_quic: Multiaddr = "/ip6/2606:4700:110:8c69:1b1e:1b8f:2acf:82eb/udp/46140/quic-v1"
+        .parse()
+        .unwrap();
+    let warp_tcp: Multiaddr = "/ip6/2606:4700:110:8c69:1b1e:1b8f:2acf:82eb/tcp/41083"
+        .parse()
+        .unwrap();
+    assert!(!is_global_ipv6_multiaddr(&warp_quic));
+    let warp_dial = build_dial_addrs_for_peer(
+        target,
+        &[warp_quic, warp_tcp, circuit_addr],
+        None,
+        &[],
+        false,
+    );
+    assert!(
+        is_circuit_multiaddr(&warp_dial[0]),
+        "/p2p-circuit must be dialed ahead of outbound-only WARP IPv6: {warp_dial:?}"
+    );
+}
+
+#[test]
+fn stalled_direct_dials_fall_back_immediately_to_relay_circuit_without_10s_timeout() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kcats_happy_eyeballs_relay_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Two TCP blackholes that accept TCP connections and stall forever without speaking Noise
+        // (would block all 2 slots for 10s under the old concurrency=2 direct-before-circuit order).
+        let bh1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh1_port = bh1.local_addr().unwrap().port();
+        let bh2_port = bh2.local_addr().unwrap().port();
+        let _bh_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    Ok((s, _)) = bh1.accept() => held.push(s),
+                    Ok((s, _)) = bh2.accept() => held.push(s),
+                    else => break,
+                }
+            }
+        });
+
+        let relay_db = tmp_dir.join("relay.db");
+        let relay_listen: coll::List = vec![
+            "/ip4/127.0.0.1/tcp/0".to_string().fit(),
+            "/ip4/127.0.0.1/udp/0/quic-v1".to_string().fit(),
+        ]
+        .into_iter()
+        .collect();
+        let relay_peer = peer_start(
+            assoc::Association::derive_iter([
+                (fit!("listen"), relay_listen.fit()),
+                (fit!("relay-server"), true.fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("db"), relay_db.to_string_lossy().to_string().fit()),
+            ])
+            .fit(),
+        )
+        .into_future()
+        .await
+        .unwrap();
+        let relay_h = lookup_peer_handle(&relay_peer).unwrap();
+        let relay_addrs = relay_h.refresh_addrs().await;
+        let relay_full = relay_addrs
+            .iter()
+            .find(|a| a.contains("/quic-v1"))
+            .unwrap_or(&relay_addrs[0])
+            .clone();
+        let relay_full = if relay_full.contains("/p2p/") {
+            relay_full
+        } else {
+            format!("{relay_full}/p2p/{}", relay_h.peer_id)
+        };
+
+        let mk_client = |name: &str| {
+            let db_path = tmp_dir.join(format!("{name}.db"));
+            let listen_list: coll::List = vec!["/ip4/127.0.0.1/tcp/0".to_string().fit()]
+                .into_iter()
+                .collect();
+            let relays_list: coll::List = vec![relay_full.clone().fit()].into_iter().collect();
+            assoc::Association::derive_iter([
+                (fit!("listen"), listen_list.fit()),
+                (fit!("relay"), relays_list.fit()),
+                (fit!("mdns"), false.fit()),
+                (fit!("relay-server"), "never".to_string().fit()),
+                (fit!("db"), db_path.to_string_lossy().to_string().fit()),
+            ])
+            .fit()
+        };
+
+        let bridge = peer_start(mk_client("bridge")).into_future().await.unwrap();
+        let phone = peer_start(mk_client("phone")).into_future().await.unwrap();
+        let bridge_h = lookup_peer_handle(&bridge).unwrap();
+
+        // Wait briefly for relay circuit reservation to establish on bridge.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let circuit_to_bridge = format!("{relay_full}/p2p-circuit/p2p/{}", bridge_h.peer_id);
+        let stalled_1: Multiaddr = format!("/ip4/127.0.0.1/tcp/{bh1_port}").parse().unwrap();
+        let stalled_2: Multiaddr = format!("/ip4/127.0.0.1/tcp/{bh2_port}").parse().unwrap();
+        let circuit_ma: Multiaddr = circuit_to_bridge.parse().unwrap();
+
+        let ordered = build_dial_addrs_for_peer(
+            bridge_h.peer_id,
+            &[stalled_1, stalled_2, circuit_ma],
+            None,
+            &["/ip4/127.0.0.1/tcp/55555".parse().unwrap()],
+            true,
+        );
+        assert!(is_circuit_multiaddr(&ordered[2]));
+
+        // Dialing bridge via the Happy-Eyeballs address set must succeed well under the 10s blackhole timeout!
+        let start = tokio::time::Instant::now();
+        for cand in ordered.iter().take(3) {
+            let _ = peer_connect(phone.clone(), cand.to_string().fit())
+                .into_future()
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let peers_item = peer_peers(phone.clone()).into_future().await.unwrap();
+                let list = coll::List::try_derive(peers_item).unwrap();
+                let connected_ids: Vec<String> =
+                    list.into_iter().filter_map(|x| x.try_fit().ok()).collect();
+                if connected_ids.iter().any(|p| p == &bridge_h.peer_id.to_string()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("phone must connect via /p2p-circuit without waiting 10s for stalled direct TCP dials");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "relay fallback took {:?} (expected < 4s)",
+            start.elapsed()
+        );
+
+        let _ = peer_stop(phone).into_future().await;
+        let _ = peer_stop(bridge).into_future().await;
+        let _ = peer_stop(relay_peer).into_future().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    });
+}
